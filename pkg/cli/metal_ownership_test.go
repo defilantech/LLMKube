@@ -263,9 +263,9 @@ func TestCheckMetalOwnership(t *testing.T) {
 		{name: "exists, empty label value", rv: "7", labels: map[string]string{inferencev1alpha1.LabelMetalNode: ""},
 			want: "is not labeled"},
 		{name: "exists, labeled for another Mac", rv: "7",
-			labels: map[string]string{inferencev1alpha1.LabelMetalNode: "mac-b"}, want: `belongs to Mac "mac-b"`},
+			labels: map[string]string{inferencev1alpha1.LabelMetalNode: "mac-b"}, want: `belongs to host "mac-b"`},
 		{name: "exists, label differs in case", rv: "7",
-			labels: map[string]string{inferencev1alpha1.LabelMetalNode: "MAC-A"}, want: `belongs to Mac "MAC-A"`},
+			labels: map[string]string{inferencev1alpha1.LabelMetalNode: "MAC-A"}, want: `belongs to host "MAC-A"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
@@ -317,7 +317,7 @@ func TestGetMetalOwned(t *testing.T) {
 		{name: "missing", c: c, obj: "missing"},
 		{name: "owned", c: c, obj: "owned", wantFound: true},
 		{name: "unlabeled", c: c, obj: "unlabeled", wantFound: true, wantErr: "is not labeled"},
-		{name: "another Mac's", c: c, obj: "other-mac", wantFound: true, wantErr: `belongs to Mac "mac-b"`},
+		{name: "another Mac's", c: c, obj: "other-mac", wantFound: true, wantErr: `belongs to host "mac-b"`},
 		{name: "read fails", c: broken, obj: "owned", wantErr: "get Secret ns/owned: connection refused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

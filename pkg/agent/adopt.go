@@ -41,9 +41,11 @@ func (a *MetalAgent) adoptEngines(ctx context.Context) map[string]bool {
 	for _, err := range errs {
 		a.logger.Warnw("ignoring engine record", "error", err)
 	}
+	hailoProbes := newHailoDaemonProbes(ctx, a.hailoDaemon)
+	defer hailoProbes.close()
 	for _, rec := range recs {
 		key := rec.Namespace + "/" + rec.Name
-		outcome, keepRecord := a.adoptOne(ctx, rec)
+		outcome, keepRecord := a.adoptOne(ctx, rec, hailoProbes)
 		if outcome == adoptionInterrupted {
 			// The agent is stopping: leave this and every later record for
 			// the next agent process.
@@ -76,8 +78,10 @@ func (a *MetalAgent) adoptEngines(ctx context.Context) map[string]bool {
 // adopted engine, stores its ManagedProcess. keepRecord is true for an engine
 // it tried and failed to stop, which may still be running, and for a record
 // the context ended before it could judge: a health probe cut short proves
-// nothing, so it never stops an engine.
-func (a *MetalAgent) adoptOne(ctx context.Context, rec engineRecord) (outcome string, keepRecord bool) {
+// nothing, so it never stops an engine. hailoProbes asks the pass's daemons
+// whether they are hailo-ollama (adoptedHailo).
+func (a *MetalAgent) adoptOne(ctx context.Context, rec engineRecord, hailoProbes *hailoDaemonProbes) (
+	outcome string, keepRecord bool) {
 	if ctx.Err() != nil {
 		return adoptionInterrupted, true
 	}
@@ -131,8 +135,22 @@ func (a *MetalAgent) adoptOne(ctx context.Context, rec engineRecord) (outcome st
 		}
 		healthy = false
 	}
-	a.storeAdopted(rec, healthy)
+	a.storeAdopted(rec, healthy, adoptedHailo(rec, hailoProbes))
 	return adoptionAdopted, false
+}
+
+// adoptedHailo reports whether an adopted engine serves a hailo:// source:
+// as its record says, or, for an Ollama record from before the record said,
+// whether its daemon is hailo-ollama, whose every model is on the Hailo
+// device. Adoption runs without the API server, so the Model is not read.
+func adoptedHailo(rec engineRecord, hailoProbes *hailoDaemonProbes) bool {
+	switch {
+	case rec.Hailo != nil:
+		return *rec.Hailo
+	case rec.Runtime != runtimeOllama:
+		return false
+	}
+	return hailoProbes.isHailo(rec.Port)
 }
 
 // stopUnwanted stops an engine that is ours but not adopted, as a group. Its
@@ -213,14 +231,19 @@ func (a *MetalAgent) serving(ctx context.Context, rec engineRecord) bool {
 }
 
 // storeAdopted inserts the ManagedProcess of an adopted engine with every
-// recorded field.
-func (a *MetalAgent) storeAdopted(rec engineRecord, healthy bool) {
+// recorded field. An engine that serves a hailo:// source owns the Hailo
+// device again, unless an engine adopted before it already does.
+func (a *MetalAgent) storeAdopted(rec engineRecord, healthy, hailo bool) {
+	key := rec.Namespace + "/" + rec.Name
 	a.mu.Lock()
-	a.processes[rec.Namespace+"/"+rec.Name] = &ManagedProcess{
+	a.processes[key] = &ManagedProcess{
 		Name: rec.Name, Namespace: rec.Namespace, PID: rec.PID, PGID: rec.PGID, StartToken: rec.StartToken,
 		Port: rec.Port, ModelPath: rec.ModelPath, ModelID: rec.ModelID, StartedAt: rec.StartedAt, Healthy: healthy,
 		SpecHash: rec.SpecHash, Priority: rec.Priority, EvictionProtection: rec.EvictionProtection,
-		Runtime: rec.Runtime, AdmittedBytes: rec.AdmittedBytes, Adopted: true, logPath: rec.LogPath,
+		Runtime: rec.Runtime, AdmittedBytes: rec.AdmittedBytes, Adopted: true, logPath: rec.LogPath, Hailo: hailo,
+	}
+	if hailo && a.hailoOwner == "" {
+		a.hailoOwner = key
 	}
 	a.mu.Unlock()
 	value := 0.0

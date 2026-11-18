@@ -1,6 +1,6 @@
 ---
 title: Linux Host Agent (experimental)
-description: Run the metal-agent on a Linux arm64 or amd64 host, joined with llmkube metal join as a systemd user unit or by hand, serving models through a daemon engine such as Ollama, or hailo-ollama on a Hailo-10H.
+description: Run the metal-agent on a Linux arm64 or amd64 host, joined with llmkube metal join as a systemd user unit or by hand, serving models through a daemon engine such as Ollama, or an accelerator's own Ollama-compatible daemon.
 ---
 
 # Linux Host Agent (experimental)
@@ -13,13 +13,11 @@ through an engine on the host.
 Models served by a Linux host use `hardware.accelerator: metal`, like a Mac's:
 `metal` is what sends a service to a host agent instead of in-cluster pods. On
 Linux the agent logs `Metal not available; Linux host support is
-experimental` at startup, then whether it found a Hailo device node
-(`/dev/hailo*`). Any other host without Metal still exits.
+experimental` at startup, then whether it found an accelerator's device node
+(see [Accelerators](#accelerators)). Any other host without Metal still exits.
 
-This page covers any Linux host first. [Hailo-10H hosts](#hailo-10h-hosts)
-adds what serving on a Hailo-10H takes, with the
-[Raspberry Pi 5 and AI HAT+ 2](#raspberry-pi-5-with-an-ai-hat-2) as the
-tested example.
+This page covers any Linux host. What serving on an accelerator takes is on
+the accelerator's own page; see [Accelerators](#accelerators).
 
 Tracking issue: [#2481](https://github.com/defilantech/LLMKube/issues/2481).
 
@@ -28,12 +26,11 @@ Tracking issue: [#2481](https://github.com/defilantech/LLMKube/issues/2481).
 | | Status |
 |---|---|
 | linux/arm64 agent, `runtime: ollama` with stock Ollama on CPU | Tested in kind: an agent container next to stock Ollama, joined by hand, reached `Reachable=True` and served chat completions through the relay |
-| `runtime: ollama` against `hailo-ollama` 5.1.1 on a Hailo-10H | End to end on a Raspberry Pi 5 with an AI HAT+ 2: `qwen2.5-instruct:1.5b` and `llama3.2:3b` served through the relay to a kind cluster, and back by itself after a power loss with the agent and hailo-ollama under systemd. To test without the hardware, see [Testing without a Hailo-10H](#testing-without-a-hailo-10h) |
-| Linux arm64 host with a 16K-page kernel (Raspberry Pi 5) | The agent, Hailo's driver and runtime, and hailo-ollama run on Raspberry Pi OS's `6.18.50+rpt-rpi-2712` kernel, and the agent served a kind cluster on the same LAN |
+| An accelerator (Hailo-10H) | See [what has been tested on a Hailo-10H](/docs/guides/linux-host-agent/hailo#what-has-been-tested) |
 | linux/amd64 | Builds. Untested on hardware |
 | Release artifacts | `LLMKube-metal-agent_<version>_linux_arm64.tar.gz` and `_linux_amd64.tar.gz` on the GitHub release, static (`CGO_ENABLED=0`), listed in the release's `checksums.txt`. No Homebrew cask or distro package. The released binary is untested on hardware |
 | llama.cpp (`llama-server`) on Linux | Untested. The agent's llama.cpp defaults (flash attention, mlock) are tuned for Apple Silicon |
-| `llmkube metal join` | End to end on the arm64 host above: joined as a systemd user unit with lingering on, came back by itself after a power cut (`Reachable=True` 30-40 s after boot), and `metal leave` removed the unit, kubeconfig and token. Go tests cover join and leave with a fake `systemctl`, and CI installs, starts and removes the unit against a real `systemctl --user`. See [Join the host](#join-the-host) |
+| `llmkube metal join` | End to end on the arm64 host of the [Hailo-10H tests](/docs/guides/linux-host-agent/hailo#what-has-been-tested): joined as a systemd user unit with lingering on, came back by itself after a power cut (`Reachable=True` 30-40 s after boot), and `metal leave` removed the unit, kubeconfig and token. Go tests cover join and leave with a fake `systemctl`, and CI installs, starts and removes the unit against a real `systemctl --user`. See [Join the host](#join-the-host) |
 | `MetalNode` hardware | Reported: the chip (the device-tree model, or the CPU name from `/proc/cpuinfo`) and the memory, capped by the agent's cgroup v2 limit. GPU cores and the Metal version stay empty |
 | `llmkube deploy` for a Linux host | Untested. Write the Model and InferenceService by hand |
 
@@ -153,7 +150,8 @@ The join string carries the API server address `token create` read from
 your kubeconfig; `llmkube metal token create --server <url>` sets another.
 The host must resolve it without mDNS: use a DNS name, an IP address or a
 name in the host's `/etc/hosts`, not a `.local` name (see
-[Join the host by hand](#join-the-host-by-hand) for why).
+[Join the host by hand](#join-the-host-by-hand) for why, and for hosts whose
+`/etc/hosts` cloud-init rewrites at boot).
 
 A user's systemd instance runs only while that user has a login session,
 unless lingering is on. Without it the agent stops at logout and does not
@@ -188,8 +186,9 @@ one of their binary flags, such as `--agent-arg mlx-server-bin=...`.
 Running join again replaces the unit and keeps the agent arguments it does not
 set itself. join refuses to replace a `llmkube-metal-agent.service` it did not
 write unless `--force`, which keeps a copy under the state directory. join
-reloads systemd and reads the unit as `systemctl --user cat
-llmkube-metal-agent.service` prints it, so a drop-in counts even without a
+reloads systemd and reads the files `systemctl --user show
+llmkube-metal-agent.service` lists in `FragmentPath` and `DropInPaths`, as
+`systemctl --user cat` does, so a drop-in counts even without a
 `daemon-reload`. It refuses while a drop-in sets `ExecStart`, since systemd
 would run that command line instead of join's, and while a unit file of the
 same name sits in a directory systemd searches first.
@@ -198,10 +197,18 @@ same name sits in a directory systemd searches first.
 drop-ins, as join does, and takes the kubeconfig, token and state directory
 from it, so it does not depend on the shell's `XDG_DATA_HOME`. When a drop-in's
 `ExecStart` names no `--state-dir`, leave takes the running agent's from its
-environment, and refuses if the agent is not running. It then stops and disables the unit, runs the
-agent's `stop-engines` with that state directory, removes the unit,
-kubeconfig and token, and reloads systemd. While the user's systemd instance
-does not answer, leave removes nothing.
+environment; if the agent is not running, it takes the default under the
+`XDG_DATA_HOME` the unit sets (join pins one) and says which directory it
+used, and it refuses when the unit sets none. It then stops and disables the
+unit, runs the agent's `stop-engines` with that state directory, removes the
+unit, kubeconfig and token, and reloads systemd. If the agent is still
+running after the disable, or `stop-engines` fails, leave says so and leaves
+the engines, the unit, the kubeconfig and the token in place; run it again.
+While the user's systemd instance does not answer, leave removes nothing.
+
+A `llmkube-metal-agent.service` that join did not write is left running, and
+leave also leaves the kubeconfig and token in the default state directory,
+which that agent may use, and lists them.
 
 The unit sets `KillMode=process`: stopping or restarting it stops the agent
 but not the engines it started, which the next agent adopts, as on a Mac.
@@ -250,6 +257,17 @@ only for the order of `files` and `dns`, with no mDNS. A `.local` name that
 `getent hosts` resolves through
 `mdns4_minimal` therefore fails with
 `lookup <name>.local on <dns-server>:53: no such host`.
+
+`getent -s files hosts <name>` shows whether `/etc/hosts` itself has the
+name; plain `getent hosts` may answer through mDNS and hide a missing line.
+Where cloud-init manages `/etc/hosts` (`grep -r manage_etc_hosts
+/etc/cloud`), it rewrites the file from a template at every boot, so a line
+added only to `/etc/hosts` is gone after the next reboot. Add it to the
+template for the host's distribution as well
+(`/etc/cloud/templates/hosts.<distro>.tmpl`), or give `token create --server`
+an IP address or a DNS name (with `--tls-server-name` if the API server's
+certificate does not name it). Raspberry Pi OS is such a host; see
+[Raspberry Pi 5 with an AI HAT+ 2](/docs/guides/linux-host-agent/hailo#raspberry-pi-5-with-an-ai-hat-2).
 
 ```yaml
 apiVersion: v1
@@ -313,8 +331,10 @@ wait for the `MetalNode` to report `Reachable=True`:
 kubectl get metalnode edge-1 -n edge
 ```
 
-To remove the host, stop the agent and run `llmkube metal remove edge-1 -n
-edge` where you have cluster access.
+To remove the host, stop the agent, delete its kubeconfig and token, and run
+`llmkube metal remove edge-1 -n edge` where you have cluster access.
+`llmkube metal leave` leaves an agent it did not install running, and its
+files in place.
 
 ## Engines
 
@@ -333,9 +353,9 @@ tensorfold` on a Model whose accelerator is not `metal` runs as a pod (see
   daemon on `--ollama-port` (11434, Ollama's default) and does not start it.
   Run the daemon under its own supervisor, listening on `127.0.0.1`
   (`OLLAMA_HOST=127.0.0.1`): the agent warns when it also answers on the
-  host's address, where it bypasses the ingress. hailo-ollama on a Hailo-10H
-  is such a daemon: use `runtime: ollama` with a `hailo://` source (see
-  [Hailo-10H hosts](#hailo-10h-hosts)).
+  host's address, where it bypasses the ingress. An accelerator's
+  Ollama-compatible daemon is served the same way (see
+  [Accelerators](#accelerators)).
 - **llama.cpp** (`runtime: llamacpp`, and the agent's default `--runtime
   llama-server`): the agent starts `llama-server`, found in `/opt/homebrew/bin`,
   `/usr/local/bin` or `/usr/bin`, or named with `--llama-server`. It is
@@ -357,10 +377,11 @@ cgroup v1, as on a hybrid v1/v2 host, the agent warns once at startup that
 its memory figures are the host's: it then admits engines against host
 memory, while the v1 limit can still OOM-kill them.
 
-Ollama and hailo-ollama are daemons the agent only talks to, running outside
-its cgroup, so `runtime: ollama` services are admitted against the host's
-`MemTotal` and `MemAvailable`, whatever the agent's own limit, and the memory
-watchdog never picks one to evict. `llmkube_metal_agent_memory_budget_bytes`
+Ollama and Ollama-compatible daemons such as
+[hailo-ollama](/docs/guides/linux-host-agent/hailo) are daemons the agent only
+talks to, running outside its cgroup, so `runtime: ollama` services are
+admitted against the host's `MemTotal` and `MemAvailable`, whatever the agent's
+own limit, and the memory watchdog never picks one to evict. `llmkube_metal_agent_memory_budget_bytes`
 reports that host-wide budget.
 
 For a fit decision that does not depend on the machine, as in tests, set
@@ -369,217 +390,31 @@ engine is admitted against (the cgroup's, or the host's for Ollama) is
 clamped to it with a `MemoryBudgetClamped` Warning event, unless the agent
 runs with `--allow-model-memory-budget-override`.
 
-## Hailo-10H hosts
+## Accelerators
 
-Hailo's [hailo-ollama](https://github.com/hailo-ai/hailo_model_zoo_genai)
-serves an Ollama-compatible API on a Hailo-10H. It runs on HailoRT and the
-Hailo PCIe driver; hailo-ollama 5.1.1 matches HailoRT 5.1.1. Install those for
-your board first (on a Raspberry Pi 5, see
-[below](#raspberry-pi-5-with-an-ai-hat-2)); `hailortcli fw-control identify`
-should then report a `HAILO10H` device.
+An accelerator on a Linux host is served through its engine, with the same
+join, engine and memory rules as above. Each has a page of its own:
 
-### Install hailo-ollama
+- [Hailo-10H](/docs/guides/linux-host-agent/hailo): hailo-ollama on a
+  Hailo-10H, tested on a Raspberry Pi 5 with an AI HAT+ 2. It covers installing
+  and starting hailo-ollama, serving `hailo://` models, one `hailo://`
+  InferenceService per host, the known limits, and testing without the
+  hardware.
 
-hailo-ollama 5.1.1 is Hailo's `hailo_gen_ai_model_zoo` package, for arm64:
+## End-to-end tests
 
-```sh
-curl -fLO https://dev-public.hailo.ai/2025_12/Hailo10/hailo_gen_ai_model_zoo_5.1.1_arm64.deb
-sudo dpkg -i hailo_gen_ai_model_zoo_5.1.1_arm64.deb
-```
-
-hailo-ollama 5.1.1 takes its listen address only from `hailo-ollama.json`,
-and the packaged one (`/etc/xdg/hailo-ollama/hailo-ollama.json`) listens on
-`0.0.0.0:8000`, an unauthenticated API on your network. Give the user that
-runs it a copy listening on `127.0.0.1`, which hailo-ollama reads first:
-
-```sh
-mkdir -p ~/.config/hailo-ollama
-sed 's/"0.0.0.0"/"127.0.0.1"/' \
-  /etc/xdg/hailo-ollama/hailo-ollama.json \
-  > ~/.config/hailo-ollama/hailo-ollama.json
-```
-
-The package's install script makes `/usr/share/hailo-ollama/models`, where
-hailo-ollama 5.1.1 caches the HEFs it pulls, writable by every user.
-
-### Start hailo-ollama at boot
-
-The package does not start hailo-ollama at boot. Run it as a systemd user
-service, and turn on lingering so that user's services start at boot without
-a login session:
-
-```sh
-mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/hailo-ollama.service <<'EOF'
-[Unit]
-Description=hailo-ollama on a Hailo-10H
-
-[Service]
-ExecStart=/usr/bin/hailo-ollama
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-EOF
-systemctl --user daemon-reload
-systemctl --user enable --now hailo-ollama.service
-sudo loginctl enable-linger "$USER"
-```
-
-Run the agent with `--runtime ollama --ollama-port 8000`, hailo-ollama's
-port. With `llmkube metal join`, pass them as `--agent-arg runtime=ollama
---agent-arg ollama-port=8000`; a re-join keeps them. The agent finds
-hailo-ollama's manifests the way hailo-ollama does (see
-[Serve a hailo:// model](#serve-a-hailo-model)); if hailo-ollama runs as
-another user or with another data directory, also pass
-`--agent-arg hailo-manifests-dir=<its models/manifests directory>`.
-
-### Serve a hailo:// model
-
-Name the model with a `hailo://` source: a tag in the model zoo of the
-installed hailo-ollama, which `GET /hailo/v1/list` lists. hailo-ollama 5.1.1
-has `qwen2.5-instruct:1.5b`, `qwen2.5-coder:1.5b`, `qwen2:1.5b`, `llama3.2:3b`
-and `deepseek_r1_distill_qwen:1.5b`. hailo-ollama maps the tag to a HEF
-compiled for the Hailo-10H through the manifests it installs, and pulls it
-from Hailo's model host (`dev-public.hailo.ai`) into its own cache, so neither
-the controller nor the agent downloads anything. The Model needs
-`accelerator: metal`, or the controller marks it Failed with `InvalidSource`.
-The InferenceService needs `runtime: ollama`; one that leaves `spec.runtime`
-empty takes the agent's `--runtime`. The agent refuses any other runtime: one
-the host has, such as llama.cpp with llama-server installed, with
-`RuntimeCannotServeSource`, and one it does not have (llama.cpp without
-llama-server, or a macOS-only one) earlier, with `RuntimeNotAvailable`. With the validating webhook enabled (multitenancy),
-an InferenceService that names another runtime is rejected when it is
-created. The tag must be `name:tag`, as `GET /hailo/v1/list` spells it:
-hailo-ollama has no default tag, so a bare `name` is refused, and so is a
-`/`, which could name another registry.
-
-```yaml
-apiVersion: inference.llmkube.dev/v1alpha1
-kind: Model
-metadata:
-  name: qwen25-15b
-spec:
-  source: hailo://qwen2.5-instruct:1.5b
-  hardware:
-    accelerator: metal
----
-apiVersion: inference.llmkube.dev/v1alpha1
-kind: InferenceService
-metadata:
-  name: qwen-hailo
-spec:
-  modelRef: qwen25-15b
-  runtime: ollama
-  replicas: 1
-```
-
-Like any Model change, editing the source does not restart a running
-service, and neither does restarting the agent, which re-attaches it; change
-the InferenceService's spec to pick it up.
-
-Before it pulls, the agent checks that the daemon on `--ollama-port` is
-hailo-ollama (it serves `GET /hailo/v1/list`) and that it lists the tag. On a
-host running stock Ollama the check fails the start (`StartFailed`, retried
-on the restart backoff) instead of pulling a different model under the same
-name. hailo-ollama answers the pull only once the HEF is
-on disk; the agent waits up to two hours for it.
-
-Memory admission sizes a `hailo://` model the way it sizes an `https://` one,
-with a HEAD request and nothing downloaded. The agent reads the HEF's SHA-256
-(`hef_h10h`) from hailo-ollama's manifest for the tag,
-`<name>/<tag>/manifest.json` under the manifests directory, and HEADs
-`<--hailo-library-url>/blob/sha256_<digest>`. By default the agent finds the
-manifests directory the way hailo-ollama does, from its own user's
-environment: the first `hailo-ollama` directory under `$XDG_DATA_HOME`
-(`~/.local/share`), then `$XDG_DATA_DIRS` (`/usr/share:/usr/local/share`),
-plus `models/manifests`. For the package that is
-`/usr/share/hailo-ollama/models/manifests`. When hailo-ollama runs as another
-user or with other XDG data directories, set `--hailo-manifests-dir` to its
-manifests directory; otherwise admission cannot size the model, and the
-error names the path it tried. The HEAD is guarded against private
-addresses like any other download and verifies TLS against the system's CA
-certificates. `dev-public.hailo.ai` is public, so it needs no
-`--allowed-download-hosts` entry; that flag only lets a private, loopback or
-link-local address through, which matters when `--hailo-library-url` points
-at a mirror on your network or at the simulator.
-
-### Known limits
-
-Checked on a Raspberry Pi 5 with an AI HAT+ 2:
-
-- Clients must send the hailo-ollama tag (`qwen2.5-instruct:1.5b`) as
-  `model` in the request body. Nothing rewrites the service's model name.
-- hailo-ollama serves only chat and generation. Through the relay it
-  answers `GET /`, `POST /api/chat`, `POST /api/generate`, `GET /api/tags`,
-  `POST /api/show`, `GET /api/version`, `GET /api/ps` and
-  `POST /v1/chat/completions`. It answers 404 on `/api/embed`,
-  `/api/embeddings`, `/health`, `/metrics`, `/v1/models`, `/v1/models/{id}`,
-  `/v1/completions`, `/v1/embeddings` and `/v1/responses`, which the ingress
-  forwards for `runtime: ollama`, so a 404 on those comes from hailo-ollama,
-  not the routing. The agent calls two of its other routes, `POST /api/pull`
-  and `GET /hailo/v1/list`, on the host only. The ingress forwards neither of
-  them, nor `DELETE /api/delete`.
-- `created` in `/v1/chat/completions` is in nanoseconds.
-- Requests need `Content-Type: application/json`.
-- hailo-ollama keeps one model loaded and reloads on every switch, so run one
-  `InferenceService` per Hailo-10H.
-- hailo-ollama runs one generation at a time and does not stop one when its
-  client disconnects, so a request that times out keeps the device busy until
-  its answer is done, and the next request waits behind it. Set `max_tokens`
-  on requests to bound that.
-- A HEF has no header the agent can read a model's shape from, so the memory
-  estimate is the HEF's size times 1.2 plus 512 MiB: 3.1 GiB for
-  `qwen2.5-instruct:1.5b`, whose HEF is 2.2 GiB. The budget it is checked
-  against is the host's RAM, not the Hailo-10H's own memory. To test the device's limit, use the simulator's
-  `HAILO_SIM_DEVICE_MEMORY`.
-
-### Raspberry Pi 5 with an AI HAT+ 2
-
-The AI HAT+ 2 is a Hailo-10H with 8 GB of its own memory on the Pi 5's PCIe
-connector. Raspberry Pi ships HailoRT 5.1.1 and the driver for it in its apt
-repository. Install them and reboot:
-
-```sh
-sudo apt install dkms hailo-h10-all
-sudo reboot
-```
-
-Then install and start hailo-ollama as above, and join the Pi with
-`llmkube metal join` and the two `--agent-arg` flags; the tested Pi runs the
-agent and hailo-ollama as systemd user units with lingering on.
-
-- Raspberry Pi OS runs the Pi 5 on a kernel with 16K pages
-  (`6.18.50+rpt-rpi-2712`). The agent, `hailo-h10-all` and hailo-ollama run
-  on it.
-- The Pi 5 has no battery-backed clock and boots with the last saved time
-  until network time corrects it. Without network time, the agent's
-  heartbeats look stale and TLS certificate checks can fail.
-
-## Testing without a Hailo-10H
-
-`test/hailosim` builds the real hailo-ollama server against HailoRT's headers
-and a fake `libhailort` that emulates a Hailo-10H. See its
-[README](https://github.com/defilantech/LLMKube/tree/main/test/hailosim) for
-the settings it takes.
-
-```sh
-make docker-build-hailo-sim
-docker run --rm -p 8000:8000 localhost/llmkube-hailo-sim:dev
-hack/hailo-probe.sh http://127.0.0.1:8000
-```
-
-`hack/hailo-probe.sh` checks every endpoint the agent's Ollama executor and
-ingress use. Run it on a real host to compare against the simulator.
-
-To serve a `hailo://` model from the simulator, start it with `--name
-hailo-sim` and run an agent in its network namespace (`docker run --network
-container:hailo-sim`) with `--runtime ollama --ollama-port 8000`, as on a
-real host. The agent then sizes models from the simulator instead of Hailo's
-library: copy the manifests out of the container (`docker cp
-hailo-sim:/usr/share/hailo-ollama/models/manifests ./manifests`), mount them
-into the agent's container, and pass `--hailo-manifests-dir` with their path,
-`--hailo-library-url http://127.0.0.1:8001` (the simulator's
-`HAILO_SIM_LIBRARY_LISTEN`) and `--allowed-download-hosts 127.0.0.1`, since
-the size check refuses loopback addresses that the allowlist does not name.
+`make test-e2e-host-agent` runs the agent end to end in kind.
+`hack/e2e-host-agent.sh` is a generic Linux host-agent e2e harness: the
+operator, and two Linux agents in containers, each in a namespace of its own
+next to an engine. For any engine it checks that both pass the dial-back and
+that each serves its own service through the relay and only its own. An engine
+suite in `hack/e2e-host-agent/`, picked with `E2E_SUITE`, supplies the engine,
+the model and checks of its own; the harness's header describes what a suite
+defines. Each suite's engine page lists what it checks: the Hailo-10H suite
+(`hailo`, the default) is on the
+[Hailo-10H page](/docs/guides/linux-host-agent/hailo#testing-without-a-hailo-10h).
+`KEEP=true` leaves the cluster, containers and namespaces up, and the next run
+removes the containers and namespaces first. CI runs every suite in the `test-e2e-host-agent.yml` workflow, on pull
+requests and pushes to `main` that touch what the agent, the CLI, the operator
+or the relay are built from, the harness or a suite. It is not a required
+check, so a failure does not block a merge.

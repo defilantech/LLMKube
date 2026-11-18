@@ -186,7 +186,7 @@ func TestMetalTokenCreateCreatesExactlyThePerMacObjects(t *testing.T) {
 		t.Errorf("payload = %v, want namespace %s mac mac-a server %s", p, ns, cfg.Host)
 	}
 	if !strings.HasPrefix(lines[1], "valid for 30 minutes (until ") ||
-		!strings.HasSuffix(lines[1], "), single use, Mac mac-a in namespace "+ns) {
+		!strings.HasSuffix(lines[1], "), single use, host mac-a in namespace "+ns) {
 		t.Errorf("validity line = %q", lines[1])
 	}
 	if lines[2] != "CA pin: "+p.Pin {

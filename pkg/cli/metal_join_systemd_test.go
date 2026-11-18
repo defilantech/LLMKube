@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -113,7 +114,7 @@ func (m *fakeLinux) host(t *testing.T) metalHost {
 		username:      m.username,
 		xdgDataHome:   m.xdgDataHome,
 		xdgRuntimeDir: m.xdgRuntimeDir,
-		lingering:     func() (bool, error) { return m.lingering, m.lingerErr },
+		lingering:     func(context.Context) (bool, error) { return m.lingering, m.lingerErr },
 		procFile: func(pid int, name string) ([]byte, error) {
 			if raw, ok := m.procs[pid][name]; ok {
 				return raw, nil
@@ -196,10 +197,13 @@ func (m *fakeLinux) fragment() (string, []byte) {
 // readOnlySystemctl reports whether a systemctl --user call leaves what
 // systemd runs as it was.
 func readOnlySystemctl(call string) bool {
-	return call == "daemon-reload" || strings.HasPrefix(call, "show ") || strings.HasPrefix(call, "cat ")
+	return call == "daemon-reload" || strings.HasPrefix(call, "show ")
 }
 
-const fakeManagerShow = "show --property=UnitPath --property=Environment"
+const (
+	fakeManagerShow   = "show --property=UnitPath --property=Environment"
+	fakeUnitFilesShow = "show --property=FragmentPath --property=DropInPaths " + systemdAgentUnit
+)
 
 func (m *fakeLinux) systemctl(_ context.Context, args ...string) (string, error) {
 	call := strings.Join(args, " ")
@@ -228,23 +232,9 @@ func (m *fakeLinux) systemctl(_ context.Context, args ...string) (string, error)
 				m.loadedDropIns = append(m.loadedDropIns, d)
 			}
 		}
-	case "cat " + systemdAgentUnit:
-		var b strings.Builder
-		if path, raw := m.fragment(); path != "" {
-			b.WriteString("# " + path + "\n" + string(raw))
-		}
-		for _, d := range m.loadedDropIns {
-			raw, err := os.ReadFile(d)
-			if err != nil {
-				return "", fmt.Errorf("systemctl --user %s: exit status 1: Failed to cat %s: %w", call, d, err)
-			}
-			b.WriteString("\n# " + d + "\n" + string(raw))
-		}
-		if b.Len() == 0 {
-			return "", errors.New("systemctl --user " + call + ": exit status 1: No files found for " +
-				systemdAgentUnit + ".")
-		}
-		return b.String(), nil
+	case fakeUnitFilesShow:
+		fragment, _ := m.fragment()
+		return "FragmentPath=" + fragment + "\nDropInPaths=" + strings.Join(m.loadedDropIns, " ") + "\n", nil
 	case "stop " + systemdAgentUnit:
 		m.active = m.stuck
 	case "enable --now " + systemdAgentUnit:
@@ -363,7 +353,7 @@ func TestSystemdJoinSetsUpTheAgent(t *testing.T) {
 			t.Errorf("the unit has no %q line:\n%s", line, host.startedUnit)
 		}
 	}
-	wantCalls := []string{fakeManagerShow, "daemon-reload", "cat " + systemdAgentUnit, "daemon-reload",
+	wantCalls := []string{fakeManagerShow, "daemon-reload", fakeUnitFilesShow, "daemon-reload",
 		"stop " + systemdAgentUnit, "enable --now " + systemdAgentUnit}
 	if got := host.systemctlCalls(); strings.Join(got, "; ") != strings.Join(wantCalls, "; ") {
 		t.Errorf("systemctl --user calls %q, want %q", got, wantCalls)
@@ -733,7 +723,7 @@ func TestSystemdLeaveUndoesJoin(t *testing.T) {
 		}
 	}
 	requireExist(t, "leave", identity)
-	wantCalls := []string{fakeManagerShow, "daemon-reload", "cat " + systemdAgentUnit,
+	wantCalls := []string{fakeManagerShow, "daemon-reload", fakeUnitFilesShow,
 		"disable --now " + systemdAgentUnit,
 		"show --property=ActiveState " + systemdAgentUnit,
 		"agent " + host.agentBin + " " + strings.Join(metaljoin.StopEnginesArgs(
@@ -813,10 +803,213 @@ func TestSystemdLeaveRemovesNothingWithoutTheInstance(t *testing.T) {
 	requireExist(t, "leave without the instance", paths.Unit, paths.Kubeconfig, paths.Token)
 }
 
+// joinWithStateDirlessDropIn joins host and adds a drop-in whose ExecStart
+// names no --state-dir, with the extra [Service] lines env.
+func joinWithStateDirlessDropIn(t *testing.T, host *fakeLinux, ns, env string) metalAgentPaths {
+	t.Helper()
+	if err := os.WriteFile(host.agentBin, []byte("#!/bin/sh\n# "+metaljoin.StopEnginesCommand+"\n"),
+		0o755); err != nil { //nolint:gosec // G306: an executable
+		t.Fatal(err)
+	}
+	joinString, _ := issueJoinString(t, ns)
+	if _, stderr, err := runMetal(t, "join", joinString, "--wait", "0"); err != nil {
+		t.Fatalf("join: %v\n%s", err, stderr)
+	}
+	paths := host.paths()
+	dropIn := filepath.Join(t.TempDir(), "override.conf")
+	if err := os.WriteFile(dropIn, []byte("[Service]\nExecStart=\nExecStart="+host.agentBin+" --kubeconfig "+
+		paths.Kubeconfig+" --namespace "+ns+"\n"+env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host.dropIns = []string{dropIn}
+	return paths
+}
+
+// TestSystemdLeaveUsesTheUnitsDataHome: with an ExecStart that names no
+// --state-dir and no agent running, stop-engines gets the default state
+// directory under the XDG_DATA_HOME the unit's Environment= settings give
+// the agent, the last one winning, read as systemd reads Environment=:
+// quotes and C escapes undone, %h and %% expanded, $ literal. leave says
+// which directory it used, and refuses a specifier it does not expand.
+func TestSystemdLeaveUsesTheUnitsDataHome(t *testing.T) {
+	_, _, ns := metalEnvtest(t)
+	for _, tc := range []struct {
+		name, env, want, refusal string
+	}{
+		{"quoted", `Environment="XDG_DATA_HOME=/srv/data"` + "\n", "/srv/data/llmkube/metal-agent", ""},
+		{"home and percent specifiers", "Environment=XDG_DATA_HOME=%h/data%%\n", "/data%/llmkube/metal-agent", ""},
+		{"a dollar sign and an escape", `Environment='XDG_DATA_HOME=/srv/$x\x41'` + "\n", "/srv/$xA/llmkube/metal-agent", ""},
+		{"an unknown specifier", "Environment=XDG_DATA_HOME=%Z/data\n", "", "specifier %Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := newFakeLinux(t)
+			paths := joinWithStateDirlessDropIn(t, host, ns, tc.env)
+			want := tc.want
+			if strings.HasPrefix(want, "/data") {
+				want = host.home + want
+			}
+			host.active, host.calls = false, nil
+			stdout, _, err := runMetal(t, "leave")
+			if tc.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refusal) {
+					t.Errorf("leave: err = %v, want a refusal naming %q", err, tc.refusal)
+				}
+				requireExist(t, "a refused leave", paths.Unit, paths.Kubeconfig, paths.Token)
+				return
+			}
+			if err != nil {
+				t.Fatalf("leave: %v", err)
+			}
+			if runs := agentRuns(host.calls); len(runs) != 1 || !strings.Contains(runs[0], "--state-dir "+want) {
+				t.Errorf("stop-engines runs %q, want one with --state-dir %s", runs, want)
+			}
+			if !strings.Contains(stdout, "using the state directory "+want) {
+				t.Errorf("leave does not say which state directory it used: %q", stdout)
+			}
+			for _, f := range []string{paths.Unit, paths.Kubeconfig, paths.Token} {
+				if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s after leave: %v, want removed", f, err)
+				}
+			}
+		})
+	}
+}
+
+// TestSystemdLeaveRefusesARunningAgentItCannotRead: an agent that runs but
+// whose environment cannot be read, or sets neither HOME nor XDG_DATA_HOME,
+// is refused, saying it runs, rather than given the unit's XDG_DATA_HOME.
+func TestSystemdLeaveRefusesARunningAgentItCannotRead(t *testing.T) {
+	_, _, ns := metalEnvtest(t)
+	const pid = 4242
+	for name, procs := range map[string]map[string][]byte{
+		"environ unreadable": {},
+		"no HOME":            {"environ": []byte("PATH=/usr/bin\x00")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := newFakeLinux(t)
+			paths := joinWithStateDirlessDropIn(t, host, ns, "")
+			host.active, host.pid, host.calls = true, pid, nil
+			host.procs = map[int]map[string][]byte{pid: procs}
+			stdout, _, err := runMetal(t, "leave")
+			if err == nil || !strings.Contains(err.Error(), "the agent is running (PID 4242)") {
+				t.Errorf("leave: err = %v, want a refusal saying the agent runs", err)
+			}
+			if strings.Contains(stdout, "is not running") {
+				t.Errorf("leave says the running agent is not running: %q", stdout)
+			}
+			requireExist(t, "a refused leave", paths.Unit, paths.Kubeconfig, paths.Token)
+			if runs := agentRuns(host.calls); len(runs) != 0 {
+				t.Errorf("a refused leave ran %q", runs)
+			}
+		})
+	}
+}
+
+// TestSystemdUnitDirWithASpacedHome: systemctl show quotes a UnitPath entry
+// with a space, as systemd 257 prints it for a home of "/home/a b", and the
+// unit directory and search order come out of the quoted entries.
+func TestSystemdUnitDirWithASpacedHome(t *testing.T) {
+	const show = "UnitPath=\"/home/a b/.config/systemd/user.control\" /run/user/1001/systemd/transient " +
+		"\"/home/a b/.config/systemd/user\" /etc/systemd/user /usr/lib/systemd/user\n" +
+		"Environment=\"HOME=/home/a b\" LANG=C.UTF-8\n"
+	host := metalHost{home: "/home/a b", systemctl: func(context.Context, ...string) (string, error) {
+		return show, nil
+	}}
+	manager, err := readSystemdManager(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := systemdUnitDir(host, manager)
+	if err != nil || dir != "/home/a b/.config/systemd/user" {
+		t.Fatalf("unit directory %q, %v; want /home/a b/.config/systemd/user", dir, err)
+	}
+	if !unitPathBefore(manager.unitPath, "/run/user/1001/systemd/transient", dir) ||
+		unitPathBefore(manager.unitPath, "/etc/systemd/user", dir) {
+		t.Errorf("search order of %q is wrong around %s", manager.unitPath, dir)
+	}
+}
+
+func TestSplitSystemdEnvironment(t *testing.T) {
+	specs := systemdSpecifiers(metalHost{home: "/home/u", username: "u", uid: 1000})
+	for in, want := range map[string]string{
+		`A=1 "B=two words" C=$D`:   "A=1|B=two words|C=$D",
+		`X=%h:%u:%U:%t:%%`:         "X=/home/u:u:1000:/run/user/1000:%",
+		`'Y=\x41\n'`:               "Y=A\n",
+		`Z="a\"b"`:                 `Z=a"b`,
+		`XDG_DATA_HOME=/srv/$HOME`: "XDG_DATA_HOME=/srv/$HOME",
+	} {
+		got, err := splitSystemdEnvironment(in, specs)
+		if err != nil || strings.Join(got, "|") != want {
+			t.Errorf("%s: %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for in, want := range map[string]string{"X=%Z": "specifier %Z", "X=%": "lone %", `X="a`: "unterminated"} {
+		if _, err := splitSystemdEnvironment(in, specs); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", in, err, want)
+		}
+	}
+	if _, err := splitSystemdEnvironment("X=%u", systemdSpecifiers(metalHost{uid: 1000})); err == nil {
+		t.Error("%u with no user name: want an error")
+	}
+
+	// systemd splits and unquotes first, then expands each word's
+	// specifiers, so a home with a space stays one value.
+	spaced := systemdSpecifiers(metalHost{home: "/home/a b", username: "ab", uid: 1000})
+	got, err := splitSystemdEnvironment("XDG_DATA_HOME=%h/data Y=1", spaced)
+	if err != nil || strings.Join(got, "|") != "XDG_DATA_HOME=/home/a b/data|Y=1" {
+		t.Errorf("%%h with a space: %q, %v; want XDG_DATA_HOME=/home/a b/data and Y=1", got, err)
+	}
+}
+
+// TestSystemdLeaveSaysWhatDisableDid: a leave that stops short after
+// disable --now says the unit is disabled, and stopped when it is, and that
+// the engines and files were left alone.
+func TestSystemdLeaveSaysWhatDisableDid(t *testing.T) {
+	_, _, ns := metalEnvtest(t)
+	host := newFakeLinux(t)
+	if err := os.WriteFile(host.agentBin, []byte("#!/bin/sh\n# "+metaljoin.StopEnginesCommand+"\n"),
+		0o755); err != nil { //nolint:gosec // G306: an executable
+		t.Fatal(err)
+	}
+	joinString, _ := issueJoinString(t, ns)
+	if _, stderr, err := runMetal(t, "join", joinString, "--wait", "0"); err != nil {
+		t.Fatalf("join: %v\n%s", err, stderr)
+	}
+	paths := host.paths()
+	for _, tc := range []struct {
+		name  string
+		setup func()
+		want  []string
+	}{
+		{"still active", func() { host.stuck = true }, []string{
+			"disable --now disabled " + systemdAgentUnit, "the agent is not stopped (active)",
+			"left its engines running and the unit, kubeconfig and token in place"}},
+		{"stop-engines fails", func() {
+			host.stuck = false
+			host.onAgent = func([]string) error { return errors.New("exit status 1") }
+		}, []string{"the agent is stopped and " + systemdAgentUnit + " disabled",
+			"could not stop all its engines and left the unit, kubeconfig and token in place"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup()
+			_, _, err := runMetal(t, "leave")
+			for _, want := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("leave: err = %v, want %q", err, want)
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), "nothing was stopped") {
+				t.Errorf("leave says nothing was stopped after disable --now: %v", err)
+			}
+			requireExist(t, "a refused leave", paths.Unit, paths.Kubeconfig, paths.Token)
+		})
+	}
+}
+
 // TestSystemdLeaveStopsTheRunningAgentsEngines: with a drop-in's ExecStart
 // that names no --state-dir, stop-engines gets the state directory the
 // running agent's environment in /proc gives it, here moved by a drop-in;
-// with neither, leave refuses.
+// with neither that nor an XDG_DATA_HOME in the unit, leave refuses.
 func TestSystemdLeaveStopsTheRunningAgentsEngines(t *testing.T) {
 	_, _, ns := metalEnvtest(t)
 	host := newFakeLinux(t)
@@ -831,12 +1024,13 @@ func TestSystemdLeaveStopsTheRunningAgentsEngines(t *testing.T) {
 	paths := host.paths()
 	dropIn := filepath.Join(t.TempDir(), "override.conf")
 	if err := os.WriteFile(dropIn, []byte("[Service]\nExecStart=\nExecStart="+host.agentBin+" --kubeconfig "+
-		paths.Kubeconfig+" --namespace "+ns+"\n"), 0o600); err != nil {
+		paths.Kubeconfig+" --namespace "+ns+"\nEnvironment=\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	host.dropIns = []string{dropIn}
 
-	// Not running: nothing says where the engine records are.
+	// Not running, and the drop-in clears the unit's XDG_DATA_HOME: nothing
+	// says where the engine records are.
 	host.active, host.calls = false, nil
 	_, _, err := runMetal(t, "leave")
 	if err == nil || !strings.Contains(err.Error(), "names no --state-dir") {
@@ -937,6 +1131,86 @@ func TestSystemdReachHint(t *testing.T) {
 	}
 }
 
+// TestUserLingersReadsTheLingerFile: logind's file for the user means
+// lingering is on, no file means off, and any other failure to read it means
+// it cannot tell.
+func TestUserLingersReadsTheLingerFile(t *testing.T) {
+	prev := lingerDir
+	t.Cleanup(func() { lingerDir = prev })
+	noLoginctl := func(...string) (string, error) {
+		t.Error("loginctl asked for a user whose name is known")
+		return "", nil
+	}
+
+	lingerDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(lingerDir, "agent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := userLingers("agent", 1000, noLoginctl); !on || err != nil {
+		t.Errorf("linger file present: %t, %v; want true", on, err)
+	}
+	if on, err := userLingers("other", 1001, noLoginctl); on || err != nil {
+		t.Errorf("no linger file: %t, %v; want false", on, err)
+	}
+
+	// A file where the directory should be: stat fails with ENOTDIR, which
+	// says nothing about lingering.
+	lingerDir = filepath.Join(lingerDir, "agent")
+	if on, err := userLingers("agent", 1000, noLoginctl); on || err == nil {
+		t.Errorf("unreadable linger directory: %t, %v; want an error", on, err)
+	}
+}
+
+// TestRunLoginctlTimesOut: a loginctl that does not answer gives up after
+// loginctlTimeout with an error, which join reports as "could not tell".
+func TestRunLoginctlTimesOut(t *testing.T) {
+	prev := loginctlTimeout
+	loginctlTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { loginctlTimeout = prev })
+	bin := filepath.Join(t.TempDir(), "loginctl")
+	hang := []byte("#!/bin/sh\nexec sleep 30\n")
+	if err := os.WriteFile(bin, hang, 0o755); err != nil { //nolint:gosec // G306: an executable
+		t.Fatal(err)
+	}
+	start := time.Now()
+	on, err := userLingers("", 1000, func(args ...string) (string, error) {
+		return runLoginctl(context.Background(), bin, args...)
+	})
+	if on || err == nil || !strings.Contains(err.Error(), "did not answer within") {
+		t.Errorf("a loginctl that hangs: %t, %v; want an error that it did not answer", on, err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("gave up after %s, want about %s", took, loginctlTimeout)
+	}
+}
+
+// TestRunLoginctlReportsTheCallersContext: a caller's context that ends
+// first, cancelled or with a shorter deadline, is reported as itself, not as
+// loginctl not answering.
+func TestRunLoginctlReportsTheCallersContext(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "loginctl")
+	hang := []byte("#!/bin/sh\nexec sleep 30\n")
+	if err := os.WriteFile(bin, hang, 0o755); err != nil { //nolint:gosec // G306: an executable
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	short, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelShort()
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want error
+	}{
+		"cancelled":        {cancelled, context.Canceled},
+		"shorter deadline": {short, context.DeadlineExceeded},
+	} {
+		_, err := runLoginctl(tc.ctx, bin, "show-user", "1000")
+		if !errors.Is(err, tc.want) || strings.Contains(fmt.Sprint(err), "did not answer within") {
+			t.Errorf("%s: err = %v, want %v and not a timeout of loginctl", name, err, tc.want)
+		}
+	}
+}
+
 // TestUserLingers: with the user's name, lingering is logind's linger file;
 // without it, loginctl answers by uid, and a failure is "cannot tell", which
 // join says rather than warning that lingering is off.
@@ -970,27 +1244,44 @@ func TestUserLingers(t *testing.T) {
 	}
 }
 
-// TestSplitSystemctlCat reads systemctl cat's output file by file, so a
-// drop-in's lines before its own section header do not join the previous
-// file's [Service].
-func TestSplitSystemctlCat(t *testing.T) {
-	out := "# /u/a.service\n[Service]\nExecStart=/a\n\n# /u/a.service.d/b.conf\nExecStart=/ignored\n" +
-		"# /not/a/header.conf\n[Service]\nEnvironment=X=1\n"
-	files := splitSystemctlCat(out)
-	if len(files) != 2 || files[0].path != "/u/a.service" || files[1].path != "/u/a.service.d/b.conf" {
-		t.Fatalf("files %+v, want the unit and one drop-in", files)
+// TestReadSystemdAgentUnitReadsTheFilesSystemdLists: the unit is the files
+// systemd names in FragmentPath and DropInPaths, so a comment in the unit
+// shaped like a drop-in's header stays part of the unit, and a drop-in's
+// lines before its own section header do not join the unit's [Service].
+func TestReadSystemdAgentUnitReadsTheFilesSystemdLists(t *testing.T) {
+	host := newFakeLinux(t)
+	paths := host.paths()
+	if err := os.MkdirAll(filepath.Dir(paths.Unit), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	u := systemdAgentUnitState{files: files}
-	if got, err := u.commandLine(); err != nil || strings.Join(got, " ") != "/a" {
-		t.Errorf("command line %q, %v; want /a", got, err)
+	fragment := "[Service]\nExecStart=/a\n\n# /home/agent/notes.conf\n[Service]\nExecStart=/a --extra\n"
+	if err := os.WriteFile(paths.Unit, []byte(fragment), 0o644); err != nil { //nolint:gosec // G306: a unit
+		t.Fatal(err)
 	}
-	if u.execStartDropIn() != "" {
-		t.Errorf("a drop-in's ExecStart outside [Service] counts: %s", u.execStartDropIn())
+	dropIn := filepath.Join(t.TempDir(), "env.conf")
+	if err := os.WriteFile(dropIn, []byte("ExecStart=/ignored\n[Service]\nEnvironment=X=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host.dropIns = []string{dropIn}
+
+	u, err := readSystemdAgentUnit(context.Background(), host.host(t), paths.Unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(u.files) != 2 || u.files[0].path != paths.Unit || u.files[1].path != dropIn {
+		t.Fatalf("files %+v, want the unit and its drop-in", u.files)
+	}
+	if got, err := u.commandLine(); err != nil || strings.Join(got, " ") != "/a --extra" {
+		t.Errorf("command line %q, %v; want the unit's last ExecStart, /a --extra", got, err)
+	}
+	if d := u.execStartDropIn(); d != "" {
+		t.Errorf("a drop-in sets ExecStart: %s; want none", d)
 	}
 }
 
 // TestSystemdLeaveLeavesAUnitJoinDidNotWrite: leave neither stops nor
-// removes a unit written another way.
+// removes a unit written another way, nor the kubeconfig and token in the
+// default state directory, which the agent it runs may use, and says so.
 func TestSystemdLeaveLeavesAUnitJoinDidNotWrite(t *testing.T) {
 	host := newFakeLinux(t)
 	paths := host.paths()
@@ -1001,6 +1292,14 @@ func TestSystemdLeaveLeavesAUnitJoinDidNotWrite(t *testing.T) {
 	if err := os.WriteFile(paths.Unit, []byte(own), 0o644); err != nil { //nolint:gosec // G306: a unit
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{paths.Kubeconfig, paths.Token} {
+		if err := os.WriteFile(f, []byte("in use"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stdout, _, err := runMetal(t, "leave")
 	if err != nil {
 		t.Fatalf("leave: %v", err)
@@ -1008,9 +1307,15 @@ func TestSystemdLeaveLeavesAUnitJoinDidNotWrite(t *testing.T) {
 	if got, _ := os.ReadFile(paths.Unit); string(got) != own {
 		t.Errorf("leave left the unit %q; want it untouched", got)
 	}
+	requireExist(t, "leave of a unit join did not write", paths.Kubeconfig, paths.Token)
 	requireNoSystemdChange(t, host, "leave")
 	if !strings.Contains(stdout, "did not install it") {
 		t.Errorf("leave does not say why it left the agent: %q", stdout)
+	}
+	for _, f := range []string{paths.Kubeconfig, paths.Token} {
+		if !strings.Contains(stdout, "left "+f) {
+			t.Errorf("leave does not say it left %s: %q", f, stdout)
+		}
 	}
 }
 
@@ -1107,21 +1412,27 @@ func TestSystemdLeaveReloadsAfterAFailedRemoval(t *testing.T) {
 }
 
 // TestSystemdJoinSaysHowToStartAfterSystemctlFails: the string is used up
-// by then, so the error must say how to start the agent without a new one.
+// by then, so the error must say how to start the agent without a new one. A
+// failed stop fails join before enable --now, which would be a no-op on a
+// unit still active, and its hint restarts the unit instead.
 func TestSystemdJoinSaysHowToStartAfterSystemctlFails(t *testing.T) {
 	_, _, ns := metalEnvtest(t)
-	for _, step := range []string{"daemon-reload", "enable"} {
+	for step, hint := range map[string]string{"daemon-reload": systemdStartHint, "stop": systemdRestartHint,
+		"enable": systemdStartHint} {
 		t.Run(step, func(t *testing.T) {
 			host := newFakeLinux(t)
 			// The first daemon-reload is the one before join reads the unit.
 			host.failOn, host.failSkip = step, strings.Count(step, "daemon-reload")
 			joinString, _ := issueJoinString(t, ns)
 			_, _, err := runMetal(t, "join", joinString, "--wait", "0")
-			if err == nil || !strings.Contains(err.Error(), "start it with: "+systemdStartHint) {
-				t.Errorf("join with a failing %s: err = %v, want it to say %s", step, err, systemdStartHint)
+			if err == nil || !strings.Contains(err.Error(), "start it with: "+hint) {
+				t.Errorf("join with a failing %s: err = %v, want it to say %s", step, err, hint)
 			}
 			if _, err := os.Stat(host.paths().Unit); err != nil {
 				t.Errorf("the unit to start by hand is gone: %v", err)
+			}
+			if step == "stop" && slices.Contains(host.systemctlCalls(), "enable --now "+systemdAgentUnit) {
+				t.Errorf("join ran enable --now after a failed stop: %q", host.systemctlCalls())
 			}
 		})
 	}
@@ -1174,6 +1485,12 @@ func TestSystemdUnitExecStartReadsHandEdits(t *testing.T) {
 			[]string{"/opt/agent", "--a=b"}, ""},
 		{"escapes", `[Service]` + "\n" + `ExecStart=/opt/agent "--x=\x41\101\u00e9\s"` + "\n",
 			[]string{"/opt/agent", "--x=AAé "}, ""},
+		{"an escaped trailing backslash ends the line",
+			"[Service]\nExecStart=/opt/agent --x=a\\\\\n[Install]\nWantedBy=default.target\n",
+			[]string{"/opt/agent", `--x=a\`}, ""},
+		{"an odd run of trailing backslashes continues the line",
+			"[Service]\nExecStart=/opt/agent --x=a\\\\\\\n  --y\n",
+			[]string{"/opt/agent", `--x=a\`, "--y"}, ""},
 		{"an empty ExecStart resets it", "[Service]\nExecStart=/opt/agent\nExecStart=\n", nil, "no ExecStart"},
 		{"a specifier", "[Service]\nExecStart=%h/bin/agent\n", nil, "specifier"},
 		{"an environment variable", "[Service]\nExecStart=/opt/agent --home=$HOME\n", nil, "environment variable"},

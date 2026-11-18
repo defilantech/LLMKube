@@ -94,7 +94,7 @@ type metalHost struct {
 	username string
 	// lingering reports whether systemd keeps this user's instance running
 	// without a login session, or an error when it cannot tell.
-	lingering func() (bool, error)
+	lingering func(ctx context.Context) (bool, error)
 	// procFile reads /proc/<pid>/<name>.
 	procFile func(pid int, name string) ([]byte, error)
 	// lookPath finds a program on PATH.
@@ -154,10 +154,9 @@ var newMetalHost = func() (metalHost, error) {
 		listen:      net.Listen,
 		portHolders: lsofPortHolders,
 	}
-	h.lingering = func() (bool, error) {
+	h.lingering = func(ctx context.Context) (bool, error) {
 		return userLingers(h.username, h.uid, func(args ...string) (string, error) {
-			out, err := exec.Command("loginctl", args...).Output()
-			return string(out), err
+			return runLoginctl(ctx, "loginctl", args...)
 		})
 	}
 	h.procFile = func(pid int, name string) ([]byte, error) {
@@ -172,13 +171,49 @@ var newMetalHost = func() (metalHost, error) {
 	return h, nil
 }
 
+// lingerDir is where logind marks each user that lingers, with a file named
+// after the user.
+var lingerDir = "/var/lib/systemd/linger"
+
+// loginctlTimeout bounds one loginctl call. Join asks after it has spent the
+// join string, so a logind that does not answer must not hang it.
+var loginctlTimeout = 5 * time.Second
+
+// runLoginctl runs the loginctl at bin with args and returns its output,
+// giving up after loginctlTimeout.
+// A parent ctx that ends first (cancelled, or a shorter deadline) is
+// reported as its own error.
+func runLoginctl(ctx context.Context, bin string, args ...string) (string, error) {
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, loginctlTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	call := bin + " " + strings.Join(args, " ")
+	switch {
+	case parent.Err() != nil:
+		return "", fmt.Errorf("%s: %w", call, parent.Err())
+	case ctx.Err() != nil:
+		return "", fmt.Errorf("%s did not answer within %s", call, loginctlTimeout)
+	}
+	return string(out), err
+}
+
 // userLingers reports whether lingering is on for the user with username and
-// uid: from logind's /var/lib/systemd/linger/<username> when the name is
-// known, else from loginctl show-user <uid>, which logind answers by uid.
+// uid: from logind's linger file under lingerDir when the name is known, else
+// from loginctl show-user <uid>, which logind answers by uid. An error means
+// it cannot tell.
 func userLingers(username string, uid int, loginctl func(args ...string) (string, error)) (bool, error) {
 	if username != "" {
-		_, err := os.Stat(filepath.Join("/var/lib/systemd/linger", username))
-		return err == nil, nil
+		_, err := os.Stat(filepath.Join(lingerDir, username))
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, os.ErrNotExist):
+			return false, nil
+		}
+		return false, fmt.Errorf("read logind's linger file: %w", err)
 	}
 	out, err := loginctl("show-user", strconv.Itoa(uid), "--property=Linger", "--value")
 	if err != nil {
@@ -203,7 +238,7 @@ func currentUsername() string {
 	return os.Getenv("USER")
 }
 
-// metalAgentPaths are the files join writes on the Mac.
+// metalAgentPaths are the files join writes on the host.
 type metalAgentPaths struct {
 	// Dir is the agent's state directory (its --state-dir default), which
 	// also holds the ingress identity.
@@ -692,7 +727,7 @@ func explainJoinTokenError(err error) error {
 		return fmt.Errorf("the join string has expired or was already used; ask for a new one "+
 			"(llmkube metal token create): %w", err)
 	case apierrors.IsForbidden(err):
-		return fmt.Errorf("the join token may not mint this host's token; was the per-Mac Role changed? "+
+		return fmt.Errorf("the join token may not mint this host's token; was the per-host Role changed? "+
 			"Ask for a new join string (llmkube metal token create): %w", err)
 	}
 	return fmt.Errorf("mint the agent's token: %w", err)
@@ -1120,9 +1155,12 @@ To revoke it and delete the host's objects in the cluster, an admin runs
 
 On a Linux host, leave stops and disables the llmkube-metal-agent.service
 systemd user unit join installed, removes it, and reloads systemd --user. It
-finds the kubeconfig, token and state directory on the agent's command line.
-A unit join did not write is left running, and while this user's systemd
-instance does not answer, leave removes nothing.`,
+finds the kubeconfig, token and state directory on the agent's command line;
+without --state-dir there, it takes the running agent's, else the default
+under the XDG_DATA_HOME the unit sets, and says so. A unit join did not write
+is left running, with the kubeconfig and token in the default state
+directory, which that agent may use. While this user's systemd instance does
+not answer, leave removes nothing.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runMetalLeave(cmd)

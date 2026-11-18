@@ -317,6 +317,13 @@ const (
 	// other than ollama.
 	ReasonRuntimeCannotServeSource string = "RuntimeCannotServeSource"
 
+	// ReasonDeviceInUse is set when the service needs a device the host
+	// gives to one InferenceService at a time and another InferenceService
+	// holds it. The message names the device and the holder. The host's
+	// Hailo device is one: the agent serves one hailo:// InferenceService per
+	// host.
+	ReasonDeviceInUse string = "DeviceInUse"
+
 	// ReasonStartFailed is set when a start the agent did not refuse failed
 	// anyway: the engine exited while loading, the download failed (a full
 	// disk, say), or the engine did not answer its health check in time. The
@@ -353,6 +360,7 @@ var MetalAgentRefusalReasons = []string{
 	ReasonSourceSecretNotAllowed,
 	ReasonRuntimeNotAvailable,
 	ReasonRuntimeCannotServeSource,
+	ReasonDeviceInUse,
 	ReasonStartFailed,
 }
 

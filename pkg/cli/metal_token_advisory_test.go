@@ -84,7 +84,7 @@ func TestIsLoopbackHost(t *testing.T) {
 func TestWarnLoopbackJoinServer(t *testing.T) {
 	var log bytes.Buffer
 	warnLoopbackJoinServer(&log, "https://127.0.0.1:6443", false)
-	for _, want := range []string{"loopback", "only a Mac on this machine", "--server"} {
+	for _, want := range []string{"loopback", "only a host on this machine", "--server"} {
 		if !bytes.Contains(log.Bytes(), []byte(want)) {
 			t.Errorf("warning %q does not mention %q", log.String(), want)
 		}
@@ -97,7 +97,7 @@ func TestWarnLoopbackJoinServer(t *testing.T) {
 	// A loopback --server warns too, and names the address given.
 	log.Reset()
 	warnLoopbackJoinServer(&log, "https://127.0.0.1:6443", true)
-	for _, want := range []string{"--server https://127.0.0.1:6443 is a loopback address", "only a Mac on this machine"} {
+	for _, want := range []string{"--server https://127.0.0.1:6443 is a loopback address", "only a host on this machine"} {
 		if !bytes.Contains(log.Bytes(), []byte(want)) {
 			t.Errorf("--server warning %q does not mention %q", log.String(), want)
 		}
