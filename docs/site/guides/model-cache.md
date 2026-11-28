@@ -907,6 +907,103 @@ a serving pod holds the claim; delete the InferenceService first in that case.
 `perService` claim the InferenceService owns: it is garbage-collected with the
 service, so the delete reports it instead of purging it.
 
+### Removing a Model's files when the Model is deleted (`spec.reclaimPolicy`)
+
+`cache clear` is a command someone runs. When Flux or Argo CD deletes a Model
+because its manifest left the repository, nobody runs it, and the files stay.
+Set `spec.reclaimPolicy: Delete` on the Model to have the controller remove
+them:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: llama-3b
+spec:
+  source: hf://bartowski/Llama-3.2-3B-Instruct-GGUF/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+  reclaimPolicy: Delete
+```
+
+The default, `Retain`, leaves the files in the cache, as before.
+
+With `Delete` the Model carries the finalizer
+`inference.llmkube.dev/model-cache-reclaim`. When the Model is deleted, the
+controller removes its `/models/<key>` directory with a short Job on each
+claim that can hold it, then lets the Model go:
+
+- the claim `spec.modelCache.claimName` names,
+- every claim in `status.prefetch`,
+- the shared `llmkube-model-cache` when the Model names neither.
+
+A claim an InferenceService brought with its own `modelCache.claimName` is
+not searched unless the Model's `status.prefetch` records it. A `perService`
+claim is deleted with its service.
+
+The directory is kept while something else uses it:
+
+- an InferenceService in the namespace references the Model, through
+  `spec.modelRef`, `spec.speculativeDecoding.draftModelRef` or
+  `spec.vllmConfig.speculative.model`;
+- another Model has the same cache key. The key comes from the source, so two
+  Models with the same source share one directory, and the other Model counts
+  for as long as it exists, also while it is being deleted;
+- a pod of this Model (a serving pod, a prefetch pod) still has the claim
+  mounted. The pods of a service deleted in the same sync count until they
+  have stopped.
+
+The Model then stays in `Terminating` and a `ModelCacheReclaimWaiting` event
+says what it waits for. Delete the service first, or in the same sync. A
+cleanup Job that has not finished is stopped when a user of the directory
+appears, and a prefetch into a directory waits for a cleanup Job that removes
+it.
+
+A Model is not held for good while the operator runs. The operator flag
+`--model-reclaim-timeout` (`controllerManager.modelReclaimTimeout` in the
+chart, `10m` by default; `0` also means the default) is counted from the
+deletion. When it has passed, or when a cleanup Job fails, the Model is
+released and a Warning event, `ModelCacheLeftBehind`, names each directory
+and claim that still holds files, and why. Once nothing uses them, `llmkube
+cache clear --orphaned -n <namespace>` removes them from the shared and
+per-service claims; on a claim you named with `modelCache.claimName`, remove
+the directory by hand. Two Models that share a directory and are deleted
+together both wait for the other, so both end this way.
+
+The time is counted while the operator is down too: a Model deleted during an
+outage longer than the timeout is released with its files left behind when
+the operator is back. With the operator uninstalled, or rolled back to a
+release without this field, nothing removes the finalizer and the Model stays
+in `Terminating`. Set the Models back to `Retain` before that, or remove the
+finalizer by hand:
+
+```bash
+kubectl patch model <name> --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
+The cleanup Job runs under the `restricted` Pod Security profile whatever
+`--model-cache-prep` says, with the init image (`--init-container-image`) as
+its user (`--init-container-user`), and with the Model's
+`prefetchNodeSelector`, `prefetchTolerations` and `prefetchAffinity`, so it
+reaches a node-pinned claim the same way the prefetch did. It removes what
+that user wrote. Files a serving pod downloaded under its own
+`podSecurityContext.runAsUser` belong to that user; the Job cannot remove
+them, and they are reported as left behind.
+
+`Delete` removes nothing for a Model that has no directory of its own in a
+cache claim: a `metal` or `hailo://` Model, a `pvc://`, `oci://` or local
+source, and a Model with no `status.cacheKey` (a Hugging Face repository ID
+without `spec.files`, which the runtime downloads itself). Such a Model is
+released at once. A directory an earlier `spec.source` of the same Model left
+behind is not removed either: only the current key is. A service's runtime
+compile cache (`_runtime-cache/<namespace>/<name>`, see above) is not a cache
+key directory and is left alone.
+
+The controller only knows the users it created or can see by reference. A pod
+you run yourself that mounts the cache claim and reads `/models/<key>` by path
+carries no reference to the Model and does not keep the directory. Leave such
+a Model on `Retain`.
+
+`config/samples/model_reclaim_policy.yaml` is a complete example.
+
 ### Relaxing the taint
 
 As an alternative to pre-provisioning, changing a GPU node's taint from

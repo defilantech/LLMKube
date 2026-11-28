@@ -1,0 +1,33 @@
+suite: model-reclaim-timeout operator flag
+templates:
+  - deployment.yaml
+
+tests:
+  # How long a deleted Model with spec.reclaimPolicy Delete is held while its
+  # cache directory is removed (#2454). The default is the operator's own.
+  - it: renders the default reclaim timeout
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-reclaim-timeout=10m
+
+  - it: renders a configured reclaim timeout
+    set:
+      controllerManager.modelReclaimTimeout: 30m
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-reclaim-timeout=30m
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-reclaim-timeout=10m
+
+  # `helm upgrade --reuse-values` from an older chart has no value: the flag
+  # is left off and the operator uses its default.
+  - it: omits the flag when the value is unset
+    set:
+      controllerManager.modelReclaimTimeout: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-reclaim-timeout=

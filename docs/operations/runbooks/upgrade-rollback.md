@@ -444,6 +444,19 @@ Some failure modes need extra cleanup:
 
   After removal, confirm InferenceService apply still succeeds without the webhook in path.
 
+### Models with `reclaimPolicy: Delete`
+
+A Model with `spec.reclaimPolicy: Delete` carries the finalizer
+`inference.llmkube.dev/model-cache-reclaim`. A release that predates the field
+does not know it, so after a rollback to one a deleted Model stays in
+`Terminating`. Before such a rollback, set those Models back to `Retain` (the
+operator then removes the finalizer), or afterwards remove it by hand:
+
+```bash
+kubectl get models -A -o json | jq -r '.items[] | select(.metadata.finalizers // [] | index("inference.llmkube.dev/model-cache-reclaim")) | "\(.metadata.namespace) \(.metadata.name)"'
+kubectl patch model <name> -n <namespace> --type=merge -p '{"metadata":{"finalizers":null}}'
+```
+
 ### Rollback verification
 
 Same checks as the post-upgrade verification list. The Helm history should now show the rollback as the newest revision.

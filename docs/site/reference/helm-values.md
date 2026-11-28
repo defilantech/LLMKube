@@ -39,6 +39,7 @@ Controller manager configuration
 | `controllerManager.unreconciledGeneration.interval` | `"60s"` |  |
 | `controllerManager.unreconciledGeneration.thresholdSeconds` | `1200` | How long a spec change may go unreconciled before it counts, and the threshold the LLMKubeUnreconciledGeneration alert fires on. Keep it above reconcileTimeout (15m) so a reconcile that legitimately runs to its deadline does not count. |
 | `controllerManager.reconcileTimeout` | `"15m"` | Deadline for a single Model or InferenceService reconcile, so a call that never returns cannot hold a controller worker forever (#2069). On expiry the reconcile is cancelled and requeued with backoff. Set to "0s" to disable. |
+| `controllerManager.modelReclaimTimeout` | `"10m"` | How long after its deletion a Model with spec.reclaimPolicy Delete is held while its cache directory is removed (#2454). When the time is up the Model is released and a Warning event names the directories left behind. "0s" means the operator's default, 10m: a Model is never held for good. |
 | `controllerManager.resources` |  | Resource limits and requests |
 | `controllerManager.resources.limits.cpu` | `500m` |  |
 | `controllerManager.resources.limits.memory` | `2Gi` |  |

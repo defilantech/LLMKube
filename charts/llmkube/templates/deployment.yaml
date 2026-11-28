@@ -73,6 +73,10 @@ spec:
         # The binary defaults the deadline to 15m, so off has to be explicit.
         - --reconcile-timeout=0
         {{- end }}
+        {{- with .Values.controllerManager.modelReclaimTimeout }}
+        # How long a deleted Model with reclaimPolicy Delete is held (#2454).
+        - --model-reclaim-timeout={{ . }}
+        {{- end }}
         # The release this controller runs, which metal agents are checked
         # against for version skew (#2408): the image tag, else appVersion.
         - --controller-version={{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}

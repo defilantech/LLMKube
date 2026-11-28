@@ -1084,6 +1084,11 @@ Total: 2 cache entries, 2 models
 
 ### Clear Cache
 
+To have a Model's files removed when the Model itself is deleted (by Flux or
+Argo CD, for one), set `spec.reclaimPolicy: Delete` on it; see "Removing a
+Model's files when the Model is deleted" in
+[docs/site/guides/model-cache.md](site/guides/model-cache.md).
+
 ```bash
 # Clear cache for a specific model
 llmkube cache clear --model llama-2-7b

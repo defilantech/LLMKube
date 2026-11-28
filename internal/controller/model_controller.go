@@ -200,6 +200,11 @@ type ModelReconciler struct {
 	// flag default, DefaultInitContainerUser.
 	InitContainerUser int64
 
+	// ModelReclaimTimeout (--model-reclaim-timeout) is how long after its
+	// deletion a Model with reclaimPolicy Delete is held while its cache
+	// directory is removed (#2454). Zero means DefaultModelReclaimTimeout.
+	ModelReclaimTimeout time.Duration
+
 	// Recorder emits Warning events on the Model (a prefetch held on a
 	// missing CA ConfigMap, a prefetch skipped on an unstageable source).
 	// Nil disables events.
@@ -265,6 +270,13 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 		logger.Error(err, "Failed to get Model")
 		return ctrl.Result{}, err
+	}
+
+	// spec.reclaimPolicy (#2454): keep the finalizer in step with the policy,
+	// and on a Model being deleted remove its cache directory instead of
+	// reconciling it any further.
+	if handled, result, err := r.reconcileReclaim(ctx, model); handled || err != nil {
+		return result, err
 	}
 
 	if r.StoragePath == "" {

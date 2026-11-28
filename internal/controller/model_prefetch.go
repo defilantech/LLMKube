@@ -1247,6 +1247,24 @@ func (r *ModelReconciler) activeStager(ctx context.Context, namespace string, sp
 			blockers = append(blockers, fmt.Sprintf("prefetch job %q%s", job.Name, ownerModelSuffix(job)))
 		}
 	}
+	// A cleanup Job that removes this directory (spec.reclaimPolicy, #2454)
+	// blocks the same way: a download must not start under an rm.
+	reclaims := &batchv1.JobList{}
+	if err := reader.List(ctx, reclaims, client.InNamespace(namespace),
+		client.MatchingLabels{"app.kubernetes.io/component": reclaimComponent}); err != nil {
+		return "", fmt.Errorf("listing reclaim jobs: %w", err)
+	}
+	for i := range reclaims.Items {
+		job := &reclaims.Items[i]
+		if !prefetchJobActive(job) || cacheClaimName(&job.Spec.Template.Spec) != claim {
+			continue
+		}
+		for _, path := range strings.Split(job.Annotations[annotationReclaimPaths], ",") {
+			if path == cacheDir {
+				blockers = append(blockers, fmt.Sprintf("reclaim job %q%s", job.Name, ownerModelSuffix(job)))
+			}
+		}
+	}
 	pods := &corev1.PodList{}
 	if err := reader.List(ctx, pods, client.InNamespace(namespace), selector); err != nil {
 		return "", fmt.Errorf("listing prefetch pods: %w", err)
