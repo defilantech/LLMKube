@@ -20,7 +20,8 @@ metadata:
 spec:
   source: "TensorFold/Qwen3.8-27B-MLX-4bit"
   format: safetensors
-  files: ["*.json", "*.safetensors", "*.jinja"]
+  # The first entry is the primary and must match exactly one file.
+  files: ["config.json", "*.json", "*.safetensors", "*.jinja"]
   hardware:
     accelerator: cuda
     gpu:
@@ -36,7 +37,7 @@ metadata:
 spec:
   source: "z-lab/Qwen3.8-27B-DFlash2"
   format: safetensors
-  files: ["*.json", "*.safetensors"]
+  files: ["config.json", "*.safetensors"]
   hardware:
     accelerator: cuda
 ---

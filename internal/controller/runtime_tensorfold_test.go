@@ -17,11 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/yaml"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -366,5 +368,55 @@ func TestTensorFoldDropPageCacheBeforeBoot(t *testing.T) {
 	}
 	if !slices.ContainsFunc(with[:len(with)-1], func(c corev1.Container) bool { return c.Name == "model-downloader" }) {
 		t.Errorf("staging must run before the drop: %v", with)
+	}
+}
+
+// The sample's spec.files must expand against the two repositories as the
+// Model controller expands them: the first entry is the primary and must
+// match exactly one file. A leading "*.json" matched 9 in the target and
+// failed the Model on a live run. Listings from the Hub on 2026-11-28.
+func TestTensorFoldSampleFileSetsResolve(t *testing.T) {
+	listings := map[string][]string{
+		"TensorFold/Qwen3.8-27B-MLX-4bit": {".gitattributes", "LICENSE", "README.md", "chat_template.jinja", "config.json",
+			"generation_config.json", "model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors",
+			"model-00003-of-00003.safetensors", "model.safetensors.index.json", "preprocessor_config.json",
+			"processor_config.json", "qwen-logo.png", "tokenizer.json", "tokenizer_config.json",
+			"video_preprocessor_config.json", "vocab.json"},
+		"z-lab/Qwen3.8-27B-DFlash2": {".gitattributes", "README.md", "assets/dflash2-figure.png", "config.json", "model.safetensors"},
+	}
+	raw, err := os.ReadFile("../../config/samples/inferenceservice_tensorfold_spark.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, doc := range strings.Split(string(raw), "\n---\n") {
+		var m inferencev1alpha1.Model
+		if err := yaml.Unmarshal([]byte(doc), &m); err != nil || m.Kind != "Model" {
+			continue
+		}
+		seen++
+		plan, err := ResolveFileSet(m.Spec.Files, m.Spec.Mmproj, listings[m.Spec.Source])
+		if err != nil {
+			t.Errorf("Model %s: %v", m.Name, err)
+			continue
+		}
+		if plan.Primary != "config.json" {
+			t.Errorf("Model %s: primary %q, want config.json", m.Name, plan.Primary)
+		}
+		for _, want := range []string{"config.json", "model.safetensors"} {
+			if m.Spec.Source == "z-lab/Qwen3.8-27B-DFlash2" && !slices.Contains(plan.Files, want) {
+				t.Errorf("drafter misses %s: %v", want, plan.Files)
+			}
+		}
+		if m.Spec.Source == "TensorFold/Qwen3.8-27B-MLX-4bit" {
+			for _, want := range []string{"chat_template.jinja", "tokenizer.json", "model-00003-of-00003.safetensors", "model.safetensors.index.json"} {
+				if !slices.Contains(plan.Files, want) {
+					t.Errorf("target misses %s: %v", want, plan.Files)
+				}
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("found %d Models in the sample, want 2", seen)
 	}
 }
