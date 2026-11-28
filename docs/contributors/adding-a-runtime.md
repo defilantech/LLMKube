@@ -114,10 +114,14 @@ Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 | `tgi` | TGI | 80 | HTTP /health | No (HF download) | tgi:queue_size |
 | `sglang` | SGLang | 30000 | HTTP /health_generate | Yes (curl) | sglang:num_running_reqs |
 | `generic` | Any container | 8080 | TCP socket | No (opt in with `spec.stageModel`) | — |
+| `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /v1/models | Yes | none |
 
 The metal-agent runtimes `mlx-server`, `omlx`, `vllm-swift`, `ollama`, and
 `tensorfold` are served through the out-of-cluster `metal-agent` rather than
-as pods, and need a Model with `hardware.accelerator: metal`. In LLMKube, the
+as pods when the Model has `hardware.accelerator: metal`. `tensorfold` alone
+also has an in-cluster backend (`TensorFoldBackend`), used for any other
+Model; `HasInClusterBackend` in `api/v1alpha1/constants.go` marks it, so
+placement does not refuse it off Metal. In LLMKube, the
 agent executors for `mlx-server`, `omlx`, `vllm-swift`, and `tensorfold` run
 on Apple Silicon hosts (macOS), while `ollama` talks to a host daemon on
 macOS or Linux. See `deployment/macos/README.md`.

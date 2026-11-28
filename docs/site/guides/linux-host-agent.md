@@ -162,7 +162,10 @@ As on a Mac, `spec.runtime` picks an InferenceService's engine and the agent's
 and `tensorfold` serve Apple Silicon/MLX paths on macOS, so the agent refuses
 to start off macOS when `--runtime` or their binary flag (`--mlx-server-bin`,
 `--omlx-bin`, `--vllm-swift-bin`, `--tensorfold-bin`) selects one, and refuses
-a service whose `spec.runtime` names one with `RuntimeNotAvailable`.
+a service whose `spec.runtime` names one with `RuntimeNotAvailable`. To run
+TensorFold on a Linux GPU node, use it in-cluster instead: `runtime:
+tensorfold` on a Model whose accelerator is not `metal` runs as a pod (see
+`config/samples/inferenceservice_tensorfold_spark.yaml`).
 
 - **Ollama** (`runtime: ollama`): the agent talks to an Ollama-compatible
   daemon on `--ollama-port` (11434, Ollama's default) and does not start it.

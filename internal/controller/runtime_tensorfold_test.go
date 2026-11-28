@@ -221,3 +221,31 @@ func TestEffectiveMemoryMatchesPodLimit(t *testing.T) {
 		}
 	}
 }
+
+// The drafter rides the existing speculativeDecoding API: draft-dflash with a
+// draftModelRef stages the draft Model in the same pod, and the rendered
+// container hands its staged directory to --drafter.
+func TestTensorFoldDeploymentPassesStagedDrafter(t *testing.T) {
+	model := placementModel("qwen38-27b", "cuda")
+	model.Spec.Source = "TensorFold/Qwen3.8-27B-MLX-4bit"
+	model.Spec.Format = "safetensors"
+	draft := placementModel("qwen38-27b-dflash2", "cuda")
+	draft.Spec.Source = "z-lab/Qwen3.8-27B-DFlash2"
+	draft.Spec.Format = "safetensors"
+	isvc := placementISvc("tf", "qwen38-27b", "tensorfold")
+	isvc.Spec.Image = ""
+	isvc.Spec.SpeculativeDecoding = &inferencev1alpha1.SpeculativeDecodingSpec{
+		Type:          "draft-dflash",
+		DraftModelRef: "qwen38-27b-dflash2",
+	}
+	r := &InferenceServiceReconciler{ModelCachePath: "/models", InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+	dep := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), draft, 1, "", "")
+	args := dep.Spec.Template.Spec.Containers[0].Args
+	i := slices.Index(args, "--drafter")
+	if i < 0 || i+1 >= len(args) || args[i+1] == "" {
+		t.Fatalf("args = %q, want --drafter <staged dir>", args)
+	}
+	if args[1] == "" || args[1] == args[i+1] {
+		t.Errorf("model dir %q and drafter dir %q must both be set and differ", args[1], args[i+1])
+	}
+}
