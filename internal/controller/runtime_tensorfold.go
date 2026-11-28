@@ -209,3 +209,20 @@ func shouldWarnTensorFoldUnstagedRepo(model *inferencev1alpha1.Model, isvc *infe
 		isHFRepoSource(model.Spec.Source) && !hasMultiFileStaging(model) &&
 		!needsSkipModelInit(isvc)
 }
+
+// tensorFoldMemoryPrepContainer names the init container for
+// spec.tensorFoldConfig.dropPageCacheBeforeBoot.
+const tensorFoldMemoryPrepContainer = "tensorfold-memory-prep"
+
+// tensorFoldMemoryPrepInitContainer is the multi-node memory prep (privileged,
+// root, read-only root filesystem, nothing mounted) asked to drop the page
+// cache, for a single tensorfold pod; false when the service does not ask.
+func tensorFoldMemoryPrepInitContainer(isvc *inferencev1alpha1.InferenceService, image string) (corev1.Container, bool) {
+	cfg := isvc.Spec.TensorFoldConfig
+	if isvc.Spec.Runtime != inferencev1alpha1.RuntimeTensorFold || cfg == nil || !cfg.DropPageCacheBeforeBoot {
+		return corev1.Container{}, false
+	}
+	prep, ok := multiNodeMemoryPrepInitContainer(&inferencev1alpha1.MultiNodeMemory{DropPageCacheBeforeBoot: true}, image)
+	prep.Name = tensorFoldMemoryPrepContainer
+	return prep, ok
+}

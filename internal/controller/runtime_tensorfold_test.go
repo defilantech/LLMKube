@@ -324,3 +324,47 @@ func TestTensorFoldDeploymentPassesStagedDrafter(t *testing.T) {
 		}
 	}
 }
+
+// On unified memory the weights a pod just staged sit in the page cache, which
+// CUDA's free memory does not count: TensorFold v1.3.7 then refused a start
+// whose node had 121 GB available but 32 GB free. dropPageCacheBeforeBoot
+// drops it in a privileged init container that runs last, after staging.
+func TestTensorFoldDropPageCacheBeforeBoot(t *testing.T) {
+	render := func(drop bool) []corev1.Container {
+		model := placementModel("qwen38-27b", "cuda")
+		model.Spec.Source = "TensorFold/Qwen3.8-27B-MLX-4bit"
+		model.Spec.Format = "safetensors"
+		model.Spec.Files = []string{"config.json", "model.safetensors"}
+		isvc := placementISvc("tf", "qwen38-27b", "tensorfold")
+		isvc.Spec.Image = ""
+		isvc.Spec.TensorFoldConfig = &inferencev1alpha1.TensorFoldConfig{DropPageCacheBeforeBoot: drop}
+		r := &InferenceServiceReconciler{ModelCachePath: "/models", InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+		return r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 1, "", "").Spec.Template.Spec.InitContainers
+	}
+	without := render(false)
+	for _, c := range without {
+		if c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
+			t.Fatalf("init container %s is privileged without dropPageCacheBeforeBoot", c.Name)
+		}
+	}
+	with := render(true)
+	if len(with) != len(without)+1 {
+		t.Fatalf("init containers = %d, want %d (one more)", len(with), len(without)+1)
+	}
+	last := with[len(with)-1]
+	if last.SecurityContext == nil || last.SecurityContext.Privileged == nil || !*last.SecurityContext.Privileged {
+		t.Errorf("last init container %s is not privileged", last.Name)
+	}
+	drop := ""
+	for _, e := range last.Env {
+		if e.Name == "DROP_PAGE_CACHE" {
+			drop = e.Value
+		}
+	}
+	if drop != "1" {
+		t.Errorf("DROP_PAGE_CACHE = %q, want 1", drop)
+	}
+	if !slices.ContainsFunc(with[:len(with)-1], func(c corev1.Container) bool { return c.Name == "model-downloader" }) {
+		t.Errorf("staging must run before the drop: %v", with)
+	}
+}

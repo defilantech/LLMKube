@@ -57,6 +57,10 @@ spec:
   extraArgs: ["--kv-cache", "fp8"]
   tensorFoldConfig:
     unifiedMemory: true
+    # Staged weights stay in the page cache, which CUDA's free memory does not
+    # count on GB10; drop it before the engine starts (a privileged init
+    # container: the namespace's Pod Security level must allow it).
+    dropPageCacheBeforeBoot: true
   endpoint:
     port: 8080
     type: ClusterIP

@@ -351,3 +351,17 @@ var _ = Describe("InferenceService spec.tensorFoldConfig CRD validation", func()
 		admits(newTFISvc("tf-empty", "tensorfold", &inferencev1alpha1.TensorFoldConfig{}, nil))
 	})
 })
+
+var _ = Describe("InferenceService spec.tensorFoldConfig.dropPageCacheBeforeBoot CRD validation", func() {
+	It("admits dropPageCacheBeforeBoot on runtime tensorfold", func() {
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "tf-dropcache", Namespace: "default"},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				ModelRef: "tf-crd-model", Runtime: "tensorfold",
+				TensorFoldConfig: &inferencev1alpha1.TensorFoldConfig{DropPageCacheBeforeBoot: true},
+			},
+		}
+		Expect(k8sClient.Create(context.Background(), isvc)).To(Succeed())
+		Expect(k8sClient.Delete(context.Background(), isvc)).To(Succeed())
+	})
+})

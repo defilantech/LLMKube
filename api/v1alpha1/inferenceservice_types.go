@@ -1984,6 +1984,17 @@ type TensorFoldConfig struct {
 	// spec.env wins over the derived value.
 	// +optional
 	UnifiedMemory bool `json:"unifiedMemory,omitempty"`
+
+	// DropPageCacheBeforeBoot syncs and drops the node's page cache after the
+	// pod has staged its weights and right before the engine starts. On a GPU
+	// that shares host memory, staged weights stay in the page cache, which
+	// CUDA's free memory does not count, so the engine can refuse a start on a
+	// node with plenty available but little free. It adds one privileged init
+	// container (the namespace's Pod Security level must allow privileged
+	// pods), and the drop is node-wide, as with
+	// spec.multiNode.memory.dropPageCacheBeforeBoot.
+	// +optional
+	DropPageCacheBeforeBoot bool `json:"dropPageCacheBeforeBoot,omitempty"`
 }
 
 // TGIConfig holds configuration for the HuggingFace Text Generation Inference server.

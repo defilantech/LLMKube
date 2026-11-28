@@ -743,6 +743,11 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	if runtimeCachePrep != nil {
 		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, *runtimeCachePrep)
 	}
+	// After every staging and cache-prep init container, so the page cache
+	// they filled is dropped immediately before the engine starts.
+	if prep, ok := tensorFoldMemoryPrepInitContainer(isvc, r.InitContainerImage); ok {
+		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, prep)
+	}
 
 	// GPU-only scheduling: the device taint toleration and the shared-pool
 	// selector. Both are meaningless without a GPU request, so they stay gated.
