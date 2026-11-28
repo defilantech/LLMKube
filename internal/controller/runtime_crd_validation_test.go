@@ -296,3 +296,58 @@ var _ = Describe("InferenceService vllmConfig.kvCacheDtype CRD validation", func
 		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
 	})
 })
+
+// spec.tensorFoldConfig.unifiedMemory derives the engine's CUDA cap from the
+// pod's memory, so the schema refuses it without one, and refuses the block on
+// any other runtime, where nothing reads it.
+var _ = Describe("InferenceService spec.tensorFoldConfig CRD validation", func() {
+	ctx := context.Background()
+
+	newTFISvc := func(name, runtime string, cfg *inferencev1alpha1.TensorFoldConfig, res *inferencev1alpha1.InferenceResourceRequirements) *inferencev1alpha1.InferenceService {
+		return &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				ModelRef:         "tf-crd-model",
+				Runtime:          runtime,
+				TensorFoldConfig: cfg,
+				Resources:        res,
+			},
+		}
+	}
+	admits := func(isvc *inferencev1alpha1.InferenceService) {
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	}
+
+	It("admits unifiedMemory with resources.memory", func() {
+		admits(newTFISvc("tf-um-memory", "tensorfold",
+			&inferencev1alpha1.TensorFoldConfig{UnifiedMemory: true},
+			&inferencev1alpha1.InferenceResourceRequirements{Memory: "100Gi"}))
+	})
+
+	It("admits unifiedMemory with resources.hostMemory", func() {
+		admits(newTFISvc("tf-um-hostmemory", "tensorfold",
+			&inferencev1alpha1.TensorFoldConfig{UnifiedMemory: true},
+			&inferencev1alpha1.InferenceResourceRequirements{HostMemory: "100Gi"}))
+	})
+
+	It("rejects unifiedMemory without a memory size", func() {
+		err := k8sClient.Create(ctx, newTFISvc("tf-um-nomemory", "tensorfold",
+			&inferencev1alpha1.TensorFoldConfig{UnifiedMemory: true},
+			&inferencev1alpha1.InferenceResourceRequirements{GPU: 1}))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("tensorFoldConfig.unifiedMemory needs resources.memory"))
+	})
+
+	It("rejects tensorFoldConfig on another runtime", func() {
+		err := k8sClient.Create(ctx, newTFISvc("tf-on-vllm", "vllm",
+			&inferencev1alpha1.TensorFoldConfig{},
+			nil))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("tensorFoldConfig is only used with runtime tensorfold"))
+	})
+
+	It("admits an empty tensorFoldConfig without resources", func() {
+		admits(newTFISvc("tf-empty", "tensorfold", &inferencev1alpha1.TensorFoldConfig{}, nil))
+	})
+})

@@ -160,9 +160,11 @@ func IsMacOSOnlyRuntime(runtime string) bool {
 	}
 }
 
-// IsMetalOnlyRuntime reports whether runtime is served only by the
-// metal-agent. The empty runtime is not: it means llama.cpp in-cluster and the
-// agent's --runtime flag on a Mac.
+// IsMetalOnlyRuntime reports whether runtime is served by the metal-agent
+// rather than llama.cpp. The empty runtime is not: it means llama.cpp
+// in-cluster and the agent's --runtime flag on a Mac. tensorfold is listed
+// here for the agent, and also has an in-cluster backend for non-Metal Models
+// (HasInClusterBackend).
 func IsMetalOnlyRuntime(runtime string) bool {
 	switch runtime {
 	case RuntimeMLXServer, RuntimeOMLX, RuntimeOllama, RuntimeVLLMSwift, RuntimeTensorFold:
@@ -381,3 +383,9 @@ const ReasonDeploymentNameTaken string = "DeploymentNameTaken"
 // controller-written, so it is deliberately not in MetalAgentRefusalReasons,
 // which lists only agent refusals.
 const ReasonServiceNameTaken string = "ServiceNameTaken"
+
+// HasInClusterBackend reports whether a metal-agent runtime also runs as a pod
+// on a non-Metal Model, so placement must not refuse it there.
+func HasInClusterBackend(runtime string) bool {
+	return runtime == RuntimeTensorFold
+}

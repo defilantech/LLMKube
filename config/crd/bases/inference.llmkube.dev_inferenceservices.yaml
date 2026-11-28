@@ -6138,6 +6138,23 @@ spec:
                   the Kueue integration, which holds a queue-labeled service suspended
                   until its ClusterQueue admits it). Defaults to false.
                 type: boolean
+              tensorFoldConfig:
+                description: |-
+                  TensorFoldConfig holds configuration for the TensorFold runtime on GPU
+                  nodes. Only used when Runtime is "tensorfold" and the Model is not a
+                  Metal Model (those are served by the metal-agent).
+                properties:
+                  unifiedMemory:
+                    description: |-
+                      UnifiedMemory says the GPU shares host memory (DGX Spark, GB10). There
+                      the pod's memory limit does not bound CUDA allocations, so the operator
+                      caps the engine itself: TENSORFOLD_CUDA_MEMORY_LIMIT_GB is set to the
+                      pod's memory limit less a tenth of it (at least 4 GiB), in whole GiB.
+                      Leave it unset on a discrete GPU, where the pod's memory is host RAM and
+                      says nothing about the card. A TENSORFOLD_CUDA_MEMORY_LIMIT_GB entry in
+                      spec.env wins over the derived value.
+                    type: boolean
+                type: object
               tensorOverrides:
                 description: |-
                   TensorOverrides provides fine-grained tensor placement overrides for power users.
@@ -6808,6 +6825,14 @@ spec:
               rule: '!has(self.endpoint) || !has(self.endpoint.apiKeySecretRef) ||
                 !has(self.runtime) || self.runtime != ''sglang'' || !has(self.command)
                 || self.command.size() == 0'
+            - message: tensorFoldConfig is only used with runtime tensorfold
+              rule: '!has(self.tensorFoldConfig) || (has(self.runtime) && self.runtime
+                == ''tensorfold'')'
+            - message: 'tensorFoldConfig.unifiedMemory needs resources.memory or resources.hostMemory:
+                the engine''s CUDA cap is derived from the pod''s memory limit'
+              rule: '!has(self.tensorFoldConfig) || !has(self.tensorFoldConfig.unifiedMemory)
+                || !self.tensorFoldConfig.unifiedMemory || (has(self.resources) &&
+                (has(self.resources.memory) || has(self.resources.hostMemory)))'
           status:
             description: status defines the observed state of InferenceService
             properties:
