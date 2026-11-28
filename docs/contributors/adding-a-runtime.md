@@ -73,7 +73,10 @@ empty: the controller treats it as `llamacpp`, and the metal-agent treats it as
 
 A runtime served only by the metal-agent (no in-cluster backend) also goes in
 `IsMetalOnlyRuntime` in `api/v1alpha1/constants.go`, so the controller refuses
-it on non-Metal Models instead of falling through to llama.cpp.
+it on non-Metal Models instead of falling through to llama.cpp. A metal-agent
+runtime that also has an in-cluster backend (today `tensorfold`) stays in that
+list for the agent and is named in `HasInClusterBackend`, so placement lets it
+through on non-Metal Models.
 
 ### 6. Regenerate and sync
 
@@ -114,7 +117,7 @@ Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 | `tgi` | TGI | 80 | HTTP /health | No (HF download) | tgi:queue_size |
 | `sglang` | SGLang | 30000 | HTTP /health_generate | Yes (curl) | sglang:num_running_reqs |
 | `generic` | Any container | 8080 | TCP socket | No (opt in with `spec.stageModel`) | — |
-| `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /v1/models | Yes | none |
+| `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /health | Yes | none |
 
 The metal-agent runtimes `mlx-server`, `omlx`, `vllm-swift`, `ollama`, and
 `tensorfold` are served through the out-of-cluster `metal-agent` rather than

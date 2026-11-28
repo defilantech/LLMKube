@@ -28,9 +28,8 @@ import (
 )
 
 const (
-	tensorFoldCUDALimitEnv     = "TENSORFOLD_CUDA_MEMORY_LIMIT_GB"
-	tensorFoldNoUpdateCheckEnv = "TENSORFOLD_NO_UPDATE_CHECK"
-	gib                        = int64(1) << 30
+	tensorFoldCUDALimitEnv = "TENSORFOLD_CUDA_MEMORY_LIMIT_GB"
+	gibBytes               = int64(1) << 30
 )
 
 // TensorFoldBackend runs TensorFold's native engine (no Python) in-cluster on
@@ -56,8 +55,9 @@ func (b *TensorFoldBackend) NeedsModelInit() bool { return true }
 
 func (b *TensorFoldBackend) SupportedArchitectures() []string { return nil }
 
-// NeedsSharedMemory: one process drives every GPU in the pod, and its
-// tensor-parallel ranks exchange data over NCCL, which uses /dev/shm.
+// NeedsSharedMemory: BuildArgs starts no tensor-parallel ranks, but a user who
+// passes --tp through extraArgs on a multi-GPU pod gets NCCL, which needs more
+// /dev/shm than the container runtime's 64 MiB default; on one GPU it is unused.
 func (b *TensorFoldBackend) NeedsSharedMemory(_ *inferencev1alpha1.InferenceService, gpuCount int32) bool {
 	return gpuCount > 1
 }
@@ -85,12 +85,16 @@ func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, 
 	if name := servedModelName(isvc, nil); name != "" && !hasMatchingExtraArg(extra, "name") {
 		args = append(args, "--name", name)
 	}
+	// A no-op on the native binary, which never checks; it keeps a Python-engine
+	// image given through spec.image from checking.
 	if !hasMatchingExtraArg(extra, "no-update-check") {
 		args = append(args, "--no-update-check")
 	}
 	if isvc.Spec.ContextSize != nil && !hasMatchingExtraArg(extra, "context") {
 		args = append(args, "--context", fmt.Sprintf("%d", *isvc.Spec.ContextSize))
 	}
+	// A number is a fixed count the engine refuses at load when fewer fit;
+	// unset leaves the engine's own "auto", up to 8 that fit.
 	if isvc.Spec.ParallelSlots != nil && !hasMatchingExtraArg(extra, "parallel") {
 		args = append(args, "--parallel", fmt.Sprintf("%d", *isvc.Spec.ParallelSlots))
 	}
@@ -100,33 +104,34 @@ func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, 
 	return append(args, extra...)
 }
 
-// BuildProbes: /v1/models answers once the model is loaded. A large
-// checkpoint's first load can take many minutes, so startup allows 30.
+// BuildProbes: the server listens only after the model is loaded, and /health
+// is the route it answers without a key once any API key is configured
+// (/v1/models is gated then). A large checkpoint's first load can take many
+// minutes, so startup allows 30.
 func (b *TensorFoldBackend) BuildProbes(port int32) (*corev1.Probe, *corev1.Probe, *corev1.Probe) {
-	models := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/v1/models", Port: intstr.FromInt32(port)}}
-	startup := &corev1.Probe{ProbeHandler: models, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 180}
+	health := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromInt32(port)}}
+	startup := &corev1.Probe{ProbeHandler: health, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 180}
 	liveness := &corev1.Probe{
 		ProbeHandler:  corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(port)}},
 		PeriodSeconds: 15, TimeoutSeconds: 5, FailureThreshold: 4,
 	}
-	readiness := &corev1.Probe{ProbeHandler: models, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 3}
+	readiness := &corev1.Probe{ProbeHandler: health, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 3}
 	return startup, liveness, readiness
 }
 
-// BuildEnv turns the update check off and, on unified memory, caps the
-// engine's CUDA budget: there the pod's memory limit does not bound CUDA
-// allocations, and running out freezes the node rather than failing an
-// allocation. A user env entry of the same name is left to win alone.
+// BuildEnv caps the engine's CUDA budget on unified memory: there the pod's
+// memory limit does not bound CUDA allocations, and running out freezes the
+// node rather than failing an allocation. A user env entry of the same name is
+// left to win alone.
 func (b *TensorFoldBackend) BuildEnv(isvc *inferencev1alpha1.InferenceService) []corev1.EnvVar {
-	env := []corev1.EnvVar{{Name: tensorFoldNoUpdateCheckEnv, Value: "1"}}
 	cfg := isvc.Spec.TensorFoldConfig
 	if cfg == nil || !cfg.UnifiedMemory || userSetsEnv(isvc, tensorFoldCUDALimitEnv) {
-		return env
+		return nil
 	}
 	if capGiB := tensorFoldCUDACapGiB(isvc); capGiB > 0 {
-		env = append(env, corev1.EnvVar{Name: tensorFoldCUDALimitEnv, Value: strconv.FormatInt(capGiB, 10)})
+		return []corev1.EnvVar{{Name: tensorFoldCUDALimitEnv, Value: strconv.FormatInt(capGiB, 10)}}
 	}
-	return env
+	return nil
 }
 
 // tensorFoldCUDACapGiB is the pod's memory limit less a tenth of it (at least
@@ -138,7 +143,7 @@ func tensorFoldCUDACapGiB(isvc *inferencev1alpha1.InferenceService) int64 {
 		return 0
 	}
 	l := limit.Value()
-	return (l - max(l/10, 4*gib)) / gib
+	return (l - max(l/10, 4*gibBytes)) / gibBytes
 }
 
 func userSetsEnv(isvc *inferencev1alpha1.InferenceService, name string) bool {

@@ -179,11 +179,15 @@ func TestTensorFoldUnstagedRepoWarnings(t *testing.T) {
 	}
 }
 
+// With any API key configured the native server gates every route but /,
+// /health and /slide (v1.3.7 auth.zig gated()), so a /v1/models probe would
+// never pass on a keyed service. Pointing the probes back at /v1/models fails
+// this test.
 func TestTensorFoldBuildProbes(t *testing.T) {
 	startup, liveness, readiness := (&TensorFoldBackend{}).BuildProbes(8080)
 	for name, p := range map[string]*corev1.Probe{"startup": startup, "readiness": readiness} {
-		if p.HTTPGet == nil || p.HTTPGet.Path != "/v1/models" || p.HTTPGet.Port.IntValue() != 8080 {
-			t.Errorf("%s probe = %+v, want HTTP GET /v1/models on 8080", name, p.ProbeHandler)
+		if p.HTTPGet == nil || p.HTTPGet.Path != "/health" || p.HTTPGet.Port.IntValue() != 8080 {
+			t.Errorf("%s probe = %+v, want HTTP GET /health on 8080", name, p.ProbeHandler)
 		}
 	}
 	if startup.PeriodSeconds != 10 || startup.FailureThreshold != 180 {
@@ -239,8 +243,12 @@ func TestTensorFoldBuildEnv(t *testing.T) {
 				}
 				got[e.Name] = e.Value
 			}
-			if got["TENSORFOLD_NO_UPDATE_CHECK"] != "1" {
-				t.Errorf("TENSORFOLD_NO_UPDATE_CHECK = %q, want 1", got["TENSORFOLD_NO_UPDATE_CHECK"])
+			// v1.3.7's native binary reads no update-check variable, so the
+			// cap is the only entry the backend may add.
+			for name := range got {
+				if name != "TENSORFOLD_CUDA_MEMORY_LIMIT_GB" {
+					t.Errorf("unexpected env %s: the native binary does not read it", name)
+				}
 			}
 			cap, ok := got["TENSORFOLD_CUDA_MEMORY_LIMIT_GB"]
 			if tc.wantCap == "" && ok {

@@ -49,7 +49,8 @@ spec:
   modelRef: qwen38-27b-mlx-4bit
   runtime: tensorfold
   contextSize: 262144
-  parallelSlots: 8
+  # parallelSlots left unset: the engine serves up to 8 that fit. A number is
+  # a fixed count it refuses at load when fewer fit.
   speculativeDecoding:
     type: draft-dflash
     draftModelRef: qwen38-27b-dflash2
