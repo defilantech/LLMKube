@@ -1780,8 +1780,18 @@ func shouldWarnMissingSkipModelInit(model *inferencev1alpha1.Model, isvc *infere
 	if !isHFRepoSource(model.Spec.Source) || hasMultiFileStaging(model) {
 		return false
 	}
+	// TensorFold never downloads, so skipping the init container cannot help
+	// it; shouldWarnTensorFoldUnstagedRepo gives it the advice that does.
+	if isvc.Spec.Runtime == inferencev1alpha1.RuntimeTensorFold {
+		return false
+	}
 	return !needsSkipModelInit(isvc)
 }
+
+// ReasonTensorFoldModelNotStaged is the Warning Event reason for a tensorfold
+// service whose Model is a bare Hub repo id; see
+// shouldWarnTensorFoldUnstagedRepo.
+const ReasonTensorFoldModelNotStaged = "TensorFoldModelNotStaged"
 
 // ReasonMetalReplicasAboveOne is the Warning Event reason for a Metal
 // InferenceService whose spec.replicas is above 1; see metalReplicas.
@@ -1822,6 +1832,10 @@ func (r *InferenceServiceReconciler) emitSpecAdvisoryEvents(isvc *inferencev1alp
 	if shouldWarnMissingSkipModelInit(model, isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "MissingSkipModelInit", "Reconcile",
 			"Model source is a HuggingFace repo ID (resolved by the runtime at startup); set spec.skipModelInit=true so the init container does not run")
+	}
+	if shouldWarnTensorFoldUnstagedRepo(model, isvc) {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonTensorFoldModelNotStaged, "Reconcile",
+			"Model %s is a Hugging Face repo id with no spec.files, so it is not staged as a checkpoint directory, and TensorFold does not download; list the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors)", model.Name)
 	}
 	if needsCPUOffloadNoopWarning(isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "CPUOffloadUnverified", "Reconcile",

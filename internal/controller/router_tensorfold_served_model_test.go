@@ -31,8 +31,9 @@ import (
 // TestTensorFoldBackendServedModel: TensorFold serves the name it was given
 // with --name (spec.modelRef by default, on the agent and in-cluster alike),
 // so the router must rewrite requests to that name, not to the
-// InferenceService name. With spec.command set the operator does not build
-// the flags and the name is unknown.
+// InferenceService name. spec.command replaces only the entrypoint (the
+// backend has no CommandBuilder), so the generated flags, --name included,
+// still reach the container.
 func TestTensorFoldBackendServedModel(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -43,7 +44,7 @@ func TestTensorFoldBackendServedModel(t *testing.T) {
 		{name: "modelRef", want: "qwen38-27b"},
 		{name: "user --name", extra: []string{"--name", "foo"}, want: "foo"},
 		{name: "user --name=", extra: []string{"--name=foo"}, want: "foo"},
-		{name: "custom command", command: []string{"tensorfold-native"}, want: ""},
+		{name: "custom command keeps the generated flags", command: []string{"tensorfold-native"}, want: "qwen38-27b"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

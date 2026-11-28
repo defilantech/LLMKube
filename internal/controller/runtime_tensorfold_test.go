@@ -18,6 +18,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -110,14 +111,71 @@ func TestTensorFoldBuildArgs(t *testing.T) {
 	}
 }
 
-// With skipModelInit nothing is staged and modelPath is empty: the engine
-// fetches the Hub repo itself, so it gets the bare repo id, as vLLM does.
+// With skipModelInit nothing is staged and modelPath is empty. The native
+// engine never downloads: it reads a Hugging Face cache the user mounts at the
+// image's HF_HOME (/huggingface), where it resolves a bare repo id through
+// refs/main and rejects "org/name@rev". So a commit pin becomes that commit's
+// snapshot directory, and any other revision is dropped to the repo id.
 func TestTensorFoldBuildArgsUnstagedHubSource(t *testing.T) {
+	cases := []struct{ source, want string }{
+		{"https://huggingface.co/TensorFold/Qwen3.8-27B-MLX-4bit", "TensorFold/Qwen3.8-27B-MLX-4bit"},
+		{"TensorFold/Qwen3.8-27B-MLX-4bit@22d8d538154e0e5b6f8dcb1fcc74a60a0798104c",
+			"/huggingface/hub/models--TensorFold--Qwen3.8-27B-MLX-4bit/snapshots/22d8d538154e0e5b6f8dcb1fcc74a60a0798104c"},
+		{"TensorFold/Qwen3.8-27B-MLX-4bit@main", "TensorFold/Qwen3.8-27B-MLX-4bit"},
+	}
+	for _, tc := range cases {
+		model := &inferencev1alpha1.Model{}
+		model.Spec.Source = tc.source
+		got := (&TensorFoldBackend{}).BuildArgs(tfISvc(nil), model, "", "", 8080)
+		if len(got) < 2 || got[1] != tc.want {
+			t.Errorf("%s: BuildArgs[1] = %q, want %q", tc.source, got[1], tc.want)
+		}
+	}
+}
+
+// The engine never downloads, so spec.hubOffline cannot break a tensorfold
+// start the way it breaks a runtime that fetches the Hub itself.
+func TestTensorFoldHubOfflineIsNotARuntimeDownload(t *testing.T) {
+	yes := true
+	isvc := tfISvc(func(s *inferencev1alpha1.InferenceServiceSpec) {
+		s.HubOffline = &yes
+		s.SkipModelInit = &yes
+	})
 	model := &inferencev1alpha1.Model{}
-	model.Spec.Source = "https://huggingface.co/TensorFold/Qwen3.8-27B-MLX-4bit"
-	got := (&TensorFoldBackend{}).BuildArgs(tfISvc(nil), model, "", "", 8080)
-	if len(got) < 2 || got[1] != "TensorFold/Qwen3.8-27B-MLX-4bit" {
-		t.Errorf("BuildArgs = %q, want serve TensorFold/Qwen3.8-27B-MLX-4bit ...", got)
+	model.Spec.Source = "TensorFold/Qwen3.8-27B-MLX-4bit"
+	if hubOfflineRuntimeDownload(isvc, model, &TensorFoldBackend{}) {
+		t.Error("hubOfflineRuntimeDownload(tensorfold) = true, want false: the engine does not download")
+	}
+}
+
+// A bare repo id with no spec.files is not staged as a directory, and setting
+// skipModelInit (what MissingSkipModelInit advises for vLLM) does not help an
+// engine that never downloads, so tensorfold gets its own warning instead.
+func TestTensorFoldUnstagedRepoWarnings(t *testing.T) {
+	yes := true
+	readyRepo := func(files ...string) *inferencev1alpha1.Model {
+		m := &inferencev1alpha1.Model{}
+		m.Spec.Source = "TensorFold/Qwen3.8-27B-MLX-4bit"
+		m.Spec.Files = files
+		m.Status.Phase = PhaseReady
+		return m
+	}
+	tf := tfISvc(nil)
+	if shouldWarnMissingSkipModelInit(readyRepo(), tf) {
+		t.Error("MissingSkipModelInit fires for tensorfold; its advice cannot work for an engine that never downloads")
+	}
+	if !shouldWarnTensorFoldUnstagedRepo(readyRepo(), tf) {
+		t.Error("no tensorfold warning for a bare repo id without spec.files")
+	}
+	if shouldWarnTensorFoldUnstagedRepo(readyRepo("*.json", "*.safetensors"), tf) {
+		t.Error("tensorfold warning fires although spec.files stages the repo")
+	}
+	if shouldWarnTensorFoldUnstagedRepo(readyRepo(), tfISvc(func(s *inferencev1alpha1.InferenceServiceSpec) { s.SkipModelInit = &yes })) {
+		t.Error("tensorfold warning fires with skipModelInit, where the user mounts the cache")
+	}
+	vllm := tfISvc(func(s *inferencev1alpha1.InferenceServiceSpec) { s.Runtime = RuntimeVLLM })
+	if shouldWarnTensorFoldUnstagedRepo(readyRepo(), vllm) || !shouldWarnMissingSkipModelInit(readyRepo(), vllm) {
+		t.Error("vLLM keeps MissingSkipModelInit and never gets the tensorfold warning")
 	}
 }
 
@@ -229,9 +287,11 @@ func TestTensorFoldDeploymentPassesStagedDrafter(t *testing.T) {
 	model := placementModel("qwen38-27b", "cuda")
 	model.Spec.Source = "TensorFold/Qwen3.8-27B-MLX-4bit"
 	model.Spec.Format = "safetensors"
+	model.Spec.Files = []string{"config.json", "model.safetensors", "tokenizer.json"}
 	draft := placementModel("qwen38-27b-dflash2", "cuda")
 	draft.Spec.Source = "z-lab/Qwen3.8-27B-DFlash2"
 	draft.Spec.Format = "safetensors"
+	draft.Spec.Files = []string{"config.json", "model.safetensors"}
 	isvc := placementISvc("tf", "qwen38-27b", "tensorfold")
 	isvc.Spec.Image = ""
 	isvc.Spec.SpeculativeDecoding = &inferencev1alpha1.SpeculativeDecodingSpec{
@@ -247,5 +307,12 @@ func TestTensorFoldDeploymentPassesStagedDrafter(t *testing.T) {
 	}
 	if args[1] == "" || args[1] == args[i+1] {
 		t.Errorf("model dir %q and drafter dir %q must both be set and differ", args[1], args[i+1])
+	}
+	// The engine loads a checkpoint directory; a single-file path means the
+	// Model was not staged as a repository.
+	for _, p := range []string{args[1], args[i+1]} {
+		if strings.HasSuffix(p, ".gguf") || strings.HasSuffix(p, ".safetensors") {
+			t.Errorf("path %q is a file, want the staged checkpoint directory", p)
+		}
 	}
 }

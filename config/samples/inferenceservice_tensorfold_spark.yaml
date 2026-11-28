@@ -3,7 +3,9 @@
 # Model with the same runtime goes to the metal-agent instead.
 #
 # - The operator stages both repositories and passes their directories to
-#   `tensorfold-native serve` and `--drafter`.
+#   `tensorfold-native serve` and `--drafter`. spec.files is what makes it stage
+#   a repository as a directory: TensorFold does not download, so a bare repo
+#   id with no files cannot serve (the operator warns TensorFoldModelNotStaged).
 # - On GB10 the GPU shares host memory and the pod's memory limit does not
 #   bound CUDA allocations, so tensorFoldConfig.unifiedMemory has the operator
 #   cap the engine (TENSORFOLD_CUDA_MEMORY_LIMIT_GB) at the memory limit less
@@ -18,6 +20,7 @@ metadata:
 spec:
   source: "TensorFold/Qwen3.8-27B-MLX-4bit"
   format: safetensors
+  files: ["*.json", "*.safetensors", "*.jinja"]
   hardware:
     accelerator: cuda
     gpu:
@@ -33,6 +36,7 @@ metadata:
 spec:
   source: "z-lab/Qwen3.8-27B-DFlash2"
   format: safetensors
+  files: ["*.json", "*.safetensors"]
   hardware:
     accelerator: cuda
 ---

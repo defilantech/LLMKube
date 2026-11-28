@@ -876,8 +876,11 @@ type InferenceServiceSpec struct {
 
 	// SpeculativeDecoding configures speculative decoding for the llama.cpp
 	// runtime using MTP (Multi-Token Prediction) or draft-model decoding.
-	// Maps to llama.cpp --spec-type and --spec-draft-n-max flags. Only the
-	// "llamacpp" runtime supports this field; other runtimes must not set it.
+	// Maps to llama.cpp --spec-type and --spec-draft-n-max flags. The
+	// "tensorfold" runtime reads only draftModelRef (with a draft type such as
+	// draft-dflash): the operator stages that Model and passes its directory
+	// to --drafter; draftModel and numSpeculativeTokens are not used there.
+	// Other runtimes must not set it.
 	// +optional
 	SpeculativeDecoding *SpeculativeDecodingSpec `json:"speculativeDecoding,omitempty"`
 

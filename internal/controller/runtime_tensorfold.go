@@ -19,6 +19,7 @@ package controller
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -68,9 +69,7 @@ func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, 
 	extra := isvc.Spec.ExtraArgs
 	source := modelPath
 	if source == "" && model != nil {
-		// Nothing staged (skipModelInit): the engine fetches the Hub repo
-		// itself, so it gets the bare repo id, as vLLM does. See hfServeArg.
-		source = hfServeArg(model.Spec.Source)
+		source = tensorFoldUnstagedSource(model.Spec.Source)
 	}
 	args := []string{"serve", source}
 	if !hasMatchingExtraArg(extra, "host") {
@@ -152,14 +151,56 @@ func userSetsEnv(isvc *inferencev1alpha1.InferenceService, name string) bool {
 }
 
 // tensorFoldServedName is the model id a TensorFold engine answers to, on the
-// agent and in-cluster alike: the user's --name, else spec.modelRef. With
-// spec.command set the operator builds no flags and the id is unknown.
+// agent and in-cluster alike: the user's --name, else spec.modelRef.
+// spec.command replaces only the entrypoint (the backend has no
+// CommandBuilder), so the generated --name still reaches the container.
 func tensorFoldServedName(isvc *inferencev1alpha1.InferenceService) string {
-	if len(isvc.Spec.Command) > 0 {
-		return ""
-	}
 	if names, ok := extraArgValues(isvc.Spec.ExtraArgs, "name"); ok && len(names) > 0 {
 		return names[0]
 	}
 	return servedModelName(isvc, nil)
+}
+
+// tensorFoldUnstagedSource is the checkpoint argument when nothing is staged
+// (skipModelInit). The native engine never downloads: it resolves a bare repo
+// id through refs/main of a Hugging Face cache mounted at the image's HF_HOME
+// (/huggingface), and rejects "org/name@rev". So a pinned commit becomes that
+// commit's snapshot directory in the same cache, and any other revision is
+// dropped to the repo id.
+func tensorFoldUnstagedSource(source string) string {
+	if !isHFRepoSource(source) {
+		return source
+	}
+	repoID, revision, err := parseHFSource(source)
+	if err != nil || repoID == "" {
+		return source
+	}
+	if isCommitSHA(revision) {
+		return "/huggingface/hub/models--" + strings.ReplaceAll(repoID, "/", "--") + "/snapshots/" + revision
+	}
+	return repoID
+}
+
+func isCommitSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// shouldWarnTensorFoldUnstagedRepo reports a Ready Hub repo-id Model with no
+// spec.files under runtime tensorfold with staging on. Such a Model is not
+// staged as a checkpoint directory, and the advice MissingSkipModelInit gives
+// other runtimes (let the runtime fetch it) cannot work for an engine that
+// never downloads.
+func shouldWarnTensorFoldUnstagedRepo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService) bool {
+	return isvc.Spec.Runtime == inferencev1alpha1.RuntimeTensorFold &&
+		model.Status.Phase == PhaseReady &&
+		isHFRepoSource(model.Spec.Source) && !hasMultiFileStaging(model) &&
+		!needsSkipModelInit(isvc)
 }
