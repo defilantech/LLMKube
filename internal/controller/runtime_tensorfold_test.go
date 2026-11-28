@@ -1,0 +1,212 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"slices"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+)
+
+func tfISvc(mut func(*inferencev1alpha1.InferenceServiceSpec)) *inferencev1alpha1.InferenceService {
+	isvc := &inferencev1alpha1.InferenceService{}
+	isvc.Name = "qwen-tf"
+	isvc.Spec.Runtime = inferencev1alpha1.RuntimeTensorFold
+	isvc.Spec.ModelRef = "qwen38-27b"
+	if mut != nil {
+		mut(&isvc.Spec)
+	}
+	return isvc
+}
+
+func TestTensorFoldBackendDefaults(t *testing.T) {
+	b := &TensorFoldBackend{}
+	if got := b.ContainerName(); got != "tensorfold" {
+		t.Errorf("ContainerName = %q", got)
+	}
+	want := "ghcr.io/ashhart/tensorfold:v1.3.7@sha256:731b8a91797e8b666266a4f7dba077e99eb42bf09174523bcb5834ec37ed5c93"
+	if got := b.DefaultImage(); got != want {
+		t.Errorf("DefaultImage = %q, want %q", got, want)
+	}
+	if got := b.DefaultPort(); got != 8080 {
+		t.Errorf("DefaultPort = %d", got)
+	}
+	if !b.NeedsModelInit() {
+		t.Error("NeedsModelInit = false, want true")
+	}
+	if got := b.SupportedArchitectures(); got != nil {
+		t.Errorf("SupportedArchitectures = %v, want nil (multi-arch image)", got)
+	}
+}
+
+func TestResolveBackendTensorFold(t *testing.T) {
+	if _, ok := resolveBackend(tfISvc(nil)).(*TensorFoldBackend); !ok {
+		t.Fatalf("resolveBackend(tensorfold) = %T", resolveBackend(tfISvc(nil)))
+	}
+	if !directoryOrientedRuntime(inferencev1alpha1.RuntimeTensorFold) {
+		t.Error("directoryOrientedRuntime(tensorfold) = false")
+	}
+}
+
+func TestTensorFoldBuildArgs(t *testing.T) {
+	base := []string{"serve", "/models/qwen", "--host", "::", "--port", "8080", "--name", "qwen38-27b", "--no-update-check"}
+	ctx, slots := int32(262144), int32(8)
+	cases := []struct {
+		name  string
+		mut   func(*inferencev1alpha1.InferenceServiceSpec)
+		draft string
+		want  []string
+	}{
+		{name: "base", want: base},
+		{name: "context", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.ContextSize = &ctx },
+			want: append(slices.Clone(base), "--context", "262144")},
+		{name: "parallel", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.ParallelSlots = &slots },
+			want: append(slices.Clone(base), "--parallel", "8")},
+		{name: "drafter", draft: "/models/draft",
+			want: append(slices.Clone(base), "--drafter", "/models/draft")},
+		{name: "bind address", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.BindAddress = "0.0.0.0" },
+			want: []string{"serve", "/models/qwen", "--host", "0.0.0.0", "--port", "8080", "--name", "qwen38-27b", "--no-update-check"}},
+		{name: "user name", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.ExtraArgs = []string{"--name", "foo"} },
+			want: []string{"serve", "/models/qwen", "--host", "::", "--port", "8080", "--no-update-check", "--name", "foo"}},
+		{name: "user name equals form", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.ExtraArgs = []string{"--name=foo"} },
+			want: []string{"serve", "/models/qwen", "--host", "::", "--port", "8080", "--no-update-check", "--name=foo"}},
+		{name: "user host", mut: func(s *inferencev1alpha1.InferenceServiceSpec) { s.ExtraArgs = []string{"--host", "x"} },
+			want: []string{"serve", "/models/qwen", "--port", "8080", "--name", "qwen38-27b", "--no-update-check", "--host", "x"}},
+		{name: "user context", mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.ContextSize = &ctx
+			s.ExtraArgs = []string{"--context", "1"}
+		}, want: append(slices.Clone(base), "--context", "1")},
+		{name: "user drafter", draft: "/models/draft",
+			mut:  func(s *inferencev1alpha1.InferenceServiceSpec) { s.ExtraArgs = []string{"--drafter", "d"} },
+			want: append(slices.Clone(base), "--drafter", "d")},
+		{name: "extra args last, in order", mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.ExtraArgs = []string{"--kv-cache", "fp8", "--thinking"}
+		}, want: append(slices.Clone(base), "--kv-cache", "fp8", "--thinking")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (&TensorFoldBackend{}).BuildArgs(tfISvc(tc.mut), nil, "/models/qwen", tc.draft, 8080)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("BuildArgs =\n  %q\nwant\n  %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTensorFoldBuildProbes(t *testing.T) {
+	startup, liveness, readiness := (&TensorFoldBackend{}).BuildProbes(8080)
+	for name, p := range map[string]*corev1.Probe{"startup": startup, "readiness": readiness} {
+		if p.HTTPGet == nil || p.HTTPGet.Path != "/v1/models" || p.HTTPGet.Port.IntValue() != 8080 {
+			t.Errorf("%s probe = %+v, want HTTP GET /v1/models on 8080", name, p.ProbeHandler)
+		}
+	}
+	if startup.PeriodSeconds != 10 || startup.FailureThreshold != 180 {
+		t.Errorf("startup period/threshold = %d/%d, want 10/180", startup.PeriodSeconds, startup.FailureThreshold)
+	}
+	if readiness.FailureThreshold != 3 {
+		t.Errorf("readiness threshold = %d, want 3", readiness.FailureThreshold)
+	}
+	if liveness.TCPSocket == nil || liveness.TCPSocket.Port.IntValue() != 8080 {
+		t.Errorf("liveness = %+v, want TCP on 8080", liveness.ProbeHandler)
+	}
+}
+
+func TestTensorFoldBuildEnv(t *testing.T) {
+	um := &inferencev1alpha1.TensorFoldConfig{UnifiedMemory: true}
+	res := func(mem, limit, host string) func(*inferencev1alpha1.InferenceServiceSpec) {
+		return func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.TensorFoldConfig = um
+			s.Resources = &inferencev1alpha1.InferenceResourceRequirements{Memory: mem, MemoryLimit: limit, HostMemory: host}
+		}
+	}
+	cases := []struct {
+		name    string
+		mut     func(*inferencev1alpha1.InferenceServiceSpec)
+		wantCap string // "" means no cap entry
+	}{
+		{name: "100Gi", mut: res("100Gi", "", ""), wantCap: "90"},
+		{name: "32Gi keeps 4 GiB", mut: res("32Gi", "", ""), wantCap: "28"},
+		{name: "8Gi", mut: res("8Gi", "", ""), wantCap: "4"},
+		{name: "4Gi leaves nothing", mut: res("4Gi", "", "")},
+		{name: "memoryLimit above request", mut: res("64Gi", "100Gi", ""), wantCap: "90"},
+		{name: "memoryLimit below request is ignored", mut: res("64Gi", "32Gi", ""), wantCap: "57"},
+		{name: "hostMemory", mut: res("", "", "100Gi"), wantCap: "90"},
+		{name: "unifiedMemory false", mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.TensorFoldConfig = &inferencev1alpha1.TensorFoldConfig{}
+			s.Resources = &inferencev1alpha1.InferenceResourceRequirements{Memory: "100Gi"}
+		}},
+		{name: "no config", mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Resources = &inferencev1alpha1.InferenceResourceRequirements{Memory: "100Gi"}
+		}},
+		{name: "user env wins", mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			res("100Gi", "", "")(s)
+			s.Env = []corev1.EnvVar{{Name: "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", Value: "70"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := (&TensorFoldBackend{}).BuildEnv(tfISvc(tc.mut))
+			got := map[string]string{}
+			for _, e := range env {
+				if _, dup := got[e.Name]; dup {
+					t.Fatalf("duplicate env %s", e.Name)
+				}
+				got[e.Name] = e.Value
+			}
+			if got["TENSORFOLD_NO_UPDATE_CHECK"] != "1" {
+				t.Errorf("TENSORFOLD_NO_UPDATE_CHECK = %q, want 1", got["TENSORFOLD_NO_UPDATE_CHECK"])
+			}
+			cap, ok := got["TENSORFOLD_CUDA_MEMORY_LIMIT_GB"]
+			if tc.wantCap == "" && ok {
+				t.Errorf("cap = %q, want none", cap)
+			}
+			if tc.wantCap != "" && cap != tc.wantCap {
+				t.Errorf("cap = %q, want %q", cap, tc.wantCap)
+			}
+		})
+	}
+}
+
+func TestTensorFoldNeedsSharedMemory(t *testing.T) {
+	b := &TensorFoldBackend{}
+	if b.NeedsSharedMemory(tfISvc(nil), 1) {
+		t.Error("NeedsSharedMemory at 1 GPU = true")
+	}
+	if !b.NeedsSharedMemory(tfISvc(nil), 2) {
+		t.Error("NeedsSharedMemory at 2 GPUs = false")
+	}
+}
+
+// The cap must follow the limit the pod actually gets, so effectiveMemory and
+// buildContainerResources agree, including where memoryLimit is ignored.
+func TestEffectiveMemoryMatchesPodLimit(t *testing.T) {
+	for _, r := range []inferencev1alpha1.InferenceResourceRequirements{
+		{Memory: "64Gi", MemoryLimit: "100Gi"},
+		{Memory: "64Gi", MemoryLimit: "32Gi"},
+		{HostMemory: "100Gi", Memory: "8Gi"},
+	} {
+		isvc := tfISvc(func(s *inferencev1alpha1.InferenceServiceSpec) { s.Resources = &r })
+		_, limit := effectiveMemory(isvc)
+		pod := buildContainerResources(isvc, &inferencev1alpha1.Model{}, 0, "nvidia.com/gpu").Limits[corev1.ResourceMemory]
+		if limit == nil || limit.Cmp(pod) != 0 {
+			t.Errorf("%+v: effectiveMemory limit %v, pod limit %v", r, limit, pod.String())
+		}
+	}
+}

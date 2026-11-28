@@ -165,6 +165,8 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 		return &TGIBackend{}
 	case RuntimeSGLANG:
 		return &SGLangBackend{}
+	case inferencev1alpha1.RuntimeTensorFold:
+		return &TensorFoldBackend{}
 	case "generic":
 		return &GenericBackend{}
 	default:
@@ -178,7 +180,7 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 // instead of the primary file (#1157).
 func directoryOrientedRuntime(runtime string) bool {
 	switch runtime {
-	case RuntimeVLLM, RuntimeSGLANG:
+	case RuntimeVLLM, RuntimeSGLANG, inferencev1alpha1.RuntimeTensorFold:
 		return true
 	default:
 		return false

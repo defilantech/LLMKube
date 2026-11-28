@@ -1,0 +1,146 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+	"strconv"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+)
+
+const (
+	tensorFoldCUDALimitEnv     = "TENSORFOLD_CUDA_MEMORY_LIMIT_GB"
+	tensorFoldNoUpdateCheckEnv = "TENSORFOLD_NO_UPDATE_CHECK"
+	gib                        = int64(1) << 30
+)
+
+// TensorFoldBackend runs TensorFold's native engine (no Python) in-cluster on
+// a non-Metal Model. Metal Models with runtime tensorfold go to the
+// metal-agent's executor instead.
+type TensorFoldBackend struct{}
+
+func (b *TensorFoldBackend) ContainerName() string { return "tensorfold" }
+
+// DefaultImage pins upstream's release image by digest: it packages the signed
+// Linux release archive (checksum and signature checked at build) in one
+// manifest for amd64 and arm64, so there is nothing for LLMKube to rebuild.
+// Upstream publishes no rolling tag. v1.3.7 checked on GHCR 2026-11-28.
+func (b *TensorFoldBackend) DefaultImage() string {
+	return "ghcr.io/ashhart/tensorfold:v1.3.7@sha256:731b8a91797e8b666266a4f7dba077e99eb42bf09174523bcb5834ec37ed5c93"
+}
+
+func (b *TensorFoldBackend) DefaultPort() int32 { return 8080 }
+
+// NeedsModelInit: the engine reads a staged checkpoint directory and is run
+// without reaching the Hub.
+func (b *TensorFoldBackend) NeedsModelInit() bool { return true }
+
+func (b *TensorFoldBackend) SupportedArchitectures() []string { return nil }
+
+// NeedsSharedMemory: one process drives every GPU in the pod, and its
+// tensor-parallel ranks exchange data over NCCL, which uses /dev/shm.
+func (b *TensorFoldBackend) NeedsSharedMemory(_ *inferencev1alpha1.InferenceService, gpuCount int32) bool {
+	return gpuCount > 1
+}
+
+// BuildArgs follows the image's entrypoint (tensorfold-native). Each flag the
+// operator sets is skipped when spec.extraArgs already passes it, and
+// extraArgs come last.
+func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, _ *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
+	extra := isvc.Spec.ExtraArgs
+	args := []string{"serve", modelPath}
+	if !hasMatchingExtraArg(extra, "host") {
+		host := "::"
+		if isvc.Spec.BindAddress != "" {
+			host = isvc.Spec.BindAddress
+		}
+		args = append(args, "--host", host)
+	}
+	if !hasMatchingExtraArg(extra, "port") {
+		args = append(args, "--port", fmt.Sprintf("%d", port))
+	}
+	if name := servedModelName(isvc, nil); name != "" && !hasMatchingExtraArg(extra, "name") {
+		args = append(args, "--name", name)
+	}
+	if !hasMatchingExtraArg(extra, "no-update-check") {
+		args = append(args, "--no-update-check")
+	}
+	if isvc.Spec.ContextSize != nil && !hasMatchingExtraArg(extra, "context") {
+		args = append(args, "--context", fmt.Sprintf("%d", *isvc.Spec.ContextSize))
+	}
+	if isvc.Spec.ParallelSlots != nil && !hasMatchingExtraArg(extra, "parallel") {
+		args = append(args, "--parallel", fmt.Sprintf("%d", *isvc.Spec.ParallelSlots))
+	}
+	if draftPath != "" && !hasMatchingExtraArg(extra, "drafter") {
+		args = append(args, "--drafter", draftPath)
+	}
+	return append(args, extra...)
+}
+
+// BuildProbes: /v1/models answers once the model is loaded. A large
+// checkpoint's first load can take many minutes, so startup allows 30.
+func (b *TensorFoldBackend) BuildProbes(port int32) (*corev1.Probe, *corev1.Probe, *corev1.Probe) {
+	models := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/v1/models", Port: intstr.FromInt32(port)}}
+	startup := &corev1.Probe{ProbeHandler: models, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 180}
+	liveness := &corev1.Probe{
+		ProbeHandler:  corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(port)}},
+		PeriodSeconds: 15, TimeoutSeconds: 5, FailureThreshold: 4,
+	}
+	readiness := &corev1.Probe{ProbeHandler: models, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 3}
+	return startup, liveness, readiness
+}
+
+// BuildEnv turns the update check off and, on unified memory, caps the
+// engine's CUDA budget: there the pod's memory limit does not bound CUDA
+// allocations, and running out freezes the node rather than failing an
+// allocation. A user env entry of the same name is left to win alone.
+func (b *TensorFoldBackend) BuildEnv(isvc *inferencev1alpha1.InferenceService) []corev1.EnvVar {
+	env := []corev1.EnvVar{{Name: tensorFoldNoUpdateCheckEnv, Value: "1"}}
+	cfg := isvc.Spec.TensorFoldConfig
+	if cfg == nil || !cfg.UnifiedMemory || userSetsEnv(isvc, tensorFoldCUDALimitEnv) {
+		return env
+	}
+	if capGiB := tensorFoldCUDACapGiB(isvc); capGiB > 0 {
+		env = append(env, corev1.EnvVar{Name: tensorFoldCUDALimitEnv, Value: strconv.FormatInt(capGiB, 10)})
+	}
+	return env
+}
+
+// tensorFoldCUDACapGiB is the pod's memory limit less a tenth of it (at least
+// 4 GiB, the engine's own floor for a unified-memory reserve), in whole GiB;
+// 0 when there is no limit or nothing would be left.
+func tensorFoldCUDACapGiB(isvc *inferencev1alpha1.InferenceService) int64 {
+	_, limit := effectiveMemory(isvc)
+	if limit == nil {
+		return 0
+	}
+	l := limit.Value()
+	return (l - max(l/10, 4*gib)) / gib
+}
+
+func userSetsEnv(isvc *inferencev1alpha1.InferenceService, name string) bool {
+	for _, e := range isvc.Spec.Env {
+		if e.Name == name {
+			return true
+		}
+	}
+	return false
+}

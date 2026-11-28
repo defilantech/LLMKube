@@ -903,6 +903,43 @@ func modelResourceClaims(model *inferencev1alpha1.Model) []corev1.PodResourceCla
 	return nil
 }
 
+// effectiveMemory returns the memory request and limit the container gets,
+// both nil when the service sets no memory. The request is driven by
+// whichever of hostMemory/memory wins. ParseQuantity, not MustParse: a panic
+// here takes the controller down for every workload rather than failing the
+// one object at fault. memoryLimit, when given, decouples the ceiling from the
+// reservation so a workload can burst above what it permanently reserves
+// (#1763); unset keeps limit == request, so the #1724 protection (an unbounded
+// container takes the node NotReady instead of being OOM-killed) still holds.
+// A limit below the request is a pod the kubelet refuses to admit, so it is
+// ignored rather than applied. The TensorFold backend derives its CUDA cap
+// from the same limit, so the two cannot drift.
+func effectiveMemory(isvc *inferencev1alpha1.InferenceService) (request, limit *resource.Quantity) {
+	r := isvc.Spec.Resources
+	if r == nil {
+		return nil, nil
+	}
+	if r.HostMemory != "" {
+		if q, err := resource.ParseQuantity(r.HostMemory); err == nil {
+			request = &q
+		}
+	} else if r.Memory != "" {
+		if q, err := resource.ParseQuantity(r.Memory); err == nil {
+			request = &q
+		}
+	}
+	if request == nil {
+		return nil, nil
+	}
+	limit = request
+	if r.MemoryLimit != "" {
+		if q, err := resource.ParseQuantity(r.MemoryLimit); err == nil && q.Cmp(*request) >= 0 {
+			limit = &q
+		}
+	}
+	return request, limit
+}
+
 // buildContainerResources assembles the ResourceRequirements for the inference
 // container, handling the device-plugin GPU limit path, DRA resource claims,
 // and user-supplied CPU / memory requests.
@@ -934,41 +971,10 @@ func buildContainerResources(isvc *inferencev1alpha1.InferenceService, model *in
 		if isvc.Spec.Resources.CPU != "" {
 			res.Requests[corev1.ResourceCPU] = resource.MustParse(isvc.Spec.Resources.CPU)
 		}
-		// Request AND limit, driven by whichever of hostMemory/memory wins.
-		// The limit is what keeps an overrun charged to this pod: without one an
-		// unbounded container crosses MemoryPressure and stops the kubelet posting
-		// status (the node goes NotReady) instead of being OOM-killed. ParseQuantity,
-		// not MustParse, for the same reason as ephemeralStorage below: a panic here
-		// takes the controller down for every workload rather than failing the one
-		// object at fault.
-		var memoryQ *resource.Quantity
-		if isvc.Spec.Resources.HostMemory != "" {
-			if q, err := resource.ParseQuantity(isvc.Spec.Resources.HostMemory); err == nil {
-				memoryQ = &q
-			}
-		} else if isvc.Spec.Resources.Memory != "" {
-			if q, err := resource.ParseQuantity(isvc.Spec.Resources.Memory); err == nil {
-				memoryQ = &q
-			}
-		}
-		if memoryQ != nil {
+		// Request AND limit: the limit is what keeps an overrun charged to this
+		// pod (see effectiveMemory).
+		if memoryQ, limitQ := effectiveMemory(isvc); memoryQ != nil {
 			res.Requests[corev1.ResourceMemory] = *memoryQ
-			// memoryLimit, when given, decouples the ceiling from the
-			// reservation so a workload can burst above what it permanently
-			// reserves (#1763). Unset keeps limit == request, so the #1724
-			// protection above still applies by default.
-			limitQ := memoryQ
-			if isvc.Spec.Resources.MemoryLimit != "" {
-				if q, err := resource.ParseQuantity(isvc.Spec.Resources.MemoryLimit); err == nil {
-					// A limit below the request is not a narrower ceiling, it is
-					// a pod the kubelet refuses to admit. Ignoring it leaves the
-					// workload running with the previous behaviour rather than
-					// failing to schedule on a typo.
-					if q.Cmp(*memoryQ) >= 0 {
-						limitQ = &q
-					}
-				}
-			}
 			res.Limits[corev1.ResourceMemory] = *limitQ
 		}
 		// Request AND limit. The request is what the scheduler reserves, so it
