@@ -110,6 +110,17 @@ func TestTensorFoldBuildArgs(t *testing.T) {
 	}
 }
 
+// With skipModelInit nothing is staged and modelPath is empty: the engine
+// fetches the Hub repo itself, so it gets the bare repo id, as vLLM does.
+func TestTensorFoldBuildArgsUnstagedHubSource(t *testing.T) {
+	model := &inferencev1alpha1.Model{}
+	model.Spec.Source = "https://huggingface.co/TensorFold/Qwen3.8-27B-MLX-4bit"
+	got := (&TensorFoldBackend{}).BuildArgs(tfISvc(nil), model, "", "", 8080)
+	if len(got) < 2 || got[1] != "TensorFold/Qwen3.8-27B-MLX-4bit" {
+		t.Errorf("BuildArgs = %q, want serve TensorFold/Qwen3.8-27B-MLX-4bit ...", got)
+	}
+}
+
 func TestTensorFoldBuildProbes(t *testing.T) {
 	startup, liveness, readiness := (&TensorFoldBackend{}).BuildProbes(8080)
 	for name, p := range map[string]*corev1.Probe{"startup": startup, "readiness": readiness} {

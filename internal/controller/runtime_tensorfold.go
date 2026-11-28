@@ -64,9 +64,15 @@ func (b *TensorFoldBackend) NeedsSharedMemory(_ *inferencev1alpha1.InferenceServ
 // BuildArgs follows the image's entrypoint (tensorfold-native). Each flag the
 // operator sets is skipped when spec.extraArgs already passes it, and
 // extraArgs come last.
-func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, _ *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
+func (b *TensorFoldBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
 	extra := isvc.Spec.ExtraArgs
-	args := []string{"serve", modelPath}
+	source := modelPath
+	if source == "" && model != nil {
+		// Nothing staged (skipModelInit): the engine fetches the Hub repo
+		// itself, so it gets the bare repo id, as vLLM does. See hfServeArg.
+		source = hfServeArg(model.Spec.Source)
+	}
+	args := []string{"serve", source}
 	if !hasMatchingExtraArg(extra, "host") {
 		host := "::"
 		if isvc.Spec.BindAddress != "" {
