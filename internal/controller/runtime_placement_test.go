@@ -84,7 +84,8 @@ func TestValidateRuntimePlacement(t *testing.T) {
 		{name: "ollama on cpu", runtime: "ollama", model: placementModel("m", "cpu"), wantErrPart: "metal-agent"},
 		{name: "vllm-swift with no hardware block", runtime: "vllm-swift", model: placementModel("m", ""), wantErrPart: "accelerator unset"},
 		{name: "tensorfold on metal", runtime: "tensorfold", model: placementModel("m", "metal")},
-		{name: "tensorfold on cuda", runtime: "tensorfold", model: placementModel("m", "cuda"), wantErrPart: `accelerator "cuda"`},
+		{name: "tensorfold on cuda runs in-cluster", runtime: "tensorfold", model: placementModel("m", "cuda")},
+		{name: "tensorfold with no hardware block runs in-cluster", runtime: "tensorfold", model: placementModel("m", "")},
 		{name: "llamacpp on cuda", runtime: "llamacpp", model: placementModel("m", "cuda")},
 		{name: "empty on cuda", runtime: "", model: placementModel("m", "cuda")},
 		{name: "empty on metal", runtime: "", model: placementModel("m", "metal")},
@@ -205,5 +206,63 @@ func TestEmptyRuntimeBuildsLlamaCppDeployment(t *testing.T) {
 	}
 	if got := empty.Spec.Template.Labels["inference.llmkube.dev/runtime"]; got != "llamacpp" {
 		t.Errorf("runtime pod label for empty spec.runtime = %q, want llamacpp", got)
+	}
+}
+
+// TestReconcileTensorFoldOnMetalModelRendersNoDeployment: a Metal Model keeps
+// going to the agent's executor, so the in-cluster backend must not render a
+// Deployment for it.
+func TestReconcileTensorFoldOnMetalModelRendersNoDeployment(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("mac-model", "metal")
+	isvc := placementISvc("tf-on-mac", "mac-model", "tensorfold")
+	isvc.Spec.Image = ""
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	cache := resolveEffectiveModelCache(isvc, model)
+	dep, _, _, _, _ := r.reconcileDeployment(ctx, isvc, cache, model, nil, 1, true, isMetalModel(model), r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	if dep != nil {
+		t.Fatalf("reconcileDeployment() returned a Deployment for a Metal Model")
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no Deployment may be created for tensorfold on a Metal Model, Get err = %v", err)
+	}
+}
+
+// TestReconcileTensorFoldOnCUDAModelRendersDeployment: off Metal, tensorfold
+// is the in-cluster backend, not a refusal and not llama.cpp.
+func TestReconcileTensorFoldOnCUDAModelRendersDeployment(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("gpu-model", "cuda")
+	isvc := placementISvc("tf-on-gpu", "gpu-model", "tensorfold")
+	isvc.Spec.Image = ""
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	cache := resolveEffectiveModelCache(isvc, model)
+	if _, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, 1, true, false, r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc))); err != nil {
+		t.Fatalf("reconcileDeployment() error = %v", err)
+	}
+	dep := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, dep); err != nil {
+		t.Fatalf("get Deployment: %v", err)
+	}
+	ct := dep.Spec.Template.Spec.Containers[0]
+	if ct.Name != "tensorfold" || ct.Image != (&TensorFoldBackend{}).DefaultImage() {
+		t.Errorf("container = %s %s, want tensorfold with the default image", ct.Name, ct.Image)
+	}
+	if len(ct.Args) == 0 || ct.Args[0] != "serve" {
+		t.Errorf("args = %q, want them to start with serve", ct.Args)
 	}
 }

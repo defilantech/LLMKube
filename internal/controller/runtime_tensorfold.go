@@ -144,3 +144,16 @@ func userSetsEnv(isvc *inferencev1alpha1.InferenceService, name string) bool {
 	}
 	return false
 }
+
+// tensorFoldServedName is the model id a TensorFold engine answers to, on the
+// agent and in-cluster alike: the user's --name, else spec.modelRef. With
+// spec.command set the operator builds no flags and the id is unknown.
+func tensorFoldServedName(isvc *inferencev1alpha1.InferenceService) string {
+	if len(isvc.Spec.Command) > 0 {
+		return ""
+	}
+	if names, ok := extraArgValues(isvc.Spec.ExtraArgs, "name"); ok && len(names) > 0 {
+		return names[0]
+	}
+	return servedModelName(isvc, nil)
+}
