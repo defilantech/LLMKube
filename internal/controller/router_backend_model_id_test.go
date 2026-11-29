@@ -320,7 +320,7 @@ func TestRouterForwardsBackendModelIDPerAlias(t *testing.T) {
 // running: a stored ModelRouter cannot carry both backendModelID and external,
 // while the same field on a local backend is accepted.
 func TestBackendModelIDCELIsEnforced(t *testing.T) {
-	c, _, _ := sharedTestEnv(t, "../../config/crd/bases")
+	c, _, _ := sharedTestEnv(t, baseCRDPath)
 	ctx := context.Background()
 
 	conflicting := &inferencev1alpha1.ModelRouter{
