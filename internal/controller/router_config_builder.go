@@ -240,7 +240,14 @@ func (r *ModelRouterReconciler) resolveBackend(
 	switch {
 	case b.InferenceServiceRef != nil:
 		wire.InferenceService = b.InferenceServiceRef.Name
-		wire.ServedModel = r.localBackendServedModel(ctx, mr.Namespace, isvc)
+		// backendModelID wins over the runtime-derived name: it is the id the
+		// caller asked the engine to be addressed by, and a multi-model engine
+		// can serve ids its runtime classifier does not predict.
+		if b.BackendModelID != "" {
+			wire.ServedModel = b.BackendModelID
+		} else {
+			wire.ServedModel = r.localBackendServedModel(ctx, mr.Namespace, isvc)
+		}
 		if wire.Tier == "" {
 			wire.Tier = backendTierLocal
 			status.Tier = backendTierLocal

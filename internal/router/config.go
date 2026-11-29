@@ -46,7 +46,8 @@ const (
 	DefaultRouteStrategyStatic = "Static"
 
 	// DefaultRouteStrategyBackendNameMatch tries to match the request model
-	// to a backend Name before falling back to DefaultRoute.
+	// to a backend's published id (DisplayName, else Name) before falling
+	// back to DefaultRoute.
 	DefaultRouteStrategyBackendNameMatch = "BackendNameMatch"
 )
 
@@ -66,8 +67,9 @@ type Config struct {
 
 	// DefaultRouteStrategy decides how unmatched requests resolve before
 	// DefaultRoute. Empty or "Static" routes straight to DefaultRoute;
-	// "BackendNameMatch" first tries to match the request model to a backend
-	// Name. See the DefaultRouteStrategy* constants.
+	// "BackendNameMatch" first tries to match the request model to a backend's
+	// published id (DisplayName, else Name). See the DefaultRouteStrategy*
+	// constants.
 	DefaultRouteStrategy string `json:"defaultRouteStrategy,omitempty"`
 
 	// Policy holds cross-cutting controls (classification, audit, budgets).
@@ -136,12 +138,13 @@ type Backend struct {
 	Model string `json:"model,omitempty"`
 
 	// ServedModel is the model identifier the upstream engine actually
-	// serves. Set for vLLM and SGLang backends (their --served-model-name,
-	// by default the modelRef), for oMLX backends, whose engine serves the
-	// model-store directory basename, and for Ollama backends, whose daemon
-	// serves the tag the executor pulls for the Model name (a mapped Model
-	// name is not a tag Ollama resolves). Empty for other backends, where
-	// InferenceService is the fallback.
+	// serves. It is the backend's explicit ModelRouter backendModelID when one
+	// is set, else the identifier the controller resolves: for vLLM and SGLang
+	// backends their --served-model-name (by default the modelRef), for oMLX
+	// backends the model-store directory basename, and for Ollama backends the
+	// tag the executor pulls for the Model name (a mapped Model name is not a
+	// tag Ollama resolves). Empty for other backends, where InferenceService is
+	// the fallback.
 	ServedModel string `json:"servedModel,omitempty"`
 
 	// InferenceService is the name of the InferenceService this backend

@@ -281,6 +281,31 @@ A value you set wins. If `inputModalities` leaves out `image` while `capabilitie
 
 The router doesn't enforce `modelInfo`, so keep it in step with what the backend serves: a vLLM backend started with `--limit-mm-per-prompt '{"image":0}'` rejects images whatever the list says. `modelInfo` applies to the Proxy data plane only. The Gateway and AgentGateway data planes ignore it, and AgentGateway answers `/v1/models` itself.
 
+## Rewriting the model sent to a backend
+
+Each backend normally sends the request upstream under the identifier its engine actually serves: for vLLM and SGLang the `--served-model-name` (by default the modelRef), for oMLX the model-store directory name, for Ollama the tag it pulls, and otherwise the InferenceService name. A runtime that hosts several models in one process can serve ids none of those rules predict, and one InferenceService can be reachable under several model ids.
+
+`backendModelID` sets the `"model"` field the router writes before dispatching to that backend, overriding the resolved identifier:
+
+```yaml
+  defaultRouteStrategy: BackendNameMatch
+  backends:
+    - name: qwen3-8-27b
+      displayName: qwen3.8-27b
+      inferenceServiceRef: {name: qwen-radiance}
+      backendModelID: qwen3.8-27b-radiance
+    - name: qwen3-8-27b-pro
+      displayName: qwen3.8-27b-pro
+      inferenceServiceRef: {name: qwen-radiance}
+      backendModelID: qwen3.8-27b-pro-radiance
+```
+
+Both entries reach the same InferenceService. `BackendNameMatch` picks the backend whose `displayName` (else `name`) equals the request's model; with the default `Static` strategy every unmatched request goes to `defaultRoute` instead (a 503 when none is set), whatever model it names. A client that asks for `qwen3.8-27b` has its request rewritten to `qwen3.8-27b-radiance`, and one that asks for `qwen3.8-27b-pro` to `qwen3.8-27b-pro-radiance`, so the engine selects the model from that id. A request that falls through to a different backend arrives with that backend's own value, not the one the first backend was given. `GET /v1/models` keeps publishing `displayName` (else `name`): a `backendModelID` is a dispatch detail, and a client that sent it would not resolve by name match.
+
+`backendModelID` is a Proxy data-plane field. The Gateway and AgentGateway data planes do not rewrite the outbound model, so the webhook and the reconcilers refuse a router that sets it on either. It combines with ModelPool: activation scales the InferenceService the backend references, and the proxy keeps pool residency by that service rather than by the model id, so two aliases of one pooled service choose different models inside the single resident member instead of triggering a swap. It cannot be combined with `external`, which names its upstream model in `external.model`. Health and in-flight load are tracked per backend and endpoint, not per InferenceService. A 5xx quarantines only the alias that received it, which fits an error from one model inside the engine. Aliases of one service do not share that state, though: when a pod stops answering, each alias learns it from its own failed requests, and `LoadAware` placement counts only the alias's own in-flight requests, so a pod busy with one alias can look idle to another. An id the engine does not serve is a client error: the engine's 404 reaches the client unchanged, the backend stays healthy, and there is no fallback to a sibling.
+
+A `modelInfo` without `contextLength` publishes the context length derived from the InferenceService, which describes the service rather than the model an alias selects. When the models behind one service hold different contexts, set `modelInfo.contextLength` on each alias.
+
 ## Selecting backends by label
 
 A router that fronts every model in a namespace does not have to list each InferenceService. `spec.backendSelector` adds every InferenceService in the router's namespace that matches it as a `tier: local` backend named after the service, so a service created, relabelled or deleted later needs no router edit:
@@ -390,7 +415,7 @@ Each copy is counted in `llmkube_router_shadow_requests_total{router,rule,backen
 - **`Static`** (default) routes every unmatched request to `defaultRoute`.
 - **`BackendNameMatch`** first checks whether the request's `model` field exactly equals a backend's `displayName`, else its `name`; if so, it routes straight to that backend. Only when no backend matches does it fall back to `defaultRoute`. This lets clients address a backend directly (`{"model": "cloud-opus"}`) without writing a pass-through rule for each one.
 
-The lookup is against backend `name` — the identifier you publish to clients — never the upstream provider `model`, so the proxied API surface stays on its own side of the boundary. Explicit rules always win: name matching only fires when no rule accepted the request, and it never bypasses a `failClosed` rule.
+The lookup is against the id the backend publishes to clients, its `displayName` (else `name`), never the upstream provider `model`, so the proxied API surface stays on its own side of the boundary. Explicit rules always win: name matching only fires when no rule accepted the request, and it never bypasses a `failClosed` rule.
 
 `BackendNameMatch` widens the trust boundary deliberately: every backend, including cloud-tier ones, becomes directly addressable by any client that names it. That is the point — it lets a single flag replace a per-backend passthrough rule for each model you want clients to reach by name. It does not weaken the fail-closed gate, because `failClosed` rules are ordinary rules and are evaluated first: a sensitive request that matches such a rule never reaches the name-match step. The same caveat as `defaultRoute` applies, though — a sensitive request that matches *no* rule will fall through to name matching (and then `defaultRoute`) exactly as it would fall through to `defaultRoute` under `Static`. Per-rule fail-closed protection is not a global PII-egress invariant; if you route sensitive classifications, gate them with an explicit `failClosed` rule.
 

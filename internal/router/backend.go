@@ -857,7 +857,9 @@ func (d *Dispatcher) applyCredentials(b *Backend, req *http.Request) error {
 // answer an unknown name with 404 "The model X does not exist", and Ollama
 // with 404 "model X not found". The
 // controller sets ServedModel to that id for vLLM, SGLang, oMLX and Ollama
-// (#1988, #1987, #2586); otherwise the InferenceService name is used. A
+// (#1988, #1987, #2586), or to the backend's explicit ModelRouter
+// backendModelID when one is set (#2610); otherwise the InferenceService name
+// is used. A
 // backend with none of the three set (a hand-written config, a backend whose
 // InferenceService did not resolve) keeps the historical pass-through.
 func (b *Backend) outboundModel() string {

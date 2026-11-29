@@ -158,6 +158,9 @@ func overlaySelectedBackend(
 	if entry.DisplayName != "" {
 		out.DisplayName = entry.DisplayName
 	}
+	if entry.BackendModelID != "" {
+		out.BackendModelID = entry.BackendModelID
+	}
 	if entry.ModelInfo != nil {
 		out.ModelInfo = entry.ModelInfo
 	}

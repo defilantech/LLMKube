@@ -305,6 +305,10 @@ func (r *ModelRouterAgentGatewayReconciler) Reconcile(ctx context.Context, req c
 		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupported, msg)
 	}
 
+	if msg := backendModelIDUnsupportedMessage(mr); msg != "" {
+		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupported, msg)
+	}
+
 	// A keyed backend would 401 through agentgateway: fail loud before any
 	// generation, like the unsupported-match check.
 	if names, err := keyedBackends(ctx, r.Client, mr.Namespace, mr.Spec.Backends); err != nil {
