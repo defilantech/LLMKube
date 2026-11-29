@@ -1163,3 +1163,372 @@ func TestReconcileAddsTheFinalizerInAPassOfItsOwn(t *testing.T) {
 		t.Errorf("the second pass did not reconcile the Model: no phase")
 	}
 }
+
+// errReclaimTest is the API failure the tests below inject.
+var errReclaimTest = errors.New("the API server is unavailable")
+
+// listSelects reports whether a List call selects on a label key or value.
+func listSelects(opts []client.ListOption, part string) bool {
+	lo := &client.ListOptions{}
+	lo.ApplyOptions(opts)
+	return lo.LabelSelector != nil && strings.Contains(lo.LabelSelector.String(), part)
+}
+
+// reclaimTestPrefetchJob is a prefetch Job of the Model that has not finished.
+// Its finalizer stands in for the pods a foreground deletion waits on.
+func reclaimTestPrefetchJob(model *inferencev1alpha1.Model, name string, owned bool) *batchv1.Job {
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: reclaimTestNS,
+		Labels:     map[string]string{"app.kubernetes.io/component": "model-prefetch", "inference.llmkube.dev/model": model.Name},
+		Finalizers: []string{"example.com/pods-still-terminating"},
+	}}
+	if owned {
+		ctrlTrue := true
+		job.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: inferencev1alpha1.GroupVersion.String(), Kind: "Model", Name: model.Name, UID: model.UID, Controller: &ctrlTrue,
+		}}
+	}
+	return job
+}
+
+// reclaimJobPod is the pod of a cleanup Job, with the status the test gives it.
+func reclaimJobPod(job *batchv1.Job, status corev1.PodStatus) *corev1.Pod {
+	ctrlTrue := true
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-x", Namespace: job.Namespace,
+			Labels:          map[string]string{"batch.kubernetes.io/job-name": job.Name},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: &ctrlTrue}},
+		},
+		Spec:   job.Spec.Template.Spec,
+		Status: status,
+	}
+}
+
+// A read or a delete that fails says nothing about who uses the directory.
+// The pass returns the error, the Model keeps its finalizer and no file is
+// removed on a guess: no cleanup Job is created, and one that runs is left as
+// it is.
+func TestReclaimKeepsTheModelWhenAnAPICallFails(t *testing.T) {
+	isJob := func(obj any) bool { _, ok := obj.(*batchv1.Job); return ok }
+	cases := []struct {
+		name string
+		// extra objects next to the Model and the shared claim.
+		extra func(model *inferencev1alpha1.Model) []client.Object
+		// prepare runs after the Model is deleted, before the call fails.
+		prepare func(t *testing.T, r *ModelReconciler)
+		fails   func(verb string, obj any, opts []client.ListOption) bool
+		// wantJobs is the number of cleanup Jobs after the failed pass.
+		wantJobs int
+	}{
+		{name: "listing the InferenceServices", fails: func(_ string, obj any, _ []client.ListOption) bool {
+			_, ok := obj.(*inferencev1alpha1.InferenceServiceList)
+			return ok
+		}},
+		{name: "listing the Models", fails: func(_ string, obj any, _ []client.ListOption) bool {
+			_, ok := obj.(*inferencev1alpha1.ModelList)
+			return ok
+		}},
+		{name: "listing the pods", fails: func(_ string, obj any, _ []client.ListOption) bool {
+			_, ok := obj.(*corev1.PodList)
+			return ok
+		}},
+		{name: "reading the claim", fails: func(_ string, obj any, _ []client.ListOption) bool {
+			_, ok := obj.(*corev1.PersistentVolumeClaim)
+			return ok
+		}},
+		{name: "listing the prefetch Jobs", fails: func(_ string, obj any, opts []client.ListOption) bool {
+			_, ok := obj.(*batchv1.JobList)
+			return ok && listSelects(opts, "model-prefetch")
+		}},
+		{name: "reading the cleanup Job", fails: func(verb string, obj any, _ []client.ListOption) bool {
+			return verb == "get" && isJob(obj)
+		}},
+		{
+			name: "reading the cleanup Job while a service uses the directory",
+			extra: func(*inferencev1alpha1.Model) []client.Object {
+				return []client.Object{reclaimTestService("svc", "m")}
+			},
+			fails: func(verb string, obj any, _ []client.ListOption) bool { return verb == "get" && isJob(obj) },
+		},
+		{
+			name: "stopping the cleanup Job when a user appears",
+			prepare: func(t *testing.T, r *ModelReconciler) {
+				reclaimPass(t, r)
+				if err := r.Create(context.Background(), reclaimTestService("late", "m")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			fails:    func(verb string, obj any, _ []client.ListOption) bool { return verb == "delete" && isJob(obj) },
+			wantJobs: 1,
+		},
+		{
+			name: "stopping the Model's prefetch Job",
+			extra: func(model *inferencev1alpha1.Model) []client.Object {
+				return []client.Object{reclaimTestPrefetchJob(model, "m-prefetch", true)}
+			},
+			fails: func(verb string, obj any, _ []client.ListOption) bool { return verb == "delete" && isJob(obj) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			armed := false
+			funcs := interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if armed && tc.fails("get", obj, nil) {
+						return errReclaimTest
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if armed && tc.fails("list", list, opts) {
+						return errReclaimTest
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if armed && tc.fails("delete", obj, nil) {
+						return errReclaimTest
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}
+			model := reclaimTestModel("m", ReclaimPolicyDelete)
+			objs := []client.Object{model, reclaimTestClaim()}
+			if tc.extra != nil {
+				objs = append(objs, tc.extra(model)...)
+			}
+			r, _ := reclaimFixtureWith(t, funcs, objs...)
+			ctx := context.Background()
+			deleteReclaimModel(t, r)
+			if tc.prepare != nil {
+				tc.prepare(t, r)
+			}
+			held := &inferencev1alpha1.Model{}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(model), held); err != nil {
+				t.Fatal(err)
+			}
+
+			armed = true
+			handled, _, err := r.reconcileReclaim(ctx, held)
+			armed = false
+
+			if !handled || !errors.Is(err, errReclaimTest) {
+				t.Fatalf("handled=%v err=%v, want the pass to return the API error", handled, err)
+			}
+			if !reclaimModelExists(t, r) {
+				t.Fatalf("the Model was released on a failed API call")
+			}
+			jobs := reclaimJobs(t, r)
+			if len(jobs) != tc.wantJobs {
+				t.Fatalf("cleanup Jobs = %d, want %d", len(jobs), tc.wantJobs)
+			}
+			for i := range jobs {
+				if jobs[i].DeletionTimestamp != nil {
+					t.Errorf("cleanup Job %s is being deleted after a failed pass", jobs[i].Name)
+				}
+			}
+		})
+	}
+}
+
+// A prefetch Job of the Model that is on its way out, with no pod left to
+// count as a user, still holds the removal: its downloader may not have
+// stopped. The Model waits on it by name and is released at the deadline. A
+// prefetch Job with the Model's labels that the Model does not own is not
+// touched.
+func TestReclaimWaitsForAPrefetchJobThatHasNotStopped(t *testing.T) {
+	model := reclaimTestModel("m", ReclaimPolicyDelete)
+	own := reclaimTestPrefetchJob(model, "m-prefetch", true)
+	foreign := reclaimTestPrefetchJob(model, "someone-elses", false)
+	r, recorder := reclaimFixture(t, model, own, foreign, reclaimTestClaim())
+	ctx := context.Background()
+	deleteReclaimModel(t, r)
+
+	// The second pass finds the Job already being deleted.
+	for pass := 1; pass <= 2; pass++ {
+		_, result, _ := reclaimPass(t, r)
+		if !reclaimModelExists(t, r) || result.RequeueAfter <= 0 {
+			t.Fatalf("pass %d: exists=%v requeue=%v, want the Model held with a wait", pass, reclaimModelExists(t, r), result.RequeueAfter)
+		}
+		if n := len(reclaimJobs(t, r)); n != 0 {
+			t.Fatalf("pass %d: %d cleanup Jobs while the prefetch Job has not gone", pass, n)
+		}
+		if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheReclaimWaiting, "prefetch Job m-prefetch has not stopped") {
+			t.Errorf("pass %d: no waiting event naming the prefetch Job; events: %q", pass, evts)
+		}
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(own), own); err != nil || own.DeletionTimestamp == nil {
+		t.Errorf("the Model's prefetch Job was not deleted: err=%v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(foreign), foreign); err != nil || foreign.DeletionTimestamp != nil {
+		t.Errorf("a prefetch Job the Model does not own was touched: err=%v deletionTimestamp=%v", err, foreign.DeletionTimestamp)
+	}
+
+	r.ModelReclaimTimeout = time.Nanosecond
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("the Model is still held past the deadline by its own prefetch Job")
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, corev1.EventTypeWarning, ReasonModelCacheLeftBehind, reclaimTestDir, "m-prefetch has not stopped") {
+		t.Errorf("the left-behind event does not name the prefetch Job; events: %q", evts)
+	}
+}
+
+// The API server says the cleanup Job exists although the read before the
+// create did not see it: the Job is this Model's own, created a moment ago.
+// That is a Job to wait for, not a foreign Job in the way.
+func TestReclaimOwnJobNotYetVisibleIsWaitedFor(t *testing.T) {
+	funcs := interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if err := c.Create(ctx, obj, opts...); err != nil {
+			return err
+		}
+		if _, ok := obj.(*batchv1.Job); ok {
+			return apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, obj.GetName())
+		}
+		return nil
+	}}
+	r, recorder := reclaimFixtureWith(t, funcs, reclaimTestModel("m", ReclaimPolicyDelete), reclaimTestClaim())
+	deleteReclaimModel(t, r)
+	_, result, _ := reclaimPass(t, r)
+	if !reclaimModelExists(t, r) || result.RequeueAfter <= 0 {
+		t.Fatalf("exists=%v requeue=%v, want the Model held while its own Job runs", reclaimModelExists(t, r), result.RequeueAfter)
+	}
+	if n := len(reclaimJobs(t, r)); n != 1 {
+		t.Fatalf("cleanup Jobs = %d, want 1", n)
+	}
+	evts := drainEvents(recorder)
+	if !eventWith(evts, ReasonModelCacheReclaimWaiting, "created") || eventWith(evts, ReasonModelCacheLeftBehind) {
+		t.Errorf("want a waiting event for the Model's own Job and nothing left behind; events: %q", evts)
+	}
+}
+
+// What holds or ended the cleanup pod reaches the event: a container that
+// cannot start, a pod that cannot be scheduled, and a container that died
+// without a termination message.
+func TestReclaimEventSaysWhatHappenedToTheCleanupPod(t *testing.T) {
+	cases := []struct {
+		name   string
+		status corev1.PodStatus
+		failed bool
+		want   string
+	}{
+		{
+			name: "the image cannot be pulled",
+			status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: reclaimContainer, State: corev1.ContainerState{
+				Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: "back-off pulling the image"},
+			}}}},
+			want: "ImagePullBackOff back-off pulling the image",
+		},
+		{
+			name: "the pod cannot be scheduled",
+			status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+				Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "0/3 nodes are available",
+			}}},
+			want: "Unschedulable 0/3 nodes are available",
+		},
+		{
+			name: "the container died without a message",
+			status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: reclaimContainer, State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"},
+			}}}},
+			failed: true,
+			want:   "its pod exited 137 (OOMKilled)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, recorder := reclaimFixture(t, reclaimTestModel("m", ReclaimPolicyDelete), reclaimTestClaim())
+			deleteReclaimModel(t, r)
+			reclaimPass(t, r)
+			jobs := reclaimJobs(t, r)
+			if len(jobs) != 1 {
+				t.Fatalf("cleanup Jobs = %d, want 1", len(jobs))
+			}
+			if err := r.Create(context.Background(), reclaimJobPod(&jobs[0], tc.status)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.failed {
+				finishReclaimJob(t, r, &jobs[0], batchv1.JobFailed)
+			}
+			drainEvents(recorder)
+
+			reclaimPass(t, r)
+			evts := drainEvents(recorder)
+			if tc.failed {
+				if reclaimModelExists(t, r) || !eventWith(evts, ReasonModelCacheLeftBehind, reclaimTestDir, tc.want) {
+					t.Errorf("exists=%v, want the Model released with %q in the left-behind event; events: %q", reclaimModelExists(t, r), tc.want, evts)
+				}
+				return
+			}
+			if !reclaimModelExists(t, r) || !eventWith(evts, ReasonModelCacheReclaimWaiting, "has not finished", tc.want) {
+				t.Errorf("exists=%v, want the Model held with %q in the waiting event; events: %q", reclaimModelExists(t, r), tc.want, evts)
+			}
+		})
+	}
+}
+
+// The cleanup pod's state is only a detail for the event. When it cannot be
+// read the Model goes on waiting for its Job, and the event says so.
+func TestReclaimGoesOnWhenTheCleanupPodCannotBeRead(t *testing.T) {
+	funcs := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*corev1.PodList); ok && listSelects(opts, "batch.kubernetes.io/job-name") {
+			return errReclaimTest
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	r, recorder := reclaimFixtureWith(t, funcs, reclaimTestModel("m", ReclaimPolicyDelete), reclaimTestClaim())
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	drainEvents(recorder)
+
+	_, result, _ := reclaimPass(t, r)
+	if !reclaimModelExists(t, r) || result.RequeueAfter <= 0 {
+		t.Fatalf("exists=%v requeue=%v, want the Model held with a wait", reclaimModelExists(t, r), result.RequeueAfter)
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheReclaimWaiting, "has not finished", "its pod could not be read") {
+		t.Errorf("the waiting event does not say the pod could not be read; events: %q", evts)
+	}
+}
+
+// A prefetch must not start on a guess either: when the cleanup Jobs cannot
+// be listed, the check for a writer fails and no blocker is reported as none.
+func TestActiveStagerFailsWhenReclaimJobsCannotBeListed(t *testing.T) {
+	funcs := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*batchv1.JobList); ok && listSelects(opts, reclaimComponent) {
+			return errReclaimTest
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	r, _ := reclaimFixtureWith(t, funcs, reclaimTestClaim())
+	spec := &corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "model-downloader", Env: []corev1.EnvVar{{Name: "CACHE_DIR", Value: reclaimTestDir}}}},
+		Volumes: []corev1.Volume{{Name: "model-cache", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ModelCachePVCName},
+		}}},
+	}
+	blocker, err := r.activeStager(context.Background(), reclaimTestNS, spec)
+	if !errors.Is(err, errReclaimTest) || !strings.Contains(err.Error(), "listing reclaim jobs") || blocker != "" {
+		t.Errorf("blocker = %q, err = %v; want the list error", blocker, err)
+	}
+}
+
+// A cleanup Job is only created with the Model as its owner: an unowned Job
+// would never be collected, and the next pass would take it for a foreign Job
+// in the way. When the owner cannot be set, the pass fails and creates nothing.
+func TestReclaimCreatesNoJobItCannotOwn(t *testing.T) {
+	r, _ := reclaimFixture(t, reclaimTestModel("m", ReclaimPolicyDelete), reclaimTestClaim())
+	ctx := context.Background()
+	deleteReclaimModel(t, r)
+	held := &inferencev1alpha1.Model{}
+	if err := r.Get(ctx, types.NamespacedName{Name: "m", Namespace: reclaimTestNS}, held); err != nil {
+		t.Fatal(err)
+	}
+	// A scheme that does not know the Model kind cannot build the owner reference.
+	r.Scheme = runtime.NewScheme()
+	if handled, _, err := r.reconcileReclaim(ctx, held); !handled || err == nil {
+		t.Fatalf("handled=%v err=%v, want the pass to fail", handled, err)
+	}
+	if n := len(reclaimJobs(t, r)); n != 0 || !reclaimModelExists(t, r) {
+		t.Errorf("cleanup Jobs = %d, Model exists = %v; want no Job and the Model held", n, reclaimModelExists(t, r))
+	}
+}
