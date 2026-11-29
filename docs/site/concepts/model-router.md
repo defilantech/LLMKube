@@ -288,6 +288,7 @@ Each backend normally sends the request upstream under the identifier its engine
 `backendModelID` sets the `"model"` field the router writes before dispatching to that backend, overriding the resolved identifier:
 
 ```yaml
+  defaultRouteStrategy: BackendNameMatch
   backends:
     - name: qwen3-8-27b
       displayName: qwen3.8-27b
@@ -299,9 +300,11 @@ Each backend normally sends the request upstream under the identifier its engine
       backendModelID: qwen3.8-27b-pro-radiance
 ```
 
-Both entries reach the same InferenceService. A client that asks for `qwen3.8-27b` has its request rewritten to `qwen3.8-27b-radiance`, and one that asks for `qwen3.8-27b-pro` to `qwen3.8-27b-pro-radiance`, so the engine selects the model from that id. A request that falls through to a different backend arrives with that backend's own value, not the one the first backend was given. `GET /v1/models` keeps publishing `displayName` (else `name`): a `backendModelID` is a dispatch detail, and a client that sent it would not resolve by name match.
+Both entries reach the same InferenceService. `BackendNameMatch` picks the backend whose `displayName` (else `name`) equals the request's model; with the default `Static` strategy every unmatched request goes to `defaultRoute` instead, whatever model it names. A client that asks for `qwen3.8-27b` has its request rewritten to `qwen3.8-27b-radiance`, and one that asks for `qwen3.8-27b-pro` to `qwen3.8-27b-pro-radiance`, so the engine selects the model from that id. A request that falls through to a different backend arrives with that backend's own value, not the one the first backend was given. `GET /v1/models` keeps publishing `displayName` (else `name`): a `backendModelID` is a dispatch detail, and a client that sent it would not resolve by name match.
 
-`backendModelID` is a Proxy data-plane field. The Gateway and AgentGateway data planes do not rewrite the outbound model, so the webhook and the reconcilers refuse a router that sets it on either. It combines with ModelPool: activation scales the InferenceService the backend references, and the proxy keeps pool residency by that service rather than by the model id, so two aliases of one pooled service choose different models inside the single resident member instead of triggering a swap. It cannot be combined with `external`, which names its upstream model in `external.model`. Health is tracked per backend, so a 5xx or a network error quarantines only the alias that hit it and its siblings keep serving. An id the engine does not serve is a client error: the engine's 404 reaches the client unchanged, the backend stays healthy, and there is no fallback to a sibling.
+`backendModelID` is a Proxy data-plane field. The Gateway and AgentGateway data planes do not rewrite the outbound model, so the webhook and the reconcilers refuse a router that sets it on either. It combines with ModelPool: activation scales the InferenceService the backend references, and the proxy keeps pool residency by that service rather than by the model id, so two aliases of one pooled service choose different models inside the single resident member instead of triggering a swap. It cannot be combined with `external`, which names its upstream model in `external.model`. Health and in-flight load are tracked per backend and pod, not per InferenceService. A 5xx quarantines only the alias that received it, which fits an error from one model inside the engine. Aliases of one service do not share that state, though: when a pod stops answering, each alias learns it from its own failed requests, and `LoadAware` placement counts only the alias's own in-flight requests, so a pod busy with one alias can look idle to another. An id the engine does not serve is a client error: the engine's 404 reaches the client unchanged, the backend stays healthy, and there is no fallback to a sibling.
+
+A `modelInfo` without `contextLength` publishes the context length derived from the InferenceService, which describes the service rather than the model an alias selects. When the models behind one service hold different contexts, set `modelInfo.contextLength` on each alias.
 
 ## Selecting backends by label
 

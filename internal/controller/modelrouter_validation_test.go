@@ -592,6 +592,20 @@ func TestValidateBackendModelID(t *testing.T) {
 			},
 			wantErrSub: "must not be blank",
 		},
+		{
+			name: "trailing whitespace is refused",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.Backends[0].BackendModelID = "qwen3.8-27b-radiance "
+			},
+			wantErrSub: "leading or trailing whitespace",
+		},
+		{
+			name: "leading whitespace is refused",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.Backends[0].BackendModelID = "\tqwen3.8-27b-radiance"
+			},
+			wantErrSub: "leading or trailing whitespace",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

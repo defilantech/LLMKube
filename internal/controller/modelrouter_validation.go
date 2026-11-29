@@ -322,8 +322,9 @@ func validateBackends(spec *inferencev1alpha1.ModelRouterSpec, hasSelector bool)
 // validateBackendModelID checks spec.backends[].backendModelID. The CEL rule
 // on RouterBackend refuses the external conflict at the API server; this
 // repeats it so the Validated condition explains a stored object that predates
-// the rule. A whitespace-only value is refused rather than trimmed: it is a
-// typo, and the proxy would otherwise forward it verbatim.
+// the rule. A blank value, or one with leading or trailing whitespace, is
+// refused rather than trimmed: it is a typo, and the proxy would otherwise
+// forward it verbatim.
 func validateBackendModelID(
 	b *inferencev1alpha1.RouterBackend,
 	path string,
@@ -342,6 +343,11 @@ func validateBackendModelID(
 		return []ModelRouterValidationError{{
 			Field:   field,
 			Message: "must not be blank",
+		}}
+	case strings.TrimSpace(b.BackendModelID) != b.BackendModelID:
+		return []ModelRouterValidationError{{
+			Field:   field,
+			Message: "must not have leading or trailing whitespace",
 		}}
 	}
 	return nil

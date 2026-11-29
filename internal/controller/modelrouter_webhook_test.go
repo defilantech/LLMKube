@@ -612,15 +612,15 @@ func TestModelRouterValidator_BackendModelIDProxyOnly(t *testing.T) {
 	gateway := validGatewayRouter()
 	set(gateway)
 	if _, err := v.ValidateCreate(ctx, gateway); err == nil ||
-		!strings.Contains(err.Error(), "backendModelID") {
-		t.Errorf("gateway mode with backendModelID: error = %v, want a backendModelID refusal", err)
+		!strings.Contains(err.Error(), "backendModelID is a Proxy data-plane field") {
+		t.Errorf("gateway mode with backendModelID: error = %v, want the data-plane refusal", err)
 	}
 
 	agentGateway := validAgentGatewayRouter()
 	set(agentGateway)
 	if _, err := v.ValidateCreate(ctx, agentGateway); err == nil ||
-		!strings.Contains(err.Error(), "backendModelID") {
-		t.Errorf("agentgateway mode with backendModelID: error = %v, want a backendModelID refusal", err)
+		!strings.Contains(err.Error(), "backendModelID is a Proxy data-plane field") {
+		t.Errorf("agentgateway mode with backendModelID: error = %v, want the data-plane refusal", err)
 	}
 
 	proxy := validRouter()

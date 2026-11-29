@@ -208,6 +208,7 @@ func TestCompileRouterConfigBackendModelIDSelectorOverlay(t *testing.T) {
 // InferenceService, resolved by displayName, each forwarding its own
 // backendModelID. The proxy runs on the config the controller compiles.
 func TestRouterForwardsBackendModelIDPerAlias(t *testing.T) {
+	// docs/site/concepts/model-router.md shows this router; keep the two in step.
 	mr := &inferencev1alpha1.ModelRouter{
 		ObjectMeta: metav1.ObjectMeta{Name: "llmkube-router", Namespace: testBuilderNs},
 		Spec: inferencev1alpha1.ModelRouterSpec{
