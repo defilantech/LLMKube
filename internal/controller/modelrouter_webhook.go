@@ -149,6 +149,9 @@ func gatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *field.Pa
 	if msg := backendSelectorUnsupportedMessage(mr); msg != "" {
 		errs = append(errs, field.Forbidden(specPath.Child("backendSelector"), msg))
 	}
+	if msg := backendModelIDUnsupportedMessage(mr); msg != "" {
+		errs = append(errs, field.Invalid(specPath.Child("backends"), nil, msg))
+	}
 	if msg := unsupportedMatchMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("rules"), nil, msg))
 	}
@@ -182,6 +185,9 @@ func agentGatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *fie
 
 	if msg := backendSelectorUnsupportedMessage(mr); msg != "" {
 		errs = append(errs, field.Forbidden(specPath.Child("backendSelector"), msg))
+	}
+	if msg := backendModelIDUnsupportedMessage(mr); msg != "" {
+		errs = append(errs, field.Invalid(specPath.Child("backends"), nil, msg))
 	}
 	if mr.Spec.AgentGatewayRef == nil {
 		errs = append(errs, field.Required(specPath.Child("agentGatewayRef"),

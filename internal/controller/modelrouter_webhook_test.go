@@ -597,3 +597,35 @@ func TestModelRouterValidator_MaxLoadPercentWarns(t *testing.T) {
 		t.Fatalf("expected exactly one deprecation warning %q, got %v", want, warnings)
 	}
 }
+
+// TestModelRouterValidator_BackendModelIDProxyOnly pins the data-plane
+// boundary for #2610: the Gateway and AgentGateway data planes do not rewrite
+// the outbound model field, so a backendModelID there is refused at apply time
+// rather than silently ignored, while the Proxy data plane accepts it.
+func TestModelRouterValidator_BackendModelIDProxyOnly(t *testing.T) {
+	v := &ModelRouterValidator{}
+	ctx := context.Background()
+	set := func(mr *inferencev1alpha1.ModelRouter) {
+		mr.Spec.Backends[0].BackendModelID = "qwen3.8-27b-radiance"
+	}
+
+	gateway := validGatewayRouter()
+	set(gateway)
+	if _, err := v.ValidateCreate(ctx, gateway); err == nil ||
+		!strings.Contains(err.Error(), "backendModelID") {
+		t.Errorf("gateway mode with backendModelID: error = %v, want a backendModelID refusal", err)
+	}
+
+	agentGateway := validAgentGatewayRouter()
+	set(agentGateway)
+	if _, err := v.ValidateCreate(ctx, agentGateway); err == nil ||
+		!strings.Contains(err.Error(), "backendModelID") {
+		t.Errorf("agentgateway mode with backendModelID: error = %v, want a backendModelID refusal", err)
+	}
+
+	proxy := validRouter()
+	set(proxy)
+	if _, err := v.ValidateCreate(ctx, proxy); err != nil {
+		t.Errorf("proxy mode with backendModelID: %v, want accepted", err)
+	}
+}

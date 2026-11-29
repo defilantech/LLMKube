@@ -136,12 +136,13 @@ type Backend struct {
 	Model string `json:"model,omitempty"`
 
 	// ServedModel is the model identifier the upstream engine actually
-	// serves. Set for vLLM and SGLang backends (their --served-model-name,
-	// by default the modelRef), for oMLX backends, whose engine serves the
-	// model-store directory basename, and for Ollama backends, whose daemon
-	// serves the tag the executor pulls for the Model name (a mapped Model
-	// name is not a tag Ollama resolves). Empty for other backends, where
-	// InferenceService is the fallback.
+	// serves. It is the backend's explicit ModelRouter backendModelID when one
+	// is set, else the identifier the controller resolves: for vLLM and SGLang
+	// backends their --served-model-name (by default the modelRef), for oMLX
+	// backends the model-store directory basename, and for Ollama backends the
+	// tag the executor pulls for the Model name (a mapped Model name is not a
+	// tag Ollama resolves). Empty for other backends, where InferenceService is
+	// the fallback.
 	ServedModel string `json:"servedModel,omitempty"`
 
 	// InferenceService is the name of the InferenceService this backend

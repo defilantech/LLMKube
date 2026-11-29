@@ -221,6 +221,7 @@ type ModelRouterSpec struct {
 // router with spec.backendSelector: there an entry with neither overrides the
 // fields it sets on the selected backend of the same Name.
 // +kubebuilder:validation:XValidation:rule="!has(self.balancing) || (!has(self.external) && has(self.resolution) && self.resolution == 'endpoint')",message="balancing requires an endpoint-resolution backend and no external provider"
+// +kubebuilder:validation:XValidation:rule="!has(self.backendModelID) || !has(self.external)",message="backendModelID and external are mutually exclusive: an external backend names its upstream model in external.model"
 type RouterBackend struct {
 	// Name is the stable identifier used by rules and observability labels.
 	// Must be lowercase alphanumeric or '-'.
@@ -235,6 +236,18 @@ type RouterBackend struct {
 	// with DisplayName "claude-opus-4-20250514").
 	// +optional
 	DisplayName string `json:"displayName,omitempty"`
+
+	// BackendModelID is the identifier the router writes into the request
+	// body's "model" field before dispatching to this backend. When set it
+	// overrides the identifier the controller resolves from the
+	// InferenceService (the runtime's served name, else the InferenceService
+	// name), so several backends can share one multi-model InferenceService
+	// and select a different model inside it. It is not published on
+	// /v1/models, which keeps publishing DisplayName, else Name. Applies to
+	// local backends on the Proxy data plane; an external backend names its
+	// upstream model in external.model instead.
+	// +optional
+	BackendModelID string `json:"backendModelID,omitempty"`
 
 	// ModelInfo describes what this backend's model accepts and how much
 	// context it holds. The proxy publishes it on the backend's /v1/models

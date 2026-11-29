@@ -281,6 +281,28 @@ A value you set wins. If `inputModalities` leaves out `image` while `capabilitie
 
 The router doesn't enforce `modelInfo`, so keep it in step with what the backend serves: a vLLM backend started with `--limit-mm-per-prompt '{"image":0}'` rejects images whatever the list says. `modelInfo` applies to the Proxy data plane only. The Gateway and AgentGateway data planes ignore it, and AgentGateway answers `/v1/models` itself.
 
+## Rewriting the model sent to a backend
+
+Each backend normally sends the request upstream under the identifier its engine actually serves: for vLLM and SGLang the `--served-model-name` (by default the modelRef), for oMLX the model-store directory name, for Ollama the tag it pulls, and otherwise the InferenceService name. A runtime that hosts several models in one process can serve ids none of those rules predict, and one InferenceService can be reachable under several model ids.
+
+`backendModelID` sets the `"model"` field the router writes before dispatching to that backend, overriding the resolved identifier:
+
+```yaml
+  backends:
+    - name: qwen3-8-27b
+      displayName: qwen3.8-27b
+      inferenceServiceRef: {name: qwen-radiance}
+      backendModelID: qwen3.8-27b-radiance
+    - name: qwen3-8-27b-pro
+      displayName: qwen3.8-27b-pro
+      inferenceServiceRef: {name: qwen-radiance}
+      backendModelID: qwen3.8-27b-pro-radiance
+```
+
+Both entries reach the same InferenceService. A client that asks for `qwen3.8-27b` has its request rewritten to `qwen3.8-27b-radiance`, and one that asks for `qwen3.8-27b-pro` to `qwen3.8-27b-pro-radiance`, so the engine selects the model from that id. A request that falls through to a different backend arrives with that backend's own value, not the one the first backend was given. `GET /v1/models` keeps publishing `displayName` (else `name`): a `backendModelID` is a dispatch detail, and a client that sent it would not resolve by name match.
+
+`backendModelID` is a Proxy data-plane field. The Gateway and AgentGateway data planes do not rewrite the outbound model, so the webhook and the reconcilers refuse a router that sets it on either. It combines with ModelPool, because activation scales the InferenceService the backend references: two aliases of one pooled service choose different models inside the single resident member instead of triggering a swap. It cannot be combined with `external`, which names its upstream model in `external.model`. Health is tracked per backend, so a backend that an engine rejects is quarantined on its own and its siblings keep serving.
+
 ## Selecting backends by label
 
 A router that fronts every model in a namespace does not have to list each InferenceService. `spec.backendSelector` adds every InferenceService in the router's namespace that matches it as a `tier: local` backend named after the service, so a service created, relabelled or deleted later needs no router edit:

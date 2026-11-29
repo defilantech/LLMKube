@@ -550,3 +550,64 @@ func TestValidateBackendTimeoutBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateBackendModelID covers the static half of #2610: an explicit
+// backendModelID is accepted where the proxy can honor it (a local backend,
+// including a spec.backendSelector overlay entry) and refused where it cannot
+// (an external backend, which names its model in external.model, and a value
+// that is only whitespace).
+func TestValidateBackendModelID(t *testing.T) {
+	cases := []struct {
+		name       string
+		mutate     func(*inferencev1alpha1.ModelRouter)
+		wantErrSub string
+	}{
+		{
+			name: "local backend accepts an explicit model id",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.Backends[0].BackendModelID = "qwen3.8-27b-radiance"
+			},
+		},
+		{
+			name: "selector overlay entry accepts an explicit model id",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.BackendSelector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "radiance"}}
+				mr.Spec.Backends = append(mr.Spec.Backends, inferencev1alpha1.RouterBackend{
+					Name:           "overlaid",
+					BackendModelID: "overlaid-model",
+				})
+			},
+		},
+		{
+			name: "external backend refuses an explicit model id",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.Backends[1].BackendModelID = "gpt-5"
+			},
+			wantErrSub: "mutually exclusive",
+		},
+		{
+			name: "whitespace-only value is refused",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.Backends[0].BackendModelID = "   "
+			},
+			wantErrSub: "must not be blank",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := validRouter()
+			tc.mutate(mr)
+			errs := validateModelRouter(mr)
+
+			if tc.wantErrSub == "" {
+				if errsContain(errs, "backendModelID") {
+					t.Errorf("did not expect a backendModelID error; got: %s", formatValidationErrors(errs))
+				}
+				return
+			}
+			if !errsContain(errs, tc.wantErrSub) {
+				t.Errorf("want %q; got: %s", tc.wantErrSub, formatValidationErrors(errs))
+			}
+		})
+	}
+}

@@ -248,6 +248,24 @@ func backendSelectorUnsupportedMessage(mr *inferencev1alpha1.ModelRouter) string
 		"InferenceServices by label", plane)
 }
 
+// backendModelIDUnsupportedMessage reports the one data-plane limit that
+// applies to spec.backends[].backendModelID: only the Proxy rewrites the
+// outbound model field. The Gateway and AgentGateway reconcilers and the
+// webhook call this same function, so admission and reconcile cannot diverge.
+func backendModelIDUnsupportedMessage(mr *inferencev1alpha1.ModelRouter) string {
+	plane := string(mr.Spec.DataPlane)
+	if plane == "" || plane == string(inferencev1alpha1.ModelRouterDataPlaneProxy) {
+		return ""
+	}
+	for i := range mr.Spec.Backends {
+		if mr.Spec.Backends[i].BackendModelID != "" {
+			return fmt.Sprintf("spec.backends[%d].backendModelID is a Proxy data-plane field; "+
+				"dataPlane %q does not rewrite the outbound model field", i, plane)
+		}
+	}
+	return ""
+}
+
 // validateBackends checks each RouterBackend in spec.backends and returns
 // the resolved name set, a name-to-backend lookup map, and any errors.
 func validateBackends(spec *inferencev1alpha1.ModelRouterSpec, hasSelector bool) (
@@ -296,8 +314,37 @@ func validateBackends(spec *inferencev1alpha1.ModelRouterSpec, hasSelector bool)
 		byName[b.Name] = b
 
 		errs = append(errs, validateBackendTimeout(b, path)...)
+		errs = append(errs, validateBackendModelID(b, path)...)
 	}
 	return nameSet, byName, errs
+}
+
+// validateBackendModelID checks spec.backends[].backendModelID. The CEL rule
+// on RouterBackend refuses the external conflict at the API server; this
+// repeats it so the Validated condition explains a stored object that predates
+// the rule. A whitespace-only value is refused rather than trimmed: it is a
+// typo, and the proxy would otherwise forward it verbatim.
+func validateBackendModelID(
+	b *inferencev1alpha1.RouterBackend,
+	path string,
+) []ModelRouterValidationError {
+	if b.BackendModelID == "" {
+		return nil
+	}
+	field := path + ".backendModelID"
+	switch {
+	case b.External != nil:
+		return []ModelRouterValidationError{{
+			Field:   field,
+			Message: "backendModelID and external are mutually exclusive: an external backend names its upstream model in external.model",
+		}}
+	case strings.TrimSpace(b.BackendModelID) == "":
+		return []ModelRouterValidationError{{
+			Field:   field,
+			Message: "must not be blank",
+		}}
+	}
+	return nil
 }
 
 // validateBackendTimeout enforces the same sane bounds as rule.timeout

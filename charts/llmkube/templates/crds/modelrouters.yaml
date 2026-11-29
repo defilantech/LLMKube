@@ -247,6 +247,18 @@ spec:
                     router with spec.backendSelector: there an entry with neither overrides the
                     fields it sets on the selected backend of the same Name.
                   properties:
+                    backendModelID:
+                      description: |-
+                        BackendModelID is the identifier the router writes into the request
+                        body's "model" field before dispatching to this backend. When set it
+                        overrides the identifier the controller resolves from the
+                        InferenceService (the runtime's served name, else the InferenceService
+                        name), so several backends can share one multi-model InferenceService
+                        and select a different model inside it. It is not published on
+                        /v1/models, which keeps publishing DisplayName, else Name. Applies to
+                        local backends on the Proxy data plane; an external backend names its
+                        upstream model in external.model instead.
+                      type: string
                     balancing:
                       description: |-
                         Balancing places requests across this backend's pods by load and keeps
@@ -613,6 +625,9 @@ spec:
                       no external provider
                     rule: '!has(self.balancing) || (!has(self.external) && has(self.resolution)
                       && self.resolution == ''endpoint'')'
+                  - message: 'backendModelID and external are mutually exclusive:
+                      an external backend names its upstream model in external.model'
+                    rule: '!has(self.backendModelID) || !has(self.external)'
                 type: array
               dataPlane:
                 default: Proxy
