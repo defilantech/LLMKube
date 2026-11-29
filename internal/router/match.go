@@ -100,7 +100,8 @@ func publishedID(b *Backend) string {
 // Match evaluates the rule set against the request features and returns
 // the routing decision. If no rule matches, the fallback depends on
 // DefaultRouteStrategy: BackendNameMatch first tries to resolve the request
-// model to a backend Name, then both strategies fall back to DefaultRoute.
+// model to a backend's published id (DisplayName, else Name), then both
+// strategies fall back to DefaultRoute.
 // If nothing resolves, returns a MatchResult with nil Backends, which the
 // proxy translates to HTTP 503.
 func (m *Matcher) Match(features *RequestFeatures) MatchResult {

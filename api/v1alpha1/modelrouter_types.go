@@ -66,8 +66,9 @@ const (
 	// DefaultRoute. This is the default.
 	DefaultRouteStrategyStatic DefaultRouteStrategy = "Static"
 
-	// DefaultRouteStrategyBackendNameMatch matches an unmatched request to a
-	// backend whose Name equals the request "model" field before DefaultRoute.
+	// DefaultRouteStrategyBackendNameMatch matches an unmatched request to the
+	// backend whose published id (DisplayName, else Name) equals the request
+	// "model" field before DefaultRoute.
 	DefaultRouteStrategyBackendNameMatch DefaultRouteStrategy = "BackendNameMatch"
 )
 
@@ -184,7 +185,8 @@ type ModelRouterSpec struct {
 
 	// DefaultRouteStrategy decides what happens when no rule matches.
 	// "Static" (default) routes to DefaultRoute. "BackendNameMatch" first
-	// tries to match the request's model to a backend Name, falling back to
+	// tries to match the request's model to a backend's published id
+	// (DisplayName, else Name), falling back to
 	// DefaultRoute only if none matches. BackendNameMatch makes every backend,
 	// including cloud-tier ones, directly addressable by name; sensitive-data
 	// protection still relies on a matching failClosed rule, which is evaluated
