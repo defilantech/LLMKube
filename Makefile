@@ -201,6 +201,9 @@ test-affected: setup-envtest ## Test packages affected by changes since BASE_REF
 # timeout (#2141). check-test-metrics-bind_test.sh is the same kind of source
 # rule: a test manager that serves metrics on the default :8080 collides with
 # one in another package that go test runs in parallel (#2377).
+# check-test-envtest-target_test.sh is a source rule too: test-envtest's -run
+# filter must name the Ginkgo suite that exists, or CI's seed 22 pass would
+# go green having run nothing (#2622).
 # macos-sign_test.sh covers hack/macos-sign.sh, the release
 # hook that signs the darwin binaries (#2084), and its real-tool case runs only
 # on macOS with rcodesign on PATH; macos-notarize_test.sh and
@@ -215,12 +218,13 @@ test-affected: setup-envtest ## Test packages affected by changes since BASE_REF
 # report's package time budgets and its growth list against the last green
 # main run (#2382).
 .PHONY: test-scripts
-test-scripts: ## Run the shell regression tests (gate, test-affected, affected-packages, GINKGO_SEED single evaluation, envtest sharing, test metrics ports, macOS signing and notarization, pinned release tools, Go module download retries, govulncheck verdict and tracking issue, CI timing report, docs link check).
+test-scripts: ## Run the shell regression tests (gate, test-affected, affected-packages, GINKGO_SEED single evaluation, envtest sharing, the test-envtest filter, test metrics ports, macOS signing and notarization, pinned release tools, Go module download retries, govulncheck verdict and tracking issue, CI timing report, docs link check).
 	@bash scripts/gate_test.sh
 	@bash scripts/test-affected_test.sh
 	@bash scripts/affected-packages_test.sh
 	@bash scripts/check-ginkgo-seed_test.sh
 	@bash scripts/check-envtest-sharing_test.sh
+	@bash scripts/check-test-envtest-target_test.sh
 	@bash scripts/check-test-metrics-bind_test.sh
 	@bash scripts/macos-sign_test.sh
 	@bash scripts/macos-notarize_test.sh

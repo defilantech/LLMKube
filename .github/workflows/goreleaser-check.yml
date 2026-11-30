@@ -5,7 +5,7 @@ name: GoReleaser check
 # archived, signed or published.
 #
 # Scoped to the release config, the inputs of its before hooks and this
-# workflow. test.yml compiles the linux metal-agent with CGO_ENABLED=0 on
+# workflow. lint.yml compiles the linux metal-agent with CGO_ENABLED=0 on
 # every change. A path-filtered workflow is not a required check and has no
 # merge_group trigger: GitHub ignores paths filters for merge_group (#2379).
 on:
