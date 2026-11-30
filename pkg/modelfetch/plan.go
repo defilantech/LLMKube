@@ -238,6 +238,15 @@ func (p *Plan) validateMultiFile() error {
 	if p.CacheDir == "" {
 		return errors.New("plan has files but no cacheDir")
 	}
+	switch p.SourceKind {
+	case SourceKindHTTP, SourceKindHF, SourceKindS3:
+	case "":
+		return fmt.Errorf("plan has no sourceKind; expected one of %q, %q or %q",
+			SourceKindHTTP, SourceKindHF, SourceKindS3)
+	default:
+		return fmt.Errorf("unknown plan sourceKind %q; expected one of %q, %q or %q",
+			p.SourceKind, SourceKindHTTP, SourceKindHF, SourceKindS3)
+	}
 	if p.SHA256 != "" {
 		return errors.New("plan pins spec.sha256 together with files; use the per-file digest")
 	}
@@ -334,6 +343,10 @@ func (p *Plan) validateVerifyPrefetch() error {
 }
 
 func (p *Plan) validateCachePrep() error {
+	if p.PrepFSGroup <= 0 && p.PrepOwnerUID <= 0 {
+		return errors.New("plan has neither prepFSGroup nor prepOwnerUID; " +
+			"refusing to hand the cache to 0:0")
+	}
 	if p.PrepPath == "" {
 		p.PrepPath = defaultPrepPath
 	}
@@ -369,13 +382,19 @@ func (p *Plan) validateFilePaths(withWhitespace bool) error {
 			return fmt.Errorf("spec.fileSha256 has keys with leading or trailing whitespace: [%s]; "+
 				"refusing to treat them as unpinned", path)
 		}
-		if !filepath.IsLocal(path) || strings.HasSuffix(path, "/") {
+		// Compare the cleaned path: "a.bin" and "./a.bin" are one destination,
+		// and "." is the cache directory itself.
+		cleaned := filepath.Clean(path)
+		if cleaned == "." {
+			return fmt.Errorf("plan file path %q is the cache directory itself", path)
+		}
+		if !filepath.IsLocal(cleaned) || strings.HasSuffix(path, "/") {
 			return fmt.Errorf("plan file path %q is not a relative path inside the cache directory", path)
 		}
-		if _, dup := seen[path]; dup {
+		if _, dup := seen[cleaned]; dup {
 			return fmt.Errorf("plan names file path %q more than once", path)
 		}
-		seen[path] = struct{}{}
+		seen[cleaned] = struct{}{}
 	}
 	return nil
 }

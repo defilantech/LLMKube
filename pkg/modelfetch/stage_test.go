@@ -609,6 +609,44 @@ func TestStage_ResumeOutcomes(t *testing.T) {
 
 }
 
+// A single-file S3 transfer failure names the plan's source, not the request
+// URL, so the endpoint from AWS_ENDPOINT_URL never reaches the termination
+// message.
+func TestStage_TransferFailureNamesTheSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE0000000")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secretaccesskeyvalue0000000000000")
+
+	dir := t.TempDir()
+	plan := Plan{
+		Mode: ModeStage, UseCache: true, CacheDir: dir,
+		Source: "s3://bucket/model.gguf", SourceKind: SourceKindS3,
+		DestPath: filepath.Join(dir, "model.gguf"),
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err = Run(context.Background(), []string{"--plan", string(data)},
+		WithWriters(&stdout, &stderr), WithCacheFS(&fakeFS{known: true}))
+	if err == nil {
+		t.Fatal("a 500 response must fail the transfer")
+	}
+	msg := err.Error() + stderr.String()
+	if strings.Contains(msg, srv.URL) {
+		t.Errorf("the endpoint leaked into the failure: %q", msg)
+	}
+	if !strings.Contains(msg, "s3://bucket/model.gguf") {
+		t.Errorf("the failure does not name the plan source: %q", msg)
+	}
+}
+
 func TestStage_PartialSizeGuard(t *testing.T) {
 	// The probe advertises 100 bytes and the transfer completes with 60: the
 	// object changed between the two, so the partial must not be published.

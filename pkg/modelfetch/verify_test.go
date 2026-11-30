@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -120,6 +121,30 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 	})
 }
 
+func TestFormatGroups(t *testing.T) {
+	t.Run("the effective gid comes first", func(t *testing.T) {
+		got := formatGroups(20, []int{12, 61})
+		if len(got) != 3 || got[0] != "20" {
+			t.Errorf("formatGroups = %v, want the effective gid first", got)
+		}
+	})
+	t.Run("the effective gid is not repeated", func(t *testing.T) {
+		got := formatGroups(20, []int{20, 12, 20})
+		count := 0
+		for _, g := range got {
+			if g == "20" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("formatGroups = %v, want the effective gid once", got)
+		}
+		if len(got) != 2 {
+			t.Errorf("formatGroups = %v, want 20 and 12", got)
+		}
+	})
+}
+
 func TestVerifyPrefetch_Outcomes(t *testing.T) {
 	t.Run("every staged file present", func(t *testing.T) {
 		dir := setupPrefetchDir(t, map[string][]byte{
@@ -174,6 +199,22 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "blocked at: ") || !strings.Contains(stderr, blocked) {
 			t.Errorf("stderr = %q, want the blocking path %s", stderr, blocked)
+		}
+		// id -G lists the effective gid first, then the supplementary
+		// groups; the message follows it and never repeats the egid.
+		groups := groupList(t, stderr)
+		if len(groups) == 0 || groups[0] != strconv.Itoa(os.Getegid()) {
+			t.Errorf("groups = %v, want the effective gid %d first", groups, os.Getegid())
+		}
+		egid := strconv.Itoa(os.Getegid())
+		occurrences := 0
+		for _, g := range groups {
+			if g == egid {
+				occurrences++
+			}
+		}
+		if occurrences != 1 {
+			t.Errorf("groups = %v, want the effective gid %s once", groups, egid)
 		}
 	})
 
@@ -248,6 +289,22 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 			t.Fatal("a verify-prefetch plan without a model name must fail")
 		}
 	})
+}
+
+// groupList pulls the "(groups: a b c)" list out of a prefetch diagnostic.
+func groupList(t *testing.T, stderr string) []string {
+	t.Helper()
+	const marker = "(groups: "
+	start := strings.Index(stderr, marker)
+	if start < 0 {
+		return nil
+	}
+	rest := stderr[start+len(marker):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return nil
+	}
+	return strings.Fields(rest[:end])
 }
 
 // setupPrefetchDir builds a prefetch cache dir one level under its mount, the

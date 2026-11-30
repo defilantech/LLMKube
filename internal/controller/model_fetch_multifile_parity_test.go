@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -520,7 +521,7 @@ func TestFetchPlan_LooksLikeTheRenderedEnv(t *testing.T) {
 }
 
 func TestFetchParity_MultiFileSerialAndMixedSources(t *testing.T) {
-	requireInitShellEnvironment(t)
+	requireLinuxShell(t)
 
 	t.Run("a cold serial run publishes every file and its size record", caseAColdSerialRunPublishesEveryFileAndItsSizeRecord)
 
@@ -644,7 +645,7 @@ func sizedFixture(sizes map[string]int) map[string][]byte {
 }
 
 func TestFetchParity_MultiFileConcurrentAndByteCap(t *testing.T) {
-	requireInitShellEnvironment(t)
+	requireLinuxShell(t)
 
 	t.Run("stages up to the concurrency at once", caseStagesUpToTheConcurrencyAtOnce)
 
@@ -664,7 +665,7 @@ func TestFetchParity_MultiFileConcurrentAndByteCap(t *testing.T) {
 }
 
 func TestFetchParity_MultiFileSHA256AndOnChange(t *testing.T) {
-	requireInitShellEnvironment(t)
+	requireLinuxShell(t)
 
 	t.Run("a pinned subset stamps only its file and logs in the pool", caseAPinnedSubsetStampsOnlyItsFileAndLogsInThePool)
 
@@ -713,7 +714,7 @@ func runShellScript(t *testing.T, script string, env []string) fetchResult {
 }
 
 func TestFetchParity_VerifyPVCAndPrefetch(t *testing.T) {
-	requireInitShellEnvironment(t)
+	requireLinuxShell(t)
 
 	t.Run("pvc:// verify", casePvcVerify)
 
@@ -741,7 +742,7 @@ func setupPrefetchVerifierDir(t *testing.T, files map[string][]byte) string {
 }
 
 func TestFetchParity_HelperModes(t *testing.T) {
-	requireInitShellEnvironment(t)
+	requireLinuxShell(t)
 
 	t.Run("done prints the prefetch success line", func(t *testing.T) {
 		shell := runShellScript(t, "echo prefetch complete", nil)
@@ -1837,6 +1838,16 @@ func allTempPartials(t *testing.T, dir string) []string {
 		t.Fatalf("walk partials: %v", err)
 	}
 	return partials
+}
+
+// requireLinuxShell gates a shell-backed parity test to Linux, where the init
+// image's GNU tools run; requireInitShellEnvironment then checks they exist.
+func requireLinuxShell(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the shell-backed parity tests run on Linux")
+	}
+	requireInitShellEnvironment(t)
 }
 
 // seedPVCFile writes one pre-staged artifact and returns its full path.

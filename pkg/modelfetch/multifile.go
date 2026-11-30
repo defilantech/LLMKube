@@ -183,6 +183,7 @@ dispatch:
 			}
 			select {
 			case <-ctx.Done():
+				f.warn("ERROR: interrupted while waiting to start %s: %v", spec.Path, ctx.Err())
 				run.mu.Lock()
 				run.failed = true
 				run.mu.Unlock()
@@ -244,7 +245,7 @@ func (f *fetcher) announcePool(run *multiRun) {
 func (f *fetcher) poolFileSize(ctx context.Context, run *multiRun, spec FileSpec) int64 {
 	if !f.plan.onChange() {
 		dest := filepath.Join(f.plan.CacheDir, spec.Path)
-		if fi, err := f.fs.Stat(dest); err == nil {
+		if fi, err := f.fs.Stat(dest); err == nil && fi.Mode().IsRegular() {
 			if raw, ok := readSizeRecord(dest); ok && raw == strconv.FormatInt(fi.Size(), 10) {
 				return clampPoolSize(fi.Size(), run.cap)
 			}
@@ -338,8 +339,8 @@ func (f *fetcher) revalidateOne(ctx context.Context, run *multiRun, spec FileSpe
 	}
 	probe := f.probe(ctx, client, target, token, onChangeMultiFallback)
 	remoteSize := ValidatorSize(probe.Validator)
-	if fi, err := f.fs.Stat(dest); err == nil && fi.Size() == remoteSize && remoteSize != 0 &&
-		f.revalidatedUnchanged(run, spec, dest) {
+	if fi, err := f.fs.Stat(dest); err == nil && fi.Mode().IsRegular() &&
+		fi.Size() == remoteSize && remoteSize != 0 && f.revalidatedUnchanged(run, spec, dest) {
 		f.info("Model artifact %s revalidated (unchanged, skipped download)", spec.Path)
 		return nil
 	}

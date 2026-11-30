@@ -63,12 +63,12 @@ func (f *fetcher) verifyPVC() error {
 func (f *fetcher) verifyPrefetch() error {
 	p := f.plan
 	root := filepath.Dir(p.CacheDir)
-	groups := make([]string, 0, 8)
+	// id -G lists the effective gid first, then the supplementary groups.
+	var supplementary []int
 	if ids, err := os.Getgroups(); err == nil {
-		for _, g := range ids {
-			groups = append(groups, strconv.Itoa(g))
-		}
+		supplementary = ids
 	}
+	groups := formatGroups(os.Getegid(), supplementary)
 	for _, spec := range p.Files {
 		if err := f.verifyPrefetchedFile(root, spec.Path, strings.Join(groups, " ")); err != nil {
 			return err
@@ -89,6 +89,25 @@ func (f *fetcher) verifyPrefetch() error {
 	}
 	f.info("Prefetched model files present under %s", p.CacheDir)
 	return nil
+}
+
+// formatGroups lists the effective gid first, then the supplementary groups
+// without repeating it, the order id -G prints.
+func formatGroups(egid int, supplementary []int) []string {
+	seen := make(map[int]struct{}, len(supplementary)+1)
+	groups := make([]string, 0, len(supplementary)+1)
+	add := func(gid int) {
+		if _, dup := seen[gid]; dup {
+			return
+		}
+		seen[gid] = struct{}{}
+		groups = append(groups, strconv.Itoa(gid))
+	}
+	add(egid)
+	for _, g := range supplementary {
+		add(g)
+	}
+	return groups
 }
 
 // verifyPrefetchedFile reports one staged file as unreadable or missing.

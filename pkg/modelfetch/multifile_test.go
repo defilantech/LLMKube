@@ -284,6 +284,12 @@ func TestMultiFile_PlanValidation(t *testing.T) {
 		{"duplicate path",
 			multiPlan(dir, base, 1, 0, plainFile("a.bin"), plainFile("a.bin")),
 			"more than once"},
+		{"duplicate after cleaning",
+			multiPlan(dir, base, 1, 0, plainFile("a.bin"), plainFile("./a.bin")),
+			"more than once"},
+		{"a dot path",
+			multiPlan(dir, base, 1, 0, plainFile(".")),
+			"is the cache directory itself"},
 		{"escaping path",
 			multiPlan(dir, base, 1, 0, plainFile("../a.bin")),
 			"not a relative path"},
@@ -309,6 +315,17 @@ func TestMultiFile_PlanValidation(t *testing.T) {
 			Plan{Mode: ModeStage, CacheDir: dir, SourceKind: SourceKindS3,
 				Files: []FileSpec{plainFile("a.bin")}},
 			"every file of an s3 set"},
+		{"no source kind",
+			Plan{Mode: ModeStage, CacheDir: dir, Source: base,
+				Files: []FileSpec{plainFile("a.bin")}},
+			"plan has no sourceKind"},
+		{"a local source kind",
+			Plan{Mode: ModeStage, CacheDir: dir, Source: dir, SourceKind: SourceKindLocal,
+				Files: []FileSpec{plainFile("a.bin")}},
+			"unknown plan sourceKind"},
+		{"cache-prep without an owner",
+			Plan{Mode: ModeCachePrep},
+			"neither prepFSGroup nor prepOwnerUID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, stderr, err := runMultiPlan(t, tc.plan, &fakeFS{known: true})
@@ -530,6 +547,110 @@ func TestMultiFile_SizeProbeFailureStillStages(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dir, "a.bin"))
 	if err != nil || !bytes.Equal(got, body) {
 		t.Errorf("a.bin not staged (err %v)", err)
+	}
+}
+
+// plainInfo is a FileInfo the test shapes, so a cache path can present as a
+// directory or another non-regular entry without touching the disk.
+type plainInfo struct {
+	mode os.FileMode
+	size int64
+}
+
+func (p plainInfo) Name() string       { return "fixture" }
+func (p plainInfo) Size() int64        { return p.size }
+func (p plainInfo) Mode() os.FileMode  { return p.mode }
+func (p plainInfo) ModTime() time.Time { return time.Time{} }
+func (p plainInfo) IsDir() bool        { return p.mode.IsDir() }
+func (p plainInfo) Sys() any           { return nil }
+
+// dirAtFS reports one path as a non-regular file, the way a destination that
+// a previous run left as a directory or a device would look.
+type dirAtFS struct {
+	*fakeFS
+	path string
+	info os.FileInfo
+}
+
+func (d dirAtFS) Stat(path string) (os.FileInfo, error) {
+	if path == d.path {
+		return d.info, nil
+	}
+	return d.fakeFS.Stat(path)
+}
+
+// The shell's [ -f ] is false for a directory, so the pool probes the origin
+// rather than sizing the destination from disk.
+func TestMultiFile_NonRegularDestinationIsProbed(t *testing.T) {
+	body := []byte("0123456789")
+	o := newTempOrigin(t, map[string][]byte{"a.bin": body})
+	o.releaseAll()
+	dir := t.TempDir()
+	plan := multiPlan(dir, o.srv.URL, 2, 64, plainFile("a.bin"))
+	fs := dirAtFS{fakeFS: &fakeFS{known: true}, path: filepath.Join(dir, "a.bin"),
+		info: plainInfo{mode: os.ModeDir | 0o755, size: int64(len(body))}}
+	if _, _, err := runMultiPlan(t, plan, fs); err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	// Two HEADs prove the pool probed it: one sizing probe (only for an
+	// absent or non-regular destination) and the transfer's own probe.
+	if got := o.headCount("a.bin"); got != 2 {
+		t.Errorf("a non-regular destination saw %d HEADs, want the sizing probe plus the transfer probe", got)
+	}
+}
+
+// OnChange must not call a non-regular destination unchanged just because its
+// reported size matches: the shell's [ -f ] test fails first.
+func TestMultiFile_OnChangeNonRegularDestinationRevalidates(t *testing.T) {
+	body := []byte("0123456789")
+	o := newTempOrigin(t, map[string][]byte{"a.bin": body})
+	o.releaseAll()
+	dir := t.TempDir()
+	plan := multiPlan(dir, o.srv.URL, 1, 0, plainFile("a.bin"))
+	plan.RefreshPolicy = RefreshPolicyOnChange
+	fs := dirAtFS{fakeFS: &fakeFS{known: true}, path: filepath.Join(dir, "a.bin"),
+		info: plainInfo{mode: os.ModeDir | 0o755, size: int64(len(body))}}
+	if _, _, err := runMultiPlan(t, plan, fs); err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	if got := o.getCount("a.bin"); got == 0 {
+		t.Error("a non-regular destination was treated as unchanged; it must be re-downloaded")
+	}
+}
+
+// A cancelled pool must say why it exits non-zero.
+func TestMultiFile_PoolInterruptionNamesTheFile(t *testing.T) {
+	o := newTempOrigin(t, map[string][]byte{
+		"a.bin": bytes.Repeat([]byte("a"), 1024),
+		"b.bin": bytes.Repeat([]byte("b"), 1024),
+	})
+	dir := t.TempDir()
+	// A cap keeps b.bin waiting on bytes, not on a free slot, so the pool is
+	// parked in the interruption select when the context is cancelled.
+	plan := multiPlan(dir, o.srv.URL, 2, 4, plainFile("a.bin"), plainFile("b.bin"))
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, []string{"--plan", string(data)},
+			WithWriters(&stdout, &stderr), WithCacheFS(&fakeFS{known: true}))
+	}()
+	await(t, "a.bin's transfer to start", func() bool { return o.getCount("a.bin") > 0 })
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a cancelled pool must exit non-zero")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancelled run did not finish")
+	}
+	if !strings.Contains(stderr.String(), "b.bin") || !strings.Contains(stderr.String(), "interrupted") {
+		t.Errorf("stderr = %q, want an ERROR naming the interruption and b.bin", stderr.String())
 	}
 }
 

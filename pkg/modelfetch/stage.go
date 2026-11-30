@@ -406,9 +406,9 @@ func (f *fetcher) get(
 				partial, offset, total)
 		}
 		return fmt.Errorf("%s: %s; discarded the partial, which the origin would not resume",
-			target, resp.Status)
+			f.failureName(target), resp.Status)
 	default:
-		return fmt.Errorf("%s: %s", target, resp.Status)
+		return fmt.Errorf("%s: %s", f.failureName(target), resp.Status)
 	}
 
 	flags := os.O_WRONLY | os.O_CREATE
@@ -565,6 +565,16 @@ func (f *fetcher) probe(
 		return ProbeResult{Validator: fallback, Size: ValidatorSize(fallback)}
 	}
 	return res
+}
+
+// failureName is what a transfer error names: a single-file plan's source, so
+// a signed request URL and its endpoint never reach the termination message,
+// and the per-file target otherwise.
+func (f *fetcher) failureName(target string) string {
+	if len(f.plan.Files) == 0 && f.plan.Source != "" {
+		return f.plan.Source
+	}
+	return target
 }
 
 // sweepPartials removes the *.tmp files in dir except keep, the directory-wide
