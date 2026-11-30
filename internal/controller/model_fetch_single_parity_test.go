@@ -117,12 +117,11 @@ func (r fetchResult) failed() bool { return r.err != nil }
 // fetchEnv is the process environment both sides get. An absent key is not set.
 type fetchEnv map[string]string
 
-// runShellFetch executes the generated script under sh with the fixture's env.
-// A local source's mount path is substituted with the fixture's file: the
+// shellFetchCommand builds the generated script's command with the fixture's
+// env. A local source's mount path is substituted with the fixture's file: the
 // script hardcodes /host-model/model.gguf because that is where the controller
 // mounts it, and the test cannot create that path.
-func runShellFetch(t *testing.T, fx fetchFixture, dir string, env fetchEnv, pathPrefix string) fetchResult {
-	t.Helper()
+func shellFetchCommand(fx fetchFixture, dir string, env fetchEnv, pathPrefix, realStat string) (*exec.Cmd, error) {
 	cacheDir := ""
 	if fx.useCache {
 		cacheDir = dir
@@ -144,40 +143,57 @@ func runShellFetch(t *testing.T, fx fetchFixture, dir string, env fetchEnv, path
 		"LLMKUBE_PREFETCH_STAGER=" + strconv.FormatBool(fx.prefetch),
 	}
 	if pathPrefix != "" {
-		cmd.Env = append(cmd.Env, "REAL_STAT="+statPath(t))
+		cmd.Env = append(cmd.Env, "REAL_STAT="+realStat)
 	}
 	if fx.sha256 != "" {
-		cmd.Env = append(cmd.Env, "MODEL_SHA256="+fx.sha256)
+		// modelInitEnvVars injects the digest lowercased, so the fixture must
+		// model the controller rather than hand the shell its own case.
+		cmd.Env = append(cmd.Env, "MODEL_SHA256="+strings.ToLower(fx.sha256))
 	}
 	if fx.kind == modelfetch.SourceKindS3 {
 		bucket, key, err := modelfetch.ParseS3Source(fx.source)
 		if err != nil {
-			t.Fatalf("parse s3 source: %v", err)
+			return nil, err
 		}
 		cmd.Env = append(cmd.Env, "S3_BUCKET="+bucket, "S3_KEY="+key)
 	}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
+	return cmd, nil
+}
+
+// runShellFetch executes the generated script under sh with the fixture's env.
+func runShellFetch(t *testing.T, fx fetchFixture, dir string, env fetchEnv, pathPrefix string) fetchResult {
+	t.Helper()
+	cmd, err := shellFetchCommand(fx, dir, env, pathPrefix, statPath(t))
+	if err != nil {
+		t.Fatalf("build the shell fixture: %v", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	return fetchResult{dir: dir, stdout: stdout.String(), stderr: stderr.String(), err: err}
 }
 
-// runGoFetch runs the same fixture through modelfetch.Run.
-func runGoFetch(t *testing.T, fx fetchFixture, dir string, fs modelfetch.CacheFS, env fetchEnv) fetchResult {
+// setFetchEnv clears every variable a run could inherit from the developer's
+// shell, then sets the fixture's. The Go side reads the process environment
+// because that is how the source Secret reaches it.
+func setFetchEnv(t *testing.T, env fetchEnv) {
 	t.Helper()
-	// Clear every variable a run could inherit from the developer's shell, then
-	// set the fixture's. The Go side reads the process environment because that
-	// is how the source Secret reaches it.
 	for _, key := range []string{
 		"HF_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION",
 		"AWS_ENDPOINT_URL", "PROGRESS_INTERVAL",
 	} {
 		t.Setenv(key, env[key])
 	}
+}
+
+// runGoFetch runs the same fixture through modelfetch.Run.
+func runGoFetch(t *testing.T, fx fetchFixture, dir string, fs modelfetch.CacheFS, env fetchEnv) fetchResult {
+	t.Helper()
+	setFetchEnv(t, env)
 	data, err := json.Marshal(fx.plan(dir))
 	if err != nil {
 		t.Fatalf("marshal plan: %v", err)
@@ -810,6 +826,7 @@ func writeStampFor(t *testing.T, dir, name, digest string) {
 func TestFetchParity_SingleFileSHA256(t *testing.T) {
 	requireInitShellEnvironment(t)
 	t.Run("a verified publish writes the stamp", paritySHA256Publish)
+	t.Run("an uppercase digest stages like the lowercased one", paritySHA256Uppercase)
 	t.Run("a warm cache hits the stamp without reading the file", paritySHA256StampHit)
 	t.Run("a mismatch discards the partial and records the rejection", paritySHA256Mismatch)
 	t.Run("a co-tenant copy survives the rejection", paritySHA256CoTenant)
@@ -839,6 +856,37 @@ func paritySHA256Publish(t *testing.T) {
 	}
 	if fi.Mode().Perm()&0o044 != 0o044 {
 		t.Errorf("mode = %v; a serving container under another uid must read it", fi.Mode().Perm())
+	}
+	// The shell writes its sidecars through mktemp, which lands 0600; the Go
+	// writer makes them 0644 so a pod under another uid can read them too.
+	for name, want := range map[string]os.FileMode{"shell": 0o600, "go": 0o644} {
+		dir := map[string]string{"shell": shell.dir, "go": jar.dir}[name]
+		sidecar, err := os.Stat(filepath.Join(dir, "model.gguf.sha256"))
+		if err != nil {
+			t.Fatalf("%s: stamp: %v", name, err)
+		}
+		if sidecar.Mode().Perm() != want {
+			t.Errorf("%s: stamp mode = %v, want %v", name, sidecar.Mode().Perm(), want)
+		}
+	}
+}
+
+func paritySHA256Uppercase(t *testing.T) {
+	// The CRD accepts either case and the controller lowercases the digest for
+	// the shell, so an uppercase pin is a Model shell mode stages today. The
+	// tree comparison pins the lowercase stamp and marker name.
+	tc := newSHA256Case(t)
+	upper := tc.pinned
+	upper.sha256 = strings.ToUpper(tc.digest)
+	shell, jar := parity(t, upper, nil, hostFS(), "")
+	if shell.failed() || jar.failed() {
+		t.Fatalf("an uppercase digest must stage: shell %v, go %v\n%s\n%s",
+			shell.err, jar.err, shell.stderr, jar.stderr)
+	}
+	for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+		if stamp := readOrFail(t, filepath.Join(dir, "model.gguf.sha256")); !strings.HasPrefix(stamp, tc.digest+" ") {
+			t.Errorf("%s: stamp = %q, want the lowercase digest first", name, stamp)
+		}
 	}
 }
 
@@ -1062,6 +1110,66 @@ func TestFetchParity_SingleFileFUSE(t *testing.T) {
 	t.Run("a stale cached digest is reported before the refusal", parityFUSEStaleDigest)
 	t.Run("a warm cache is served without writing", parityFUSEWarmCache)
 	t.Run("a prefetch stager stages without the lock", parityFUSEPrefetch)
+	t.Run("OnChange on a FUSE cache", parityFUSEOnChange)
+}
+
+func parityFUSEOnChange(t *testing.T) {
+	o := newRangeOrigin(t, true)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL + "/model.gguf"
+	dead.Close()
+	cached := map[string][]byte{"model.gguf": o.content()}
+
+	t.Run("an unchanged origin is revalidated without writing", func(t *testing.T) {
+		fx := fetchFixture{source: o.srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+			useCache: true, refresh: RefreshPolicyOnChange}
+		shell := runShellFetch(t, fx, setupCacheDir(t, cached), nil, fuseShellPath(t))
+		jar := runGoFetch(t, fx, setupCacheDir(t, cached), fuseFS{}, nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("revalidation failed: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Model revalidated (unchanged, skipped download)")
+	})
+
+	t.Run("a changed origin keeps the cached copy", func(t *testing.T) {
+		o.version.Store("B")
+		fx := fetchFixture{source: o.srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+			useCache: true, refresh: RefreshPolicyOnChange}
+		seed := map[string][]byte{"model.gguf": bytes.Repeat([]byte("A"), contentALen)}
+		shell := runShellFetch(t, fx, setupCacheDir(t, seed), nil, fuseShellPath(t))
+		jar := runGoFetch(t, fx, setupCacheDir(t, seed), fuseFS{}, nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("a serving pod must keep its copy: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar,
+			"Upstream changed for model.gguf; a serving pod does not stage on a FUSE cache, so it kept the cached copy")
+	})
+
+	t.Run("an unreachable origin keeps the cached copy", func(t *testing.T) {
+		fx := fetchFixture{source: deadURL, kind: modelfetch.SourceKindHTTP,
+			useCache: true, refresh: RefreshPolicyOnChange}
+		shell := runShellFetch(t, fx, setupCacheDir(t, cached), nil, fuseShellPath(t))
+		jar := runGoFetch(t, fx, setupCacheDir(t, cached), fuseFS{}, nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("an unreachable origin must keep the copy: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Revalidation unreachable for model.gguf; kept cached copy")
+	})
+
+	t.Run("a cold cache refuses", func(t *testing.T) {
+		fx := fetchFixture{source: o.srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+			useCache: true, refresh: RefreshPolicyOnChange}
+		shell, jar := parity(t, fx, nil, fuseFS{}, fuseShellPath(t))
+		if !shell.failed() || !jar.failed() {
+			t.Fatalf("a cold FUSE serving pod must refuse: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			failure, ok := matchModelTransferFailure(msg)
+			if !ok || failure.reason != ReasonModelCacheLockUnsupported {
+				t.Errorf("%s: reason = %q (found %v), want the lock refusal\n%s", name, failure.reason, ok, msg)
+			}
+		}
+	})
 }
 
 func parityFUSERefusesCold(t *testing.T) {
@@ -1180,10 +1288,14 @@ func parityFUSEPrefetch(t *testing.T) {
 	}
 }
 
-func TestFetchParity_Progress(t *testing.T) {
-	requireInitShellEnvironment(t)
-
-	body := bytes.Repeat([]byte("A"), 3<<20)
+// stallOrigin serves body, writing 1 MiB and then blocking until release, so a
+// heartbeat is guaranteed to sample the partial no matter how loaded the host
+// is. The returned release is idempotent.
+func stallOrigin(t *testing.T, body []byte) (*httptest.Server, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -1192,39 +1304,141 @@ func TestFetchParity_Progress(t *testing.T) {
 		}
 		_, _ = w.Write(body[:1<<20])
 		w.(http.Flusher).Flush()
-		time.Sleep(1200 * time.Millisecond)
+		<-release
 		_, _ = w.Write(body[1<<20:])
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(unblock)
+	return srv, unblock
+}
 
-	fx := fetchFixture{source: srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+// assertHeartbeat checks one side's captured stdout holds a progress line the
+// CLI's watcher reads. The sampled MiB is whatever was on disk at the tick, so
+// only the shape and the total are pinned; the exact format is pinned by the
+// Go-only test, which owns the writer.
+func assertHeartbeat(t *testing.T, name, out string) {
+	t.Helper()
+	if strings.ContainsRune(out, '\r') {
+		t.Errorf("%s: output carries a carriage return:\n%q", name, out)
+	}
+	var line string
+	for _, candidate := range strings.Split(out, "\n") {
+		if strings.HasPrefix(candidate, "Downloaded ") {
+			line = candidate
+		}
+	}
+	if line == "" {
+		t.Fatalf("%s: no progress line during a stalled transfer:\n%s", name, out)
+	}
+	progress, ok := downloadprogress.Parse(line)
+	if !ok || !progress.HasTotal || progress.TotalMiB != 3 {
+		t.Errorf("%s: progress line %q parsed as %+v, %v; want a 3 MiB total", name, line, progress, ok)
+	}
+	if progress.DownloadedMiB < 0 || progress.DownloadedMiB > 1 {
+		t.Errorf("%s: progress line %q reports %d MiB; only 1 MiB was written", name, line, progress.DownloadedMiB)
+	}
+}
+
+func TestFetchParity_Progress(t *testing.T) {
+	requireInitShellEnvironment(t)
+	body := bytes.Repeat([]byte("A"), 3<<20)
+	fx := fetchFixture{source: "ORIGIN/model.gguf", kind: modelfetch.SourceKindHTTP,
 		useCache: true, refresh: RefreshPolicyIfNotPresent}
-	shell, jar := parity(t, fx, fetchEnv{"PROGRESS_INTERVAL": "1"}, hostFS(), "")
-	if shell.failed() || jar.failed() {
-		t.Fatalf("the stalled transfer failed: shell %v, go %v", shell.err, jar.err)
+
+	t.Run("shell", func(t *testing.T) {
+		srv, release := stallOrigin(t, body)
+		defer release()
+		fixture := fx
+		fixture.source = srv.URL + "/model.gguf"
+		t.Setenv("PROGRESS_INTERVAL", "1")
+		dir := t.TempDir()
+		cmd, err := shellFetchCommand(fixture, dir, nil, "", statPath(t))
+		if err != nil {
+			t.Fatalf("build the shell fixture: %v", err)
+		}
+		out := &lineSignalWriter{ch: make(chan struct{}, 4), match: []byte("Downloaded ")}
+		var stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = out, &stderr
+		done := make(chan error, 1)
+		go func() { done <- cmd.Run() }()
+		select {
+		case <-out.ch:
+		case <-time.After(30 * time.Second):
+			release()
+			t.Fatalf("the shell printed no heartbeat during a stalled transfer")
+		}
+		assertHeartbeat(t, "shell", out.String())
+		release()
+		if err := <-done; err != nil {
+			t.Fatalf("the stalled transfer failed: %v\n%s", err, stderr.String())
+		}
+	})
+
+	t.Run("go", func(t *testing.T) {
+		srv, release := stallOrigin(t, body)
+		defer release()
+		fixture := fx
+		fixture.source = srv.URL + "/model.gguf"
+		t.Setenv("PROGRESS_INTERVAL", "1")
+		dir := t.TempDir()
+		args := []string{"--plan", planJSON(t, fixture.plan(dir))}
+		out := &lineSignalWriter{ch: make(chan struct{}, 4), match: []byte("Downloaded ")}
+		var stderr bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- modelfetch.Run(context.Background(), args,
+				modelfetch.WithWriters(out, &stderr), modelfetch.WithCacheFS(hostFS()))
+		}()
+		select {
+		case <-out.ch:
+		case <-time.After(30 * time.Second):
+			release()
+			t.Fatalf("the Go fetcher printed no heartbeat during a stalled transfer")
+		}
+		assertHeartbeat(t, "go", out.String())
+		release()
+		if err := <-done; err != nil {
+			t.Fatalf("the stalled transfer failed: %v\n%s", err, stderr.String())
+		}
+	})
+}
+
+// planJSON marshals a plan into the argument Run takes.
+func planJSON(t *testing.T, plan modelfetch.Plan) string {
+	t.Helper()
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
 	}
-	for name, out := range map[string]string{"shell": shell.stdout, "go": jar.stdout} {
-		if strings.ContainsRune(out, '\r') {
-			t.Errorf("%s: output carries a carriage return:\n%q", name, out)
-		}
-		if !strings.Contains(out, "Downloaded ") {
-			t.Fatalf("%s: no progress line for a 1.2s transfer at PROGRESS_INTERVAL=1:\n%s", name, out)
-		}
-		progress, ok := downloadprogress.Last(out)
-		if !ok {
-			t.Errorf("%s: downloadprogress could not parse:\n%s", name, out)
-			continue
-		}
-		if !progress.HasTotal || progress.TotalMiB != 3 {
-			t.Errorf("%s: progress = %+v, want a 3 MiB total", name, progress)
-		}
-		// The sampled MiB at a tick depends on when the transfer flushed, so
-		// only the line's shape and the total are pinned here; the sampled
-		// value is pinned by the Go-only test, where the writer is ours.
-		if progress.DownloadedMiB > progress.TotalMiB {
-			t.Errorf("%s: progress = %+v, want a sampled value within the total", name, progress)
+	return string(data)
+}
+
+// lineSignalWriter records output and signals when a write contains match.
+type lineSignalWriter struct {
+	ch    chan struct{}
+	match []byte
+	mu    sync.Mutex
+	buf   bytes.Buffer
+}
+
+func (w *lineSignalWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	w.buf.Write(b)
+	hit := bytes.Contains(b, w.match)
+	w.mu.Unlock()
+	if hit {
+		select {
+		case w.ch <- struct{}{}:
+		default:
 		}
 	}
+	return len(b), nil
+}
+
+func (w *lineSignalWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 func TestFetchParity_DiagnosticErrors(t *testing.T) {

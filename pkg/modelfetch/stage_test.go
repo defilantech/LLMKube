@@ -22,13 +22,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -41,6 +44,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"github.com/defilantech/llmkube/pkg/downloadprogress"
+
 	"time"
 )
 
@@ -162,18 +168,57 @@ func rangeStart(rng string) int {
 	return n
 }
 
-// runPlan marshals p and runs it through the public entry point, returning the
-// two output streams and the error.
-func runPlan(t *testing.T, p Plan, fs CacheFS) (string, string, error) {
+// planArgs marshals p into the flags Run takes.
+func planArgs(t *testing.T, p Plan) []string {
 	t.Helper()
 	data, err := json.Marshal(p)
 	if err != nil {
 		t.Fatalf("marshal plan: %v", err)
 	}
+	return []string{"--plan", string(data)}
+}
+
+// runPlanTo runs args against fs with the given streams.
+func runPlanTo(ctx context.Context, args []string, fs CacheFS, stdout, stderr io.Writer) error {
+	return Run(ctx, args, WithWriters(stdout, stderr), WithCacheFS(fs))
+}
+
+// runPlan marshals p and runs it through the public entry point, returning the
+// two output streams and the error.
+func runPlan(t *testing.T, p Plan, fs CacheFS) (string, string, error) {
+	t.Helper()
 	var out, errb bytes.Buffer
-	err = Run(context.Background(), []string{"--plan", string(data)},
-		WithWriters(&out, &errb), WithCacheFS(fs))
+	err := runPlanTo(context.Background(), planArgs(t, p), fs, &out, &errb)
 	return out.String(), errb.String(), err
+}
+
+// signalWriter records what is written and signals when a write contains match,
+// so a test can wait for a specific line instead of sleeping for it.
+type signalWriter struct {
+	ch    chan struct{}
+	match []byte
+	mu    sync.Mutex
+	buf   bytes.Buffer
+}
+
+func (w *signalWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	w.buf.Write(b)
+	hit := bytes.Contains(b, w.match)
+	w.mu.Unlock()
+	if hit {
+		select {
+		case w.ch <- struct{}{}:
+		default:
+		}
+	}
+	return len(b), nil
+}
+
+func (w *signalWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 // cachedPlan is the default single-file cached plan the tests start from.
@@ -205,10 +250,10 @@ func TestStage_PlanValidation(t *testing.T) {
 		{"useCache without a dir",
 			Plan{UseCache: true, SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest},
 			"has no cacheDir"},
-		{"uppercase digest", Plan{SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest,
-			SHA256: strings.Repeat("A", 64)}, "not a 64-character lowercase hex digest"},
 		{"short digest", Plan{SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest,
-			SHA256: "abc"}, "not a 64-character lowercase hex digest"},
+			SHA256: "abc"}, "not a 64-character hex digest"},
+		{"non-hex digest", Plan{SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest,
+			SHA256: strings.Repeat("g", 64)}, "not a 64-character hex digest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, stderr, err := runPlan(t, tc.plan, &fakeFS{known: true})
@@ -541,39 +586,54 @@ func TestStage_ProgressLine(t *testing.T) {
 		}
 	}
 
-	t.Run("a slow transfer prints a heartbeat the parser reads", func(t *testing.T) {
+	t.Run("a stalled transfer reports the bytes on disk", func(t *testing.T) {
 		body := bytes.Repeat([]byte("A"), 3<<20)
+		release := make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(release) }) }
+		defer unblock()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("Accept-Ranges", "bytes")
 			if r.Method == http.MethodHead {
-				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-				w.Header().Set("Accept-Ranges", "bytes")
 				return
 			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body[:1<<20])
 			w.(http.Flusher).Flush()
-			time.Sleep(1200 * time.Millisecond)
+			<-release
 			_, _ = w.Write(body[1<<20:])
 		}))
 		t.Cleanup(srv.Close)
 		t.Setenv("PROGRESS_INTERVAL", "1")
 
 		dir := t.TempDir()
-		out, stderr, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP, filepath.Join(dir, "m.gguf"), dir),
-			&fakeFS{known: true})
-		if err != nil {
-			t.Fatalf("Run: %v\n%s", err, stderr)
+		args := planArgs(t, cachedPlan(srv.URL, SourceKindHTTP, filepath.Join(dir, "m.gguf"), dir))
+		out := &signalWriter{ch: make(chan struct{}, 4), match: []byte("Downloaded ")}
+		var errb bytes.Buffer
+		done := make(chan error, 1)
+		go func() { done <- runPlanTo(context.Background(), args, &fakeFS{known: true}, out, &errb) }()
+
+		select {
+		case <-out.ch:
+		case <-time.After(20 * time.Second):
+			unblock()
+			t.Fatalf("no heartbeat during a stalled transfer")
 		}
-		lines := progressLines(out)
-		if len(lines) == 0 {
-			t.Fatalf("no progress line for a 1.2s transfer at PROGRESS_INTERVAL=1:\n%s", out)
+		line := lastProgressLine(out.String())
+		progress, ok := downloadprogress.Parse(line)
+		if !ok || !progress.HasTotal || progress.TotalMiB != 3 {
+			t.Errorf("progress line %q parsed as %+v, %v; want a 3 MiB total", line, progress, ok)
 		}
-		if want := "Downloaded 1 MiB of 3 MiB (33%)"; lines[0] != want {
-			t.Errorf("first progress line = %q, want %q", lines[0], want)
+		if progress.DownloadedMiB < 0 || progress.DownloadedMiB > 1 {
+			t.Errorf("progress line %q reports %d MiB; only 1 MiB was written", line, progress.DownloadedMiB)
 		}
-		if strings.ContainsRune(out, '\r') {
-			t.Errorf("output carries a carriage return:\n%q", out)
+		if strings.ContainsRune(out.String(), '\r') {
+			t.Errorf("output carries a carriage return:\n%q", out.String())
+		}
+
+		unblock()
+		if err := <-done; err != nil {
+			t.Fatalf("Run: %v\n%s", err, errb.String())
 		}
 	})
 
@@ -595,6 +655,42 @@ func TestStage_ProgressLine(t *testing.T) {
 			t.Errorf("Run took %s for a fast transfer; the reporter must not wait for a tick", took.Round(time.Millisecond))
 		}
 	})
+
+	t.Run("the interval is honored above one second", func(t *testing.T) {
+		// A transfer shorter than the interval prints nothing at all, which is
+		// what makes the interval, rather than the one-second poll, the cadence.
+		body := bytes.Repeat([]byte("A"), 3<<20)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.Header().Set("Accept-Ranges", "bytes")
+			if r.Method == http.MethodHead {
+				return
+			}
+			_, _ = w.Write(body[:1<<20])
+			w.(http.Flusher).Flush()
+			time.Sleep(1200 * time.Millisecond)
+			_, _ = w.Write(body[1<<20:])
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv("PROGRESS_INTERVAL", "10")
+		out, stderr, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP,
+			filepath.Join(t.TempDir(), "m.gguf"), t.TempDir()), &fakeFS{known: true})
+		if err != nil {
+			t.Fatalf("Run: %v\n%s", err, stderr)
+		}
+		if lines := progressLines(out); len(lines) != 0 {
+			t.Errorf("progress lines at PROGRESS_INTERVAL=10 for a 1.2s transfer: %v", lines)
+		}
+	})
+}
+
+// lastProgressLine returns the last heartbeat in out.
+func lastProgressLine(out string) string {
+	lines := progressLines(out)
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[len(lines)-1]
 }
 
 func TestStage_ProgressInterval(t *testing.T) {
@@ -678,6 +774,29 @@ func TestStage_LocalAndUncached(t *testing.T) {
 		}
 	})
 
+	t.Run("the cache-config refusal wins over a rejection marker", func(t *testing.T) {
+		// The shell's uncached-local branch emits neither the digest gate nor
+		// the marker check, so the cache-config line is the only one it prints.
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "m.gguf")
+		digest := strings.Repeat("a", 64)
+		plan := Plan{Mode: ModeStage, SourceKind: SourceKindLocal, Source: "/host/model.gguf",
+			DestPath: dest, LocalSourcePath: "/host-model/model.gguf", SHA256: digest}
+		if err := os.WriteFile(RejectionMarkerPath(dest, digest), []byte(digest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runPlan(t, plan, &fakeFS{known: true})
+		if err == nil {
+			t.Fatal("an uncached local source must fail")
+		}
+		if !strings.Contains(stdout, "requires model cache to be configured") {
+			t.Errorf("stdout = %q, want the cache-config refusal", stdout)
+		}
+		if strings.Contains(stderr, "rejected against") {
+			t.Errorf("stderr = %q; the marker must not be consulted before the cache-config refusal", stderr)
+		}
+	})
+
 	t.Run("a local copy lands 0644 and a warm cache skips it", func(t *testing.T) {
 		// A restrictive umask is what makes the mode assertion bite: without an
 		// explicit chmod the copy would land 0600 here.
@@ -712,6 +831,77 @@ func TestStage_LocalAndUncached(t *testing.T) {
 			t.Errorf("stdout = %q, want the cache-hit line", out)
 		}
 	})
+}
+
+// TestStage_LockContentionMessage pins the text a second downloader prints
+// while it waits, which is the production callback and not the test's own.
+func TestStage_LockContentionMessage(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "m.gguf")
+	mk := func(w io.Writer) *fetcher {
+		return &fetcher{
+			plan: &Plan{UseCache: true, CacheDir: dir, SourceKind: SourceKindHTTP, DestPath: dest},
+			fs:   OSCacheFS{}, stdout: &lineWriter{w: w}, stderr: &lineWriter{w: io.Discard},
+			getenv: func(string) string { return "" },
+		}
+	}
+	unlock, err := firstPrologue(mk(io.Discard))
+	if err != nil || unlock == nil {
+		t.Fatalf("first prologue = (%v, %v); want the cache lock", unlock != nil, err)
+	}
+	defer unlock()
+
+	out := &signalWriter{ch: make(chan struct{}, 4), match: []byte("Waiting for the download lock")}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, unlock, err := mk(out).prologue(); err == nil && unlock != nil {
+			unlock()
+		}
+	}()
+	select {
+	case <-out.ch:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the contended prologue printed nothing while it waited for the lock")
+	}
+	if got := out.String(); !strings.Contains(got, "Waiting for the download lock held by another pod...") {
+		t.Errorf("contended prologue printed %q; want the waiting line", got)
+	}
+}
+
+// firstPrologue runs one fetcher's cache prologue and returns its unlock.
+func firstPrologue(f *fetcher) (func(), error) {
+	_, unlock, err := f.prologue()
+	return unlock, err
+}
+
+// TestStage_DigestCanonicalization pins that an uppercase spec.sha256 stages
+// the way shell mode does: the CRD accepts either case and the controller
+// lowercases the digest for the shell, so the stamp must carry lowercase.
+func TestStage_DigestCanonicalization(t *testing.T) {
+	body := []byte("weights")
+	origin := newRangeOrigin(t, body)
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "m.gguf")
+	digest := digestOf(body)
+	plan := cachedPlan(origin.srv.URL, SourceKindHTTP, dest, dir)
+	plan.SHA256 = strings.ToUpper(digest)
+	if _, stderr, err := runPlan(t, plan, &fakeFS{known: true}); err != nil {
+		t.Fatalf("an uppercase digest must stage: %v\n%s", err, stderr)
+	}
+	stamp := string(readFile(t, dest+".sha256"))
+	if !strings.HasPrefix(stamp, digest+" ") {
+		t.Errorf("stamp = %q, want it to start with the lowercase digest %q", stamp, digest)
+	}
+	if _, err := os.Stat(RejectionMarkerPath(dest, strings.ToUpper(digest))); !os.IsNotExist(err) {
+		t.Errorf("marker exists (err %v); the marker name must be lowercase", err)
+	}
+}
+
+// digestOf is the lowercase SHA256 of data.
+func digestOf(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // progressLines returns the lines pkg/downloadprogress reads.

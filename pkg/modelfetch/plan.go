@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Mode and source-kind values a Plan carries. Mode exists so a later slice can
@@ -55,10 +56,12 @@ const (
 // defaultLocalSourcePath is where the controller mounts a hostPath model.
 const defaultLocalSourcePath = "/host-model/model.gguf"
 
-// lowercaseDigest is the only digest form a Plan may pin. The generated shell
-// receives the digest already lowercased by the controller and compares it with
-// sha256sum output, so a case-variant or truncated value could never match.
-var lowercaseDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+// hexDigest is the digest form a Plan may pin. The CRD accepts either case
+// (SHA256Digest is "64 characters, either case"), and the controller lowercases
+// the digest it injects into the shell downloader, so a Model with an uppercase
+// spec.sha256 stages today. validate canonicalizes to lowercase here because
+// the stamp, the marker name and sha256sum output are all lowercase.
+var hexDigest = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
 // Plan is one /manager fetch invocation, rendered by the controller as JSON
 // and handed to the downloader on its command line. Credentials never travel
@@ -133,10 +136,13 @@ func (p *Plan) validate() error {
 	if p.UseCache && p.CacheDir == "" {
 		return errors.New("plan has no cacheDir but useCache is set")
 	}
-	if p.SHA256 != "" && !lowercaseDigest.MatchString(p.SHA256) {
-		return fmt.Errorf(
-			"spec.sha256 mismatch: %s is not a 64-character lowercase hex digest; refusing to transfer unchecked",
-			p.SHA256)
+	if p.SHA256 != "" {
+		if !hexDigest.MatchString(p.SHA256) {
+			return fmt.Errorf(
+				"spec.sha256 mismatch: %s is not a 64-character hex digest; refusing to transfer unchecked",
+				p.SHA256)
+		}
+		p.SHA256 = strings.ToLower(p.SHA256)
 	}
 	return nil
 }

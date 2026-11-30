@@ -76,6 +76,11 @@ type fetcher struct {
 // sources come before the refresh policy, so they ignore it.
 func (f *fetcher) stage(ctx context.Context) error {
 	p := f.plan
+	if p.SourceKind == SourceKindLocal && !p.UseCache {
+		// The generated shell writes this one line to stdout rather than stderr.
+		f.info("ERROR: Local model source requires model cache to be configured.")
+		return errReported
+	}
 	if p.SHA256 != "" {
 		done, err := f.precheck()
 		if err != nil {
@@ -84,11 +89,6 @@ func (f *fetcher) stage(ctx context.Context) error {
 		if done {
 			return nil
 		}
-	}
-	if p.SourceKind == SourceKindLocal && !p.UseCache {
-		// The generated shell writes this one line to stdout rather than stderr.
-		f.info("ERROR: Local model source requires model cache to be configured.")
-		return errReported
 	}
 	fuseReader := false
 	if p.UseCache {
@@ -276,7 +276,7 @@ func (f *fetcher) keepOrRefuse(total int64) error {
 		return f.refuseStaging()
 	}
 	name := filepath.Base(f.plan.DestPath)
-	if total == 0 {
+	if total <= 0 {
 		f.info("Revalidation unreachable for %s; kept cached copy", name)
 		return nil
 	}
