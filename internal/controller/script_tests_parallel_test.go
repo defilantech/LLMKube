@@ -44,7 +44,10 @@ import (
 // "Reaches" is computed over the package's test files: a declaration reaches a
 // shell when its body calls exec.Command or exec.CommandContext with a shell
 // ("sh", "bash", or a path ending in /sh or /bash) among its literal
-// arguments, or names another declaration that does. Package-level variables
+// arguments, or calls either with any program while naming a shell literal
+// elsewhere (runGuard's `[]string{"sh"}` picked into a variable), or names
+// another declaration that does. A parallel test that also reaches the shared
+// envtest is reported too. Package-level variables
 // count, so a table of variants whose run funcs start the shell marks every
 // test that ranges over it. Methods are matched by name.
 func TestScriptTestsRunInParallel(t *testing.T) {
@@ -53,21 +56,22 @@ func TestScriptTestsRunInParallel(t *testing.T) {
 		t.Fatal("found no script tests in internal/controller: the detector is broken, not the rule satisfied")
 	}
 	for _, v := range violations {
-		t.Errorf("%s runs a shell script serially: call t.Parallel() first, or add a comment containing \"serial:\" with the reason (#2622)", v)
+		t.Errorf("%s (#2622)", v)
 	}
 }
 
 // TestScriptTestRuleBites runs the rule over fixtures: the detector must flag a
-// serial script test reached directly, through a helper, and through a
-// variant table, and must pass a parallel one, a "serial:" one, an envtest one
-// and a test that never reaches a shell.
+// serial script test reached directly, through a helper, through a variant
+// table and through a helper that names its shell in a variable, and a
+// parallel one that also uses the shared envtest; it must pass a parallel one,
+// a "serial:" one, a serial envtest one and a test that never reaches a shell.
 func TestScriptTestRuleBites(t *testing.T) {
 	violations, scriptTests := scriptTestParallelViolations(t, filepath.Join("testdata", "scripttests"))
 	got := map[string]bool{}
 	for _, v := range violations {
-		got[v[strings.LastIndex(v, " ")+1:]] = true
+		got[strings.Fields(v)[1]] = true
 	}
-	for _, name := range []string{"TestDirectSerial", "TestHelperSerial", "TestVariantSerial"} {
+	for _, name := range []string{"TestDirectSerial", "TestHelperSerial", "TestVariantSerial", "TestVariableShellSerial", "TestEnvtestParallel"} {
 		if !got[name] {
 			t.Errorf("the rule did not flag %s; it flagged %v", name, violations)
 		}
@@ -77,11 +81,11 @@ func TestScriptTestRuleBites(t *testing.T) {
 			t.Errorf("the rule flagged %s, which it must pass", name)
 		}
 	}
-	if len(got) != 3 {
-		t.Errorf("flagged %d tests, want 3: %v", len(got), violations)
+	if len(got) != 5 {
+		t.Errorf("flagged %d tests, want 5: %v", len(got), violations)
 	}
-	if scriptTests != 6 {
-		t.Errorf("counted %d script tests in the fixtures, want 6 (every one but TestNoShell)", scriptTests)
+	if scriptTests != 8 {
+		t.Errorf("counted %d script tests in the fixtures, want 8 (every one but TestNoShell)", scriptTests)
 	}
 }
 
@@ -188,7 +192,7 @@ func (ix *scriptIndex) addFile(f *ast.File) {
 // ".name", which only a method declaration answers to.
 func scanRefs(n ast.Node, top map[any]bool) (map[string]bool, bool) {
 	refs := map[string]bool{}
-	shell := false
+	shell, execs, names := false, false, false
 	var visit func(ast.Node) bool
 	visit = func(x ast.Node) bool {
 		switch v := x.(type) {
@@ -204,11 +208,21 @@ func scanRefs(n ast.Node, top map[any]bool) (map[string]bool, bool) {
 			if isShellExec(v) {
 				shell = true
 			}
+			if isExec(v) {
+				execs = true
+			}
+		case *ast.BasicLit:
+			if isShellLiteral(v) {
+				names = true
+			}
 		}
 		return true
 	}
 	ast.Inspect(n, visit)
-	return refs, shell
+	// runGuard picks its shell into a variable (`shell = []string{"sh"}`,
+	// then exec.LookPath(shell[0])), so the exec call carries no literal. A
+	// declaration that starts any process and names a shell counts.
+	return refs, shell || (execs && names)
 }
 
 // propagate runs to a fixed point: a declaration reaches a shell (or the
@@ -257,48 +271,72 @@ func (ix *scriptIndex) violations() ([]string, int) {
 			continue
 		}
 		scriptTests++
-		if d.parallel || d.envtest || hasSerialReason(d.file, d.node) {
+		var why string
+		switch {
+		case d.parallel && d.envtest:
+			why = "is parallel but uses the shared envtest, whose fixture helpers move the package-level testNS: drop t.Parallel()"
+		case d.parallel || d.envtest || hasSerialReason(d.file, d.node):
 			continue
+		default:
+			why = "runs a shell script serially: call t.Parallel() first, or add a comment containing \"serial:\" with the reason"
 		}
 		pos := ix.fset.Position(d.node.Pos())
 		var chain []string
-		for at := d; at != nil && at.via != ""; at = ix.decls[at.via] {
+		seen := map[string]bool{}
+		for at := d; at != nil && at.via != "" && !seen[at.via]; at = ix.decls[at.via] {
+			seen[at.via] = true
 			chain = append(chain, at.via)
 		}
 		where := filepath.Base(pos.Filename) + ":" + strconv.Itoa(pos.Line)
-		if len(chain) > 0 {
-			where += " (through " + strings.Join(chain, " -> ") + ")"
-		}
-		out = append(out, where+" "+name)
+		out = append(out, where+" "+name+" "+why+through(chain))
 	}
 	sort.Strings(out)
 	return out, scriptTests
 }
 
+// through names the helper chain that took a test to the shell.
+func through(chain []string) string {
+	if len(chain) == 0 {
+		return ""
+	}
+	return " (reached through " + strings.Join(chain, " -> ") + ")"
+}
+
 // isShellExec reports a call to exec.Command or exec.CommandContext with a
 // shell among its string-literal arguments.
 func isShellExec(call *ast.CallExpr) bool {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || (sel.Sel.Name != "Command" && sel.Sel.Name != "CommandContext") {
-		return false
-	}
-	if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "exec" {
+	if !isExec(call) {
 		return false
 	}
 	for _, a := range call.Args {
-		lit, ok := a.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			continue
-		}
-		s, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			continue
-		}
-		if s == "sh" || s == "bash" || strings.HasSuffix(s, "/sh") || strings.HasSuffix(s, "/bash") {
+		if lit, ok := a.(*ast.BasicLit); ok && isShellLiteral(lit) {
 			return true
 		}
 	}
 	return false
+}
+
+// isExec reports a call to exec.Command or exec.CommandContext.
+func isExec(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || (sel.Sel.Name != "Command" && sel.Sel.Name != "CommandContext") {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "exec"
+}
+
+// isShellLiteral reports a string literal naming a shell: "sh", "bash", or a
+// path ending in /sh or /bash.
+func isShellLiteral(lit *ast.BasicLit) bool {
+	if lit.Kind != token.STRING {
+		return false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return false
+	}
+	return s == "sh" || s == "bash" || strings.HasSuffix(s, "/sh") || strings.HasSuffix(s, "/bash")
 }
 
 // callsParallel reports a t.Parallel() among the test's own top-level

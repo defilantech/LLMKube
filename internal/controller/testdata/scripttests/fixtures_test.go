@@ -40,3 +40,20 @@ func TestEnvtestSerial(t *testing.T) {
 }
 
 func TestNoShell(t *testing.T) { _ = exec.Command("true").Run() }
+
+func runVariableShell() error {
+	shell := []string{"sh"}
+	bin, err := exec.LookPath(shell[0])
+	if err != nil {
+		return err
+	}
+	return exec.Command(bin, "-c", "true").Run()
+}
+
+func TestVariableShellSerial(t *testing.T) { _ = runVariableShell() }
+
+func TestEnvtestParallel(t *testing.T) {
+	t.Parallel()
+	sharedTestEnv(t)
+	_ = runScript("true")
+}
