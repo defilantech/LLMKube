@@ -88,3 +88,14 @@ jobs:
         run: make check-copyright
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+
+      # Compile checks for the metal-agent's other targets. They share nothing
+      # with the tests, and in the Tests job they ran after both test passes;
+      # here they run beside them and stay a required check (#2622).
+      - name: Build Metal Agent (compile check)
+        run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/metal-agent
+
+      - name: Build Linux Metal Agent (static compile check)
+        run: |
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/metal-agent
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./cmd/metal-agent

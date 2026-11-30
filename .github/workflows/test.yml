@@ -73,9 +73,11 @@ jobs:
             | tee test-report-seed11.jsonl | hack/go-test-report.sh stream
 
       # Spec-order pollution only shows under some seeds, so CI runs the
-      # envtest suites a second time under a second fixed seed (#1693).
-      # `make test` and the agent gate stay single-pass.
-      - name: Envtest suites (seed 22)
+      # Ginkgo controller suite a second time under a second fixed seed
+      # (#1693). Only that suite reads the seed, so the package's other tests
+      # are not run twice (#2622). `make test` and the agent gate stay
+      # single-pass.
+      - name: Ginkgo controller suite (seed 22)
         shell: bash
         run: |
           make test-envtest GINKGO_SEED=22 GO_TEST_FLAGS=-json 2>&1 \
@@ -151,11 +153,3 @@ jobs:
         # Hardware-free guard on the B200 validation harness wiring: preflight
         # floor gate, capture round-trip, matrix-doc rewrite, dry-run resume.
         run: make test-b200-harness
-
-      - name: Build Metal Agent (compile check)
-        run: GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/metal-agent
-
-      - name: Build Linux Metal Agent (static compile check)
-        run: |
-          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/metal-agent
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./cmd/metal-agent
