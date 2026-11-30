@@ -322,7 +322,7 @@ func TestMultiFile_PlanValidation(t *testing.T) {
 		{"a local source kind",
 			Plan{Mode: ModeStage, CacheDir: dir, Source: dir, SourceKind: SourceKindLocal,
 				Files: []FileSpec{plainFile("a.bin")}},
-			"unknown plan sourceKind"},
+			"cannot stage files from a"},
 		{"cache-prep without an owner",
 			Plan{Mode: ModeCachePrep},
 			"neither prepFSGroup nor prepOwnerUID"},

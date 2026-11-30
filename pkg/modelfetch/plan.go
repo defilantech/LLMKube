@@ -240,6 +240,9 @@ func (p *Plan) validateMultiFile() error {
 	}
 	switch p.SourceKind {
 	case SourceKindHTTP, SourceKindHF, SourceKindS3:
+	case SourceKindLocal:
+		return fmt.Errorf("plan cannot stage files from a %q source; expected one of %q, %q or %q",
+			SourceKindLocal, SourceKindHTTP, SourceKindHF, SourceKindS3)
 	case "":
 		return fmt.Errorf("plan has no sourceKind; expected one of %q, %q or %q",
 			SourceKindHTTP, SourceKindHF, SourceKindS3)
@@ -330,6 +333,8 @@ func (p *Plan) validateVerifyPrefetch() error {
 	if len(p.Files) == 0 {
 		return errors.New("verify-prefetch needs at least one file to check")
 	}
+	// The staging path gates apply here too: a dot path or two spellings of
+	// one destination cannot describe a distinct set of staged files.
 	if err := p.validateFilePaths(false); err != nil {
 		return err
 	}

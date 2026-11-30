@@ -33,7 +33,8 @@ func isFUSEDir(string) (bool, bool) { return false, true }
 func accessWritable(dir string) error { return syscall.Access(dir, accessWrite) }
 
 // accessReadable reports whether path admits a read for this uid, the test the
-// generated shell makes with [ -r ].
+// generated shell makes with [ -r ]. It checks the real uid, so it is exact
+// because every rendered pod runs with real and effective ids equal.
 func accessReadable(path string) error { return syscall.Access(path, accessRead) }
 
 // accessExecutable reports whether path admits a search for this uid, the test

@@ -40,7 +40,7 @@ func (f *fetcher) verifyPVC() error {
 	}
 	if !readable(path) {
 		f.warn("ERROR: the pvc:// file %s is not readable by the init container user (uid %d); "+
-			"check its mode and ownership on the share", path, os.Getuid())
+			"check its mode and ownership on the share", path, os.Geteuid())
 		return errReported
 	}
 	actual, err := HashFile(path)
@@ -92,7 +92,8 @@ func (f *fetcher) verifyPrefetch() error {
 }
 
 // formatGroups lists the effective gid first, then the supplementary groups
-// without repeating it, the order id -G prints.
+// without repeating it. A container's real gid equals its effective gid, so
+// this is the order id -G prints for every pod the operator renders.
 func formatGroups(egid int, supplementary []int) []string {
 	seen := make(map[int]struct{}, len(supplementary)+1)
 	groups := make([]string, 0, len(supplementary)+1)
@@ -127,7 +128,7 @@ func (f *fetcher) verifyPrefetchedFile(root, rel, groups string) error {
 		f.warn("ERROR: PrefetchedFilesUnreadable - uid %d (groups: %s) cannot read %s on the "+
 			"cache claim; blocked at: %s. Model %s staged it there with its prefetch job; "+
 			"a re-stage does not change who can read it.",
-			os.Getuid(), groups, dest, describePath(blocked, fi), f.plan.ModelName)
+			os.Geteuid(), groups, dest, describePath(blocked, fi), f.plan.ModelName)
 		return errReported
 	}
 	f.warn("ERROR: PrefetchedFilesMissing - %s is not on the cache claim. Model %s was "+

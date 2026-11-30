@@ -868,7 +868,7 @@ func caseAnUnreadableArtifactNamesTheRunningUid(t *testing.T) {
 	if !strings.Contains(shell.stderr, "uid 101") {
 		t.Errorf("shell stderr = %q, want the init image's literal uid", shell.stderr)
 	}
-	want := fmt.Sprintf("uid %d", os.Getuid())
+	want := fmt.Sprintf("uid %d", os.Geteuid())
 	if !strings.Contains(jar.stderr, want) {
 		t.Errorf("go stderr = %q, want it to name %q", jar.stderr, want)
 	}

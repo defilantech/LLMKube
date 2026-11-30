@@ -147,8 +147,8 @@ func (f *fetcher) stageAllSerial(ctx context.Context, run *multiRun) error {
 
 // stageAllConcurrent runs stageOne in up to concurrency workers. Files start in
 // list order; the first failure stops new dispatches, the workers already
-// running finish and keep their partials for the next attempt, and the failed
-// workers' buffered stderr is printed again at the end, where the termination
+// running finish and keep their partials for the next attempt, and a failed
+// worker's buffered stderr is written once at the join, where the termination
 // message's tail and the transfer diagnosis find it.
 func (f *fetcher) stageAllConcurrent(ctx context.Context, run *multiRun) error {
 	if !run.fuseReader {

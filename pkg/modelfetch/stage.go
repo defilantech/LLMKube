@@ -567,9 +567,10 @@ func (f *fetcher) probe(
 	return res
 }
 
-// failureName is what a transfer error names: a single-file plan's source, so
-// a signed request URL and its endpoint never reach the termination message,
-// and the per-file target otherwise.
+// failureName is what an HTTP status failure names: a single-file plan's
+// source, so the signed request URL and its endpoint stay out of the
+// termination message, and the per-file target otherwise. A transport failure
+// still carries the request URL; the shell's curl prints only its own error.
 func (f *fetcher) failureName(target string) string {
 	if len(f.plan.Files) == 0 && f.plan.Source != "" {
 		return f.plan.Source
