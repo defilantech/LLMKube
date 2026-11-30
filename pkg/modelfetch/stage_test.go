@@ -240,8 +240,11 @@ func TestStage_PlanValidation(t *testing.T) {
 		want string
 	}{
 		{"unknown mode",
-			Plan{Mode: "verify-pvc", SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest},
+			Plan{Mode: "verify-oci", SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest},
 			"unsupported plan mode"},
+		{"verify-pvc without a digest",
+			Plan{Mode: ModeVerifyPVC, DestPath: dest},
+			"this downloader was built with SHA256 gates but MODEL_SHA256 is unset"},
 		{"missing source kind", Plan{Source: "http://x/m", DestPath: dest}, "has no sourceKind"},
 		{"unknown source kind", Plan{SourceKind: "ftp", Source: "http://x/m", DestPath: dest}, "unknown plan sourceKind"},
 		{"missing dest", Plan{SourceKind: SourceKindHTTP, Source: "http://x/m"}, "has no destPath"},

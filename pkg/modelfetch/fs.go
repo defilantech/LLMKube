@@ -23,8 +23,13 @@ import (
 	"path/filepath"
 )
 
-// accessWrite is W_OK, which syscall does not export on every platform.
-const accessWrite = 0x2
+// The access(2) permission bits, which syscall does not export on every
+// platform. R_OK, W_OK and X_OK are 4, 2 and 1.
+const (
+	accessExec  = 0x1
+	accessWrite = 0x2
+	accessRead  = 0x4
+)
 
 // lockFileName is the cache-wide lock the generated shell takes on fd 9. It
 // must not end in .tmp, which the resume sweeps own.
@@ -45,10 +50,25 @@ type CacheFS interface {
 	// LockDir takes the cache directory's download lock, calling onContended
 	// when another process holds it. The returned func releases it.
 	LockDir(dir string, onContended func()) (unlock func(), err error)
+	// Chown changes path's owner. cache-prep runs as root and needs it.
+	Chown(path string, uid, gid int) error
+	// Chmod changes path's mode. cache-prep needs it for its group grant.
+	Chmod(path string, mode os.FileMode) error
+	// Stat describes path, for cache-prep's mode and the prefetch walk.
+	Stat(path string) (os.FileInfo, error)
 }
 
 // OSCacheFS is the host filesystem.
 type OSCacheFS struct{}
+
+// Chown changes path's owner.
+func (OSCacheFS) Chown(path string, uid, gid int) error { return os.Chown(path, uid, gid) }
+
+// Chmod changes path's mode.
+func (OSCacheFS) Chmod(path string, mode os.FileMode) error { return os.Chmod(path, mode) }
+
+// Stat describes path.
+func (OSCacheFS) Stat(path string) (os.FileInfo, error) { return os.Stat(path) }
 
 // IsFUSE reports whether dir is on a FUSE filesystem.
 func (OSCacheFS) IsFUSE(dir string) (bool, bool) { return isFUSEDir(dir) }

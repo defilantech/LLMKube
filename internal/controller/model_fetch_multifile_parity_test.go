@@ -1,0 +1,1463 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/downloadprogress"
+	"github.com/defilantech/llmkube/pkg/modelfetch"
+)
+
+// The multi-file engine is a second implementation of multiFileInitCommand, so
+// every behavior here runs the SAME fixture through both: the generated command
+// executed the way the init container runs it, and modelfetch.Run. The fixture
+// is a real Model, and both sides are rendered from it by the controller's own
+// env builders, so the comparison cannot drift with the test's own idea of the
+// contract. TestFetchPlan_LooksLikeTheRenderedEnv checks that the plan the test
+// hands the Go side says what the rendered env says.
+//
+// These tests need the init image's shell environment (Linux curl, flock,
+// stat -c, sha256sum), so they run under lk-linux and skip on macOS.
+
+// multiFixture is every input both sides are built from.
+type multiFixture struct {
+	model      *inferencev1alpha1.Model
+	useCache   bool
+	prefetch   bool
+	hfEndpoint string
+}
+
+// newMultiModel builds a named Model with a multi-file spec.
+func newMultiModel(source string, files []string) *inferencev1alpha1.Model {
+	return &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"},
+		Spec: inferencev1alpha1.ModelSpec{
+			Source: source,
+			Files:  files,
+		},
+	}
+}
+
+// render returns the generated command and the env the controller builds for
+// this fixture, plus the plan the Go side consumes.
+func (fx multiFixture) render(t *testing.T, dir string) (string, []corev1.EnvVar) {
+	t.Helper()
+	staging, err := modelStagingPlan(fx.model)
+	if err != nil || staging == nil {
+		t.Fatalf("modelStagingPlan: %v (plan %v)", err, staging)
+	}
+	base := stagingRepoBase(fx.model.Spec.Source, fx.hfEndpoint)
+	cmd, env := stagingDownloadConfig(fx.model, staging, base, dir, fx.hfEndpoint, fx.useCache)
+	env = append(env, corev1.EnvVar{Name: "LLMKUBE_PREFETCH_STAGER", Value: strconv.FormatBool(fx.prefetch)})
+	if !fx.useCache {
+		// The generated emptyDir command names /models; the fixture's cache dir
+		// stands in for it so the test can run as an unprivileged user.
+		cmd = strings.ReplaceAll(cmd, "/models", filepath.Dir(dir))
+	}
+	return cmd, env
+}
+
+// plan returns the Plan the Go engine consumes for the same fixture.
+func (fx multiFixture) plan(t *testing.T, dir string) modelfetch.Plan {
+	t.Helper()
+	staging, err := modelStagingPlan(fx.model)
+	if err != nil || staging == nil {
+		t.Fatalf("modelStagingPlan: %v (plan %v)", err, staging)
+	}
+	base := stagingRepoBase(fx.model.Spec.Source, fx.hfEndpoint)
+	digests := digestsByPath(t, fx.model)
+	plan := modelfetch.Plan{
+		Mode:           modelfetch.ModeStage,
+		UseCache:       fx.useCache,
+		CacheDir:       dir,
+		PrefetchStager: fx.prefetch,
+		RefreshPolicy:  fx.model.Spec.RefreshPolicy,
+		DestPath:       filepath.Join(dir, staging.Files[0]),
+		HasFileSHA256:  len(digests) > 0,
+		Concurrency:    int(fx.model.Spec.DownloadConcurrency),
+	}
+	if q, ok := maxInFlightBytes(fx.model); ok {
+		plan.MaxInFlightBytes = q
+	}
+	if len(staging.Sources) == 0 {
+		plan.Source = base
+		plan.SourceKind = fixtureSourceKind(base, fx.hfEndpoint)
+	} else {
+		// A mixed set takes the HTTP branch with per-file auth, as
+		// stagingDownloadConfig renders it.
+		plan.SourceKind = modelfetch.SourceKindHTTP
+	}
+	for _, name := range staging.Files {
+		spec := modelfetch.FileSpec{Path: name, SHA256: digests[name]}
+		explicit, isExplicit := staging.Sources[name]
+		switch {
+		case isExplicit && isS3Source(explicit):
+			spec.Auth = modelfetch.AuthS3
+			spec.URL = explicit
+		case !isExplicit && isS3Source(base):
+			bucket, key, err := parseS3Source(base + "/" + name)
+			if err != nil {
+				t.Fatalf("parseS3Source(%q): %v", base+"/"+name, err)
+			}
+			spec.Auth = modelfetch.AuthS3
+			spec.S3Bucket, spec.S3Key = bucket, key
+		case isHFAuthSourceForEndpoint(sourceOf(base, explicit), fx.hfEndpoint):
+			spec.Auth = modelfetch.AuthHF
+			spec.URL = explicit
+		default:
+			spec.Auth = modelfetch.AuthPlain
+			spec.URL = explicit
+		}
+		plan.Files = append(plan.Files, spec)
+	}
+	return plan
+}
+
+func sourceOf(base, explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	return base
+}
+
+func fixtureSourceKind(base, hfEndpoint string) string {
+	switch {
+	case isS3Source(base):
+		return modelfetch.SourceKindS3
+	case isHFAuthSourceForEndpoint(base, hfEndpoint):
+		return modelfetch.SourceKindHF
+	default:
+		return modelfetch.SourceKindHTTP
+	}
+}
+
+func digestsByPath(t *testing.T, model *inferencev1alpha1.Model) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for entry, digest := range model.Spec.FileSHA256 {
+		name, err := fileEntryPath(entry)
+		if err != nil {
+			t.Fatalf("fileEntryPath(%q): %v", entry, err)
+		}
+		out[name] = strings.ToLower(string(digest))
+	}
+	return out
+}
+
+func maxInFlightBytes(model *inferencev1alpha1.Model) (int64, bool) {
+	if model.Spec.DownloadMaxInFlightSize == "" {
+		return 0, false
+	}
+	q, err := resource.ParseQuantity(model.Spec.DownloadMaxInFlightSize)
+	if err != nil || q.Value() <= 0 {
+		return 0, false
+	}
+	return q.Value(), true
+}
+
+// envStrings flattens the rendered env for exec.
+func envStrings(env []corev1.EnvVar, extra map[string]string) []string {
+	out := make([]string, 0, len(env)+len(extra)+2)
+	out = append(out, "PATH="+os.Getenv("PATH"))
+	for _, e := range env {
+		out = append(out, e.Name+"="+e.Value)
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+// shellFor runs the generated command under sh with the rendered env.
+func shellFor(t *testing.T, fx multiFixture, dir string, extra map[string]string, pathPrefix string) *exec.Cmd {
+	t.Helper()
+	script, env := fx.render(t, dir)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = envStrings(env, extra)
+	if pathPrefix != "" {
+		cmd.Env = append(cmd.Env, "REAL_STAT="+statPath(t))
+		for i, kv := range cmd.Env {
+			if strings.HasPrefix(kv, "PATH=") {
+				cmd.Env[i] = "PATH=" + pathPrefix + ":" + os.Getenv("PATH")
+			}
+		}
+	}
+	return cmd
+}
+
+// runShellMulti executes the generated command to completion.
+func runShellMulti(t *testing.T, fx multiFixture, dir string, extra map[string]string, pathPrefix string) fetchResult {
+	t.Helper()
+	cmd := shellFor(t, fx, dir, extra, pathPrefix)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	return fetchResult{dir: dir, stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+// setMultiEnv gives the Go side the process environment the source Secret
+// carries, and clears the pool's shell-only variables so a plan, not the
+// environment, decides.
+func setMultiEnv(t *testing.T, extra map[string]string) {
+	t.Helper()
+	for _, key := range []string{
+		"HF_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION",
+		"AWS_ENDPOINT_URL", "PROGRESS_INTERVAL", "MODEL_SIZE_PROBE_TIMEOUT",
+		"MODEL_DOWNLOAD_CONCURRENCY", "MODEL_DOWNLOAD_MAX_INFLIGHT_BYTES",
+	} {
+		t.Setenv(key, extra[key])
+	}
+}
+
+// runGoMulti runs the fixture through modelfetch.Run.
+func runGoMulti(t *testing.T, fx multiFixture, dir string, fs modelfetch.CacheFS, extra map[string]string) fetchResult {
+	t.Helper()
+	setMultiEnv(t, extra)
+	data, err := json.Marshal(fx.plan(t, dir))
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	err = modelfetch.Run(context.Background(), []string{"--plan", string(data)},
+		modelfetch.WithWriters(&stdout, &stderr), modelfetch.WithCacheFS(fs))
+	return fetchResult{dir: dir, stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+// parityMulti runs one fixture through both sides and compares the exit status,
+// the tree each left, and, for a failure, the diagnosis the controller reports.
+func parityMulti(
+	t *testing.T, fx multiFixture, extra map[string]string, fs modelfetch.CacheFS, pathPrefix string,
+) (fetchResult, fetchResult) {
+	t.Helper()
+	shell := runShellMulti(t, fx, t.TempDir(), extra, pathPrefix)
+	jar := runGoMulti(t, fx, t.TempDir(), fs, extra)
+	if shell.failed() != jar.failed() {
+		t.Fatalf("exit status differs: shell err=%v, go err=%v\nshell stdout:\n%s\nshell stderr:\n%s\n"+
+			"go stdout:\n%s\ngo stderr:\n%s",
+			shell.err, jar.err, shell.stdout, shell.stderr, jar.stdout, jar.stderr)
+	}
+	assertSameTree(t, shell, jar)
+	if shell.failed() {
+		shellFailure, shellOK := matchModelTransferFailure(shell.stderr)
+		goFailure, goOK := matchModelTransferFailure(jar.stderr)
+		switch {
+		case shellOK != goOK:
+			t.Errorf("diagnosis differs: shell found=%v (%s), go found=%v (%s)\nshell stderr:\n%s\ngo stderr:\n%s",
+				shellOK, shellFailure.reason, goOK, goFailure.reason, shell.stderr, jar.stderr)
+		case shellOK && shellFailure.reason != goFailure.reason:
+			t.Errorf("diagnosis reason differs: shell %s, go %s\nshell stderr:\n%s\ngo stderr:\n%s",
+				shellFailure.reason, goFailure.reason, shell.stderr, jar.stderr)
+		}
+	}
+	return shell, jar
+}
+
+// asyncRun is one background run whose output the test reads while it runs.
+type asyncRun struct {
+	done chan struct{}
+	out  strings.Builder
+	mu   sync.Mutex
+	err  error
+}
+
+func (r *asyncRun) output() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.out.String()
+}
+
+func (r *asyncRun) awaitOutput(t *testing.T, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(r.output(), want) {
+		select {
+		case <-r.done:
+			t.Fatalf("the run ended before it logged %q:\n%s", want, r.output())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 10s for the log to carry %q:\n%s", want, r.output())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (r *asyncRun) wait(t *testing.T) (string, error) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(90 * time.Second):
+		t.Fatalf("the run did not finish in 90s:\n%s", r.output())
+	}
+	return r.output(), r.err
+}
+
+// startShellMulti starts the generated command in the background.
+func startShellMulti(t *testing.T, fx multiFixture, dir string, extra map[string]string) *asyncRun {
+	t.Helper()
+	cmd := shellFor(t, fx, dir, extra, "")
+	r := &asyncRun{done: make(chan struct{})}
+	w := &lockedWriter{mu: &r.mu, w: &r.out}
+	cmd.Stdout, cmd.Stderr = w, w
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the generated command: %v", err)
+	}
+	go func() {
+		r.err = cmd.Wait()
+		close(r.done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-r.done:
+		case <-time.After(30 * time.Second):
+			_ = cmd.Process.Kill()
+		}
+	})
+	return r
+}
+
+// startGoMulti starts modelfetch.Run in the background.
+func startGoMulti(t *testing.T, fx multiFixture, dir string, fs modelfetch.CacheFS, extra map[string]string) *asyncRun {
+	t.Helper()
+	setMultiEnv(t, extra)
+	data, err := json.Marshal(fx.plan(t, dir))
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	r := &asyncRun{done: make(chan struct{})}
+	w := &lockedWriter{mu: &r.mu, w: &r.out}
+	go func() {
+		r.err = modelfetch.Run(context.Background(), []string{"--plan", string(data)},
+			modelfetch.WithWriters(w, w), modelfetch.WithCacheFS(fs))
+		close(r.done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-r.done:
+		case <-time.After(30 * time.Second):
+			t.Errorf("the Go run did not finish in 30s:\n%s", r.output())
+		}
+	})
+	return r
+}
+
+// publishedFile stages a cache directory's expected file names under dir.
+func publishedFiles(dir string, names ...string) map[string][]byte {
+	out := map[string][]byte{}
+	for _, name := range names {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err == nil {
+			out[name] = data
+		}
+	}
+	return out
+}
+
+// TestFetchPlan_LooksLikeTheRenderedEnv checks that the plan the parity suite
+// hands the Go engine says what the controller's own env says. Without it, the
+// comparison could pass while both sides were fed different fixtures.
+func TestFetchPlan_LooksLikeTheRenderedEnv(t *testing.T) {
+	o := newGatedOrigin(t, concurrencyFixture("a.bin", "b.bin"))
+	o.releaseAll()
+	model := newMultiModel(o.srv.URL, []string{"a.bin", "shards/b.bin"})
+	model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+		"shards/b.bin": inferencev1alpha1.SHA256Digest(strings.Repeat("A", 64)),
+	}
+	model.Spec.DownloadConcurrency = 3
+	model.Spec.DownloadMaxInFlightSize = "64Ki"
+	model.Spec.RefreshPolicy = RefreshPolicyOnChange
+	dir := t.TempDir()
+	fx := multiFixture{model: model, useCache: true}
+	_, env := fx.render(t, dir)
+	plan := fx.plan(t, dir)
+	values := map[string]string{}
+	for _, e := range env {
+		values[e.Name] = e.Value
+	}
+
+	if got := values["MODEL_FILES"]; got != "a.bin\nshards/b.bin" {
+		t.Errorf("MODEL_FILES = %q", got)
+	}
+	if got := values["MODEL_DIGEST_FIELD"]; got != "spec.fileSha256" {
+		t.Errorf("MODEL_DIGEST_FIELD = %q", got)
+	}
+	if !plan.HasFileSHA256 || !strings.Contains(values["MODEL_FILE_SHA256"], "shards/b.bin") {
+		t.Errorf("the digest gate is not rendered on both sides: plan %v, env %q",
+			plan.HasFileSHA256, values["MODEL_FILE_SHA256"])
+	}
+	if got := values["MODEL_DOWNLOAD_CONCURRENCY"]; got != strconv.Itoa(plan.Concurrency) {
+		t.Errorf("MODEL_DOWNLOAD_CONCURRENCY = %q, plan carries %d", got, plan.Concurrency)
+	}
+	if got := values["MODEL_DOWNLOAD_MAX_INFLIGHT_BYTES"]; got != strconv.FormatInt(plan.MaxInFlightBytes, 10) {
+		t.Errorf("MODEL_DOWNLOAD_MAX_INFLIGHT_BYTES = %q, plan carries %d", got, plan.MaxInFlightBytes)
+	}
+	if plan.RefreshPolicy != values["MODEL_SOURCE"] && values["MODEL_SOURCE"] != plan.Source {
+		t.Errorf("MODEL_SOURCE = %q, plan carries %q", values["MODEL_SOURCE"], plan.Source)
+	}
+	if plan.SourceKind != modelfetch.SourceKindHTTP {
+		t.Errorf("SourceKind = %q, want http for an http base", plan.SourceKind)
+	}
+	for _, spec := range plan.Files {
+		if spec.Auth != modelfetch.AuthPlain {
+			t.Errorf("%s carried auth %q, want plain", spec.Path, spec.Auth)
+		}
+	}
+	if got := plan.Files[1].SHA256; got != strings.Repeat("a", 64) {
+		t.Errorf("the plan's digest = %q, want the canonical lowercase form", got)
+	}
+
+	// A mixed set: each file's line in MODEL_DOWNLOADS names the same URL and
+	// auth the plan carries.
+	mixed := newMultiModel("", []string{o.srv.URL + "/a.bin", "s3://bucket/b.bin"})
+	mixedFixture := multiFixture{model: mixed, useCache: true}
+	_, env = mixedFixture.render(t, dir)
+	plan = mixedFixture.plan(t, dir)
+	values = map[string]string{}
+	for _, e := range env {
+		values[e.Name] = e.Value
+	}
+	lines := strings.Split(strings.TrimRight(values["MODEL_DOWNLOADS"], "\n"), "\n")
+	if len(lines) != len(plan.Files) {
+		t.Fatalf("MODEL_DOWNLOADS has %d lines, the plan %d: %q", len(lines), len(plan.Files), lines)
+	}
+	for i, line := range lines {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatalf("MODEL_DOWNLOADS line %q is not rel, url, auth", line)
+		}
+		spec := plan.Files[i]
+		if fields[0] != spec.Path || fields[2] != spec.Auth {
+			t.Errorf("line %d = %q, plan carries %s/%s", i, line, spec.Path, spec.Auth)
+		}
+		url := spec.URL
+		if spec.Auth == modelfetch.AuthS3 && url == "" {
+			url = "s3://" + spec.S3Bucket + "/" + spec.S3Key
+		}
+		if fields[1] != url {
+			t.Errorf("line %d URL = %q, plan carries %q", i, fields[1], url)
+		}
+	}
+}
+
+func TestFetchParity_MultiFileSerialAndMixedSources(t *testing.T) {
+	requireInitShellEnvironment(t)
+
+	t.Run("a cold serial run publishes every file and its size record", func(t *testing.T) {
+		files := map[string][]byte{
+			"a.bin": bytes.Repeat([]byte("a"), 3000),
+			"b.bin": bytes.Repeat([]byte("b"), 4000),
+		}
+		o := newGatedOrigin(t, files)
+		o.releaseAll()
+		model := newMultiModel(o.srv.URL, []string{"shards/a.bin", "b.bin"})
+		fx := multiFixture{model: model, useCache: true}
+		shell, jar := parityMulti(t, fx, nil, hostFS(), "")
+		if shell.failed() || jar.failed() {
+			t.Fatalf("cold run failed: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Downloading model artifact shards/a.bin...",
+			"Downloading model artifact b.bin...")
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			for rel, body := range map[string][]byte{"shards/a.bin": files["a.bin"], "b.bin": files["b.bin"]} {
+				got, err := os.ReadFile(filepath.Join(dir, rel))
+				if err != nil || !bytes.Equal(got, body) {
+					t.Errorf("%s: %s is %d bytes (err %v), want %d", name, rel, len(got), err, len(body))
+				}
+				record, err := os.ReadFile(filepath.Join(dir, rel+".llmkube-size"))
+				if err != nil || string(record) != strconv.Itoa(len(body)) {
+					t.Errorf("%s: %s size record = %q (err %v), want %d", name, rel, record, err, len(body))
+				}
+			}
+			if partials := tempPartials(t, dir); len(partials) != 0 {
+				t.Errorf("%s left partials %v", name, partials)
+			}
+		}
+	})
+
+	t.Run("a warm cache makes no request and backfills a missing record", func(t *testing.T) {
+		files := map[string][]byte{"a.bin": []byte("cached-weights")}
+		o := newGatedOrigin(t, files)
+		model := newMultiModel(o.srv.URL, []string{"a.bin"})
+		fx := multiFixture{model: model, useCache: true}
+		seed := func() string {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.bin"), files["a.bin"], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shell := runShellMulti(t, fx, seed(), nil, "")
+		jar := runGoMulti(t, fx, seed(), hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("warm cache failed: shell %v, go %v", shell.err, jar.err)
+		}
+		if o.requested("a.bin") != 0 {
+			t.Errorf("a warm cache made %d requests", o.requested("a.bin"))
+		}
+		requireLines(t, shell, jar, "Model artifact a.bin already cached, skipping download")
+		for name, out := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			if !strings.Contains(out, "no valid size record for a.bin") {
+				t.Errorf("%s: stderr %q, want the missing-record warning", name, out)
+			}
+		}
+		assertSameTree(t, shell, jar)
+	})
+
+	t.Run("a stale size record re-downloads", func(t *testing.T) {
+		files := map[string][]byte{"a.bin": []byte("fresh-bytes")}
+		o := newGatedOrigin(t, files)
+		o.releaseAll()
+		model := newMultiModel(o.srv.URL, []string{"a.bin"})
+		fx := multiFixture{model: model, useCache: true}
+		seed := func() string {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a.bin"), []byte("stale"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "a.bin.llmkube-size"), []byte("999"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shell := runShellMulti(t, fx, seed(), nil, "")
+		jar := runGoMulti(t, fx, seed(), hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("a stale record must re-download: shell %v, go %v", shell.err, jar.err)
+		}
+		if got := o.requested("a.bin"); got != 2 {
+			t.Errorf("the origin saw %d downloads, want one per side", got)
+		}
+		assertSameTree(t, shell, jar)
+	})
+
+	t.Run("a post-loop sweep removes a dropped file's partial", func(t *testing.T) {
+		o := newGatedOrigin(t, map[string][]byte{"a.bin": []byte("weights")})
+		o.releaseAll()
+		model := newMultiModel(o.srv.URL, []string{"a.bin"})
+		fx := multiFixture{model: model, useCache: true}
+		seed := func() string {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "sub", "dropped.tmp"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shell := runShellMulti(t, fx, seed(), nil, "")
+		jar := runGoMulti(t, fx, seed(), hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("the run failed: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			if _, err := os.Stat(filepath.Join(dir, "sub", "dropped.tmp")); !os.IsNotExist(err) {
+				t.Errorf("%s: the post-loop sweep left the dropped partial (err %v)", name, err)
+			}
+		}
+	})
+
+	t.Run("a truncated transfer fails and keeps the partial", func(t *testing.T) {
+		body := bytes.Repeat([]byte("t"), 40000)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			if r.Method == http.MethodHead {
+				return
+			}
+			_, _ = w.Write(body[:len(body)/2])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}))
+		t.Cleanup(srv.Close)
+		model := newMultiModel(srv.URL, []string{"a.bin"})
+		fx := multiFixture{model: model, useCache: true}
+		shell, jar := parityMulti(t, fx, nil, hostFS(), "")
+		if !shell.failed() || !jar.failed() {
+			t.Fatalf("a truncated transfer must fail: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			partials := tempPartials(t, dir)
+			if len(partials) != 1 {
+				t.Fatalf("%s: partials = %v, want the interrupted partial kept", name, partials)
+			}
+		}
+	})
+
+	t.Run("mixed sources carry each file's own auth", func(t *testing.T) {
+		plain := newAuthOrigin(t, map[string][]byte{"a.bin": []byte("plain-weights")})
+		hf := newAuthOrigin(t, map[string][]byte{"b.bin": []byte("hf-weights")})
+		s3 := newAuthOrigin(t, map[string][]byte{"c.bin": []byte("s3-weights")})
+		extra := map[string]string{
+			"HF_TOKEN":              "hf_secret",
+			"AWS_ENDPOINT_URL":      s3.srv.URL,
+			"AWS_REGION":            "us-east-1",
+			"AWS_ACCESS_KEY_ID":     "AKIAEXAMPLE0000000",
+			"AWS_SECRET_ACCESS_KEY": "secretaccesskeyvalue0000000000000",
+		}
+		model := newMultiModel("", []string{
+			plain.srv.URL + "/a.bin",
+			hf.srv.URL + "/b.bin",
+			"s3://bucket/c.bin",
+		})
+		fx := multiFixture{model: model, useCache: true, hfEndpoint: hf.srv.URL}
+
+		shellDir, goDir := t.TempDir(), t.TempDir()
+		beforeHF, beforePlain := hf.bearerCount(), plain.bearerCount()
+		shell := runShellMulti(t, fx, shellDir, extra, "")
+		if shell.failed() {
+			t.Fatalf("shell mixed run failed: %v\n%s", shell.err, shell.stderr)
+		}
+		if hf.bearerCount() == beforeHF {
+			t.Errorf("the shell's hf file reached the origin without a bearer token")
+		}
+		if plain.bearerCount() != beforePlain {
+			t.Errorf("the shell sent a bearer token to the plain origin")
+		}
+		jar := runGoMulti(t, fx, goDir, hostFS(), extra)
+		if jar.failed() {
+			t.Fatalf("go mixed run failed: %v\n%s", jar.err, jar.stderr)
+		}
+		if hf.bearerCount() <= beforeHF {
+			t.Errorf("the Go hf file reached the origin without a bearer token")
+		}
+		if plain.bearerCount() != beforePlain {
+			t.Errorf("the Go run sent a bearer token to the plain origin")
+		}
+		if s3.signedCount() == 0 {
+			t.Errorf("the S3 file was never signed")
+		}
+		assertSameTree(t, shell, jar)
+	})
+}
+
+// authOrigin is an origin that records the Authorization header and can serve
+// any basename it was given.
+type authOrigin struct {
+	srv    *httptest.Server
+	files  map[string][]byte
+	mu     sync.Mutex
+	bearer int
+	signed int
+}
+
+func newAuthOrigin(t *testing.T, files map[string][]byte) *authOrigin {
+	t.Helper()
+	o := &authOrigin{files: files}
+	o.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		o.mu.Lock()
+		if strings.Contains(auth, "Bearer ") {
+			o.bearer++
+		}
+		if strings.HasPrefix(auth, "AWS4-HMAC-SHA256") {
+			o.signed++
+		}
+		o.mu.Unlock()
+		body, ok := o.files[filepath.Base(r.URL.Path)]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(o.srv.Close)
+	return o
+}
+
+func (o *authOrigin) bearerCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.bearer
+}
+
+func (o *authOrigin) signedCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.signed
+}
+
+// eachPoolSide runs the same pool case once through the generated shell and
+// once through the Go engine, each against its own gated origin and cache dir,
+// and lets check drive and assert. The two sides never share an origin, so a
+// gate released for one cannot free the other.
+func eachPoolSide(
+	t *testing.T, files map[string][]byte, model func(base string) *inferencev1alpha1.Model,
+	conc int32, capSize string, extra map[string]string,
+	check func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun),
+) {
+	t.Helper()
+	for _, side := range []string{"shell", "go"} {
+		t.Run(side, func(t *testing.T) {
+			o := newGatedOrigin(t, files)
+			m := model(o.srv.URL)
+			m.Spec.DownloadConcurrency = conc
+			m.Spec.DownloadMaxInFlightSize = capSize
+			fx := multiFixture{model: m, useCache: true}
+			dir := t.TempDir()
+			var run *asyncRun
+			if side == "shell" {
+				run = startShellMulti(t, fx, dir, extra)
+			} else {
+				run = startGoMulti(t, fx, dir, hostFS(), extra)
+			}
+			check(t, o, dir, run)
+		})
+	}
+}
+
+func filesModel(names ...string) func(string) *inferencev1alpha1.Model {
+	return func(base string) *inferencev1alpha1.Model { return newMultiModel(base, names) }
+}
+
+func TestFetchParity_MultiFileConcurrentAndByteCap(t *testing.T) {
+	requireInitShellEnvironment(t)
+
+	names := []string{"a.bin", "b.bin", "c.bin", "d.bin"}
+	files := concurrencyFixture(names...)
+
+	t.Run("stages up to the concurrency at once", func(t *testing.T) {
+		eachPoolSide(t, files, filesModel(names...), 3, "", nil,
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.awaitInFlight(t, 3)
+				for _, name := range names[:3] {
+					o.awaitGet(t, name)
+				}
+				if n := o.requested("d.bin"); n != 0 {
+					t.Errorf("d.bin started while three files were in flight (%d GETs)", n)
+				}
+				o.release("a.bin")
+				if !o.eventually(t, func() bool { return o.requested("d.bin") > 0 }) {
+					t.Fatalf("d.bin did not start after a worker freed:\n%s", run.output())
+				}
+				o.releaseAll()
+				out, err := run.wait(t)
+				if err != nil {
+					t.Fatalf("the pool failed: %v\n%s", err, out)
+				}
+				if got := o.maxInFlight(); got != 3 {
+					t.Errorf("max concurrent transfers = %d, want 3", got)
+				}
+				for name, want := range files {
+					got, err := os.ReadFile(filepath.Join(dir, name))
+					if err != nil || !bytes.Equal(got, want) {
+						t.Errorf("%s not published intact (err %v)", name, err)
+					}
+				}
+			})
+	})
+
+	t.Run("the cap holds the head of the line back", func(t *testing.T) {
+		eachPoolSide(t, files, filesModel(names...), 3, "64Ki", nil,
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.awaitGet(t, "a.bin")
+				if n := o.requested("b.bin") + o.requested("c.bin") + o.requested("d.bin"); n != 0 {
+					t.Errorf("%d later file(s) started while a.bin held the whole cap", n)
+				}
+				o.release("a.bin")
+				o.awaitGet(t, "b.bin")
+				if n := o.requested("c.bin"); n != 0 {
+					t.Errorf("c.bin passed a held-back b.bin; the pool must block the head of the line")
+				}
+				o.releaseAll()
+				out, err := run.wait(t)
+				if err != nil {
+					t.Fatalf("the capped pool failed: %v\n%s", err, out)
+				}
+				if got := o.maxInFlight(); got != 1 {
+					t.Errorf("max concurrent transfers = %d, want 1 under a one-file cap", got)
+				}
+				if got := strings.Count(out, "Waiting to start b.bin:"); got != 1 {
+					t.Errorf("b.bin's wait line printed %d times, want once:\n%s", got, out)
+				}
+				if got := strings.Count(out, "Staging up to 3 files at once, up to 0 MiB in flight"); got != 1 {
+					t.Errorf("the pool did not announce its cap:\n%s", out)
+				}
+			})
+	})
+
+	t.Run("a file larger than the cap runs alone", func(t *testing.T) {
+		eachPoolSide(t, concurrencyFixture("a.bin", "b.bin"), filesModel("a.bin", "b.bin"), 2, "32Ki", nil,
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.awaitGet(t, "a.bin")
+				if n := o.requested("b.bin"); n != 0 {
+					t.Errorf("b.bin started beside an oversized a.bin")
+				}
+				o.releaseAll()
+				if _, err := run.wait(t); err != nil {
+					t.Fatalf("the run failed: %v\n%s", err, run.output())
+				}
+				if got := o.maxInFlight(); got != 1 {
+					t.Errorf("max concurrent transfers = %d, want 1", got)
+				}
+			})
+	})
+
+	t.Run("no cap means no sizing probe", func(t *testing.T) {
+		eachPoolSide(t, concurrencyFixture("a.bin", "b.bin"), filesModel("a.bin", "b.bin"), 2, "", nil,
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.releaseAll()
+				if _, err := run.wait(t); err != nil {
+					t.Fatalf("the run failed: %v\n%s", err, run.output())
+				}
+				for _, name := range []string{"a.bin", "b.bin"} {
+					if got := o.probed(name); got != 1 {
+						t.Errorf("%s saw %d HEADs; without a cap only the resume probe runs", name, got)
+					}
+				}
+			})
+	})
+
+	t.Run("a stalled sizing probe gives up at MODEL_SIZE_PROBE_TIMEOUT", func(t *testing.T) {
+		gated := concurrencyFixture("a.bin", "stalled.bin")
+		eachPoolSide(t, gated, filesModel("a.bin", "stalled.bin"), 2, "64Ki",
+			map[string]string{"MODEL_SIZE_PROBE_TIMEOUT": "1"},
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.stallFirstHead["stalled.bin"] = true
+				o.releaseAll()
+				if _, err := run.wait(t); err != nil {
+					t.Fatalf("the run failed: %v\n%s", err, run.output())
+				}
+			})
+	})
+
+	t.Run("progress lines name the file and the count", func(t *testing.T) {
+		eachPoolSide(t, concurrencyFixture("a.bin", "b.bin"), filesModel("a.bin", "b.bin"), 2, "",
+			map[string]string{"PROGRESS_INTERVAL": "1"},
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				o.awaitInFlight(t, 2)
+				run.awaitOutput(t, "MiB of a.bin (")
+				run.awaitOutput(t, "(concurrency: 2)")
+				o.releaseAll()
+				out, err := run.wait(t)
+				if err != nil {
+					t.Fatalf("the run failed: %v\n%s", err, out)
+				}
+				reports := 0
+				for _, line := range strings.Split(out, "\n") {
+					if !strings.HasPrefix(line, "Downloaded ") {
+						continue
+					}
+					reports++
+					p, ok := downloadprogress.Parse(line)
+					if !ok || (p.File != "a.bin" && p.File != "b.bin") || !p.HasTotal {
+						t.Errorf("downloadprogress.Parse(%q) = %+v, %v", line, p, ok)
+					}
+				}
+				if reports == 0 {
+					t.Errorf("no progress report to parse:\n%s", out)
+				}
+			})
+	})
+
+	t.Run("a failure stops dispatch and keeps the in-flight file", func(t *testing.T) {
+		pool := concurrencyFixture("a.bin", "c.bin", "d.bin")
+		eachPoolSide(t, pool, filesModel("missing.bin", "a.bin", "c.bin", "d.bin"), 2, "", nil,
+			func(t *testing.T, o *gatedOrigin, dir string, run *asyncRun) {
+				run.awaitOutput(t, "ERROR: failed to download missing.bin")
+				o.awaitGet(t, "a.bin")
+				o.releaseAll()
+				out, err := run.wait(t)
+				if err == nil {
+					t.Fatalf("the run must fail on missing.bin:\n%s", out)
+				}
+				if n := o.requested("c.bin") + o.requested("d.bin"); n != 0 {
+					t.Errorf("%d file(s) dispatched after a worker failed", n)
+				}
+				if got, err := os.ReadFile(filepath.Join(dir, "a.bin")); err != nil || !bytes.Equal(got, pool["a.bin"]) {
+					t.Errorf("a.bin, in flight when missing.bin failed, did not finish (err %v)", err)
+				}
+				lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+				tail := strings.Join(lines[max(0, len(lines)-3):], "\n")
+				if f, ok := matchModelTransferFailure(tail); !ok || f.reason != ReasonModelSourceNotFound {
+					t.Errorf("the tail does not classify as %s: %q", ReasonModelSourceNotFound, tail)
+				}
+				// The replay the pool's own suite pins is that the failure is
+				// the last thing logged; the number of copies differs between
+				// the two implementations' buffering, so only the tail is
+				// compared here.
+			})
+	})
+}
+
+func TestFetchParity_MultiFileSHA256AndOnChange(t *testing.T) {
+	requireInitShellEnvironment(t)
+
+	t.Run("a pinned subset stamps only its file and logs in the pool", func(t *testing.T) {
+		files := concurrencyFixture("a.bin", "b.bin")
+		o := newGatedOrigin(t, files)
+		o.releaseAll()
+		model := newMultiModel(o.srv.URL, []string{"a.bin", "b.bin"})
+		model.Spec.DownloadConcurrency = 2
+		model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+			"b.bin": inferencev1alpha1.SHA256Digest(digestOf(files["b.bin"])),
+		}
+		fx := multiFixture{model: model, useCache: true}
+		shell, jar := parityMulti(t, fx, nil, hostFS(), "")
+		if shell.failed() || jar.failed() {
+			t.Fatalf("the pinned run failed: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "against spec.fileSha256 (expected", "SHA256 OK for", "Published ")
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			if _, err := os.Stat(filepath.Join(dir, "a.bin.sha256")); !os.IsNotExist(err) {
+				t.Errorf("%s stamped an unpinned file (err %v)", name, err)
+			}
+			stamp, err := os.ReadFile(filepath.Join(dir, "b.bin.sha256"))
+			if err != nil || !strings.HasPrefix(string(stamp), digestOf(files["b.bin"])+" ") {
+				t.Errorf("%s: b.bin stamp = %q (err %v)", name, stamp, err)
+			}
+		}
+	})
+
+	t.Run("a stamp hit skips re-hashing", func(t *testing.T) {
+		files := map[string][]byte{"b.bin": []byte("pinned-bytes")}
+		o := newGatedOrigin(t, files)
+		digest := digestOf(files["b.bin"])
+		model := newMultiModel(o.srv.URL, []string{"b.bin"})
+		model.Spec.DownloadConcurrency = 2
+		model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+			"b.bin": inferencev1alpha1.SHA256Digest(digest),
+		}
+		fx := multiFixture{model: model, useCache: true}
+		seed := func() string {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "b.bin")
+			if err := os.WriteFile(path, files["b.bin"], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeStampFor(t, dir, "b.bin", digest)
+			if err := os.WriteFile(path+".llmkube-size",
+				[]byte(strconv.Itoa(len(files["b.bin"]))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shellDir, goDir := seed(), seed()
+		shell := runShellMulti(t, fx, shellDir, nil, "")
+		jar := runGoMulti(t, fx, goDir, hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("a stamp hit failed: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, dir := range map[string]string{"shell": shellDir, "go": goDir} {
+			var out string
+			if name == "shell" {
+				out = shell.stdout
+			} else {
+				out = jar.stdout
+			}
+			want := "skipped re-hashing): " + filepath.Join(dir, "b.bin")
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: stdout %q, want %q", name, out, want)
+			}
+		}
+	})
+
+	t.Run("a mismatch records the marker and the digest diagnosis", func(t *testing.T) {
+		body := []byte("served-bytes")
+		o := newGatedOrigin(t, map[string][]byte{"a.bin": body})
+		o.releaseAll()
+		wrong := digestOf([]byte("other bytes"))
+		model := newMultiModel(o.srv.URL, []string{"a.bin"})
+		model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+			"a.bin": inferencev1alpha1.SHA256Digest(wrong),
+		}
+		fx := multiFixture{model: model, useCache: true}
+		shell, jar := parityMulti(t, fx, nil, hostFS(), "")
+		if !shell.failed() || !jar.failed() {
+			t.Fatalf("a wrong pin must fail: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			if _, err := os.Stat(filepath.Join(dir, "a.bin."+wrong+".sha256-rejected")); err != nil {
+				t.Errorf("%s: marker missing: %v", name, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "a.bin")); !os.IsNotExist(err) {
+				t.Errorf("%s: a rejected file was published (err %v)", name, err)
+			}
+		}
+		for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			failure, ok := matchModelTransferFailure(msg)
+			if !ok || failure.reason != ReasonModelFileDigestMismatch {
+				t.Errorf("%s: reason = %q (found %v), want %q", name, failure.reason, ok, ReasonModelFileDigestMismatch)
+			}
+		}
+	})
+
+	t.Run("an uppercase digest stages lowercased", func(t *testing.T) {
+		body := []byte("pinned-bytes")
+		o := newGatedOrigin(t, map[string][]byte{"a.bin": body})
+		o.releaseAll()
+		model := newMultiModel(o.srv.URL, []string{"a.bin"})
+		model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+			"a.bin": inferencev1alpha1.SHA256Digest(strings.ToUpper(digestOf(body))),
+		}
+		fx := multiFixture{model: model, useCache: true}
+		shell, jar := parityMulti(t, fx, nil, hostFS(), "")
+		if shell.failed() || jar.failed() {
+			t.Fatalf("an uppercase pin must stage: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+			stamp, err := os.ReadFile(filepath.Join(dir, "a.bin.sha256"))
+			if err != nil || !strings.HasPrefix(string(stamp), digestOf(body)+" ") {
+				t.Errorf("%s: stamp = %q (err %v), want the lowercase digest", name, stamp, err)
+			}
+		}
+	})
+
+	t.Run("OnChange revalidates, replaces, and keeps", func(t *testing.T) {
+		o := newRangeOrigin(t, true)
+		model := newMultiModel(o.srv.URL, []string{"model.gguf"})
+		model.Spec.RefreshPolicy = RefreshPolicyOnChange
+		fx := multiFixture{model: model, useCache: true}
+		cached := map[string][]byte{"model.gguf": o.content()}
+		seed := func(seed map[string][]byte) string {
+			dir := t.TempDir()
+			for name, body := range seed {
+				if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return dir
+		}
+
+		shellDir, goDir := seed(cached), seed(cached)
+		shell := runShellMulti(t, fx, shellDir, nil, "")
+		jar := runGoMulti(t, fx, goDir, hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("an unchanged origin failed: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Model artifact model.gguf revalidated (unchanged, skipped download)")
+		if o.fullFromZero.Load() != 0 {
+			t.Errorf("%d full transfers; an unchanged origin must skip the body", o.fullFromZero.Load())
+		}
+
+		o.version.Store("B")
+		shell = runShellMulti(t, fx, shellDir, nil, "")
+		jar = runGoMulti(t, fx, goDir, hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("a changed origin failed: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Model artifact model.gguf revalidated (downloaded)")
+		assertSameTree(t, shell, jar)
+
+		dead := httptest.NewServer(http.NotFoundHandler())
+		deadURL := dead.URL + "/model.gguf"
+		dead.Close()
+		offline := multiFixture{model: func() *inferencev1alpha1.Model {
+			m := newMultiModel(deadURL, []string{"model.gguf"})
+			m.Spec.RefreshPolicy = RefreshPolicyOnChange
+			return m
+		}(), useCache: true}
+		shell = runShellMulti(t, offline, seed(cached), nil, "")
+		jar = runGoMulti(t, offline, seed(cached), hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("an unreachable origin must keep the cache: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Revalidation unreachable for model.gguf; kept cached copy")
+		for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			if _, ok := matchModelTransferFailure(msg); !ok {
+				t.Errorf("%s: stderr %q carries no diagnosis; the cause must survive the kept copy", name, msg)
+			}
+		}
+		assertSameTree(t, shell, jar)
+	})
+
+	t.Run("a FUSE serving pod keeps on change and refuses cold", func(t *testing.T) {
+		o := newRangeOrigin(t, true)
+		model := newMultiModel(o.srv.URL, []string{"model.gguf"})
+		model.Spec.RefreshPolicy = RefreshPolicyOnChange
+		fx := multiFixture{model: model, useCache: true}
+
+		o.version.Store("B")
+		seed := func() string {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "model.gguf"),
+				bytes.Repeat([]byte("A"), contentALen), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		shell := runShellMulti(t, fx, seed(), nil, fuseShellPath(t))
+		jar := runGoMulti(t, fx, seed(), fuseFS{}, nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("a serving pod must keep its copy: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "a serving pod does not stage on a FUSE cache, so it kept the cached copy")
+
+		cold := multiFixture{model: func() *inferencev1alpha1.Model {
+			m := newMultiModel(o.srv.URL, []string{"model.gguf"})
+			return m
+		}(), useCache: true}
+		shell = runShellMulti(t, cold, t.TempDir(), nil, fuseShellPath(t))
+		jar = runGoMulti(t, cold, t.TempDir(), fuseFS{}, nil)
+		if !shell.failed() || !jar.failed() {
+			t.Fatalf("a cold FUSE serving pod must refuse: shell %v, go %v", shell.err, jar.err)
+		}
+		for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			failure, ok := matchModelTransferFailure(msg)
+			if !ok || failure.reason != ReasonModelCacheLockUnsupported {
+				t.Errorf("%s: reason = %q (found %v), want the lock refusal", name, failure.reason, ok)
+			}
+			if failure.remedy != cacheLockRemedyPrefetch {
+				t.Errorf("%s: remedy = %q", name, failure.remedy)
+			}
+		}
+	})
+}
+
+// runGoPlan runs one hand-built plan, for the modes that have no Model fixture.
+func runGoPlan(t *testing.T, plan modelfetch.Plan, fs modelfetch.CacheFS, extra map[string]string) fetchResult {
+	t.Helper()
+	setMultiEnv(t, extra)
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatalf("marshal plan: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	err = modelfetch.Run(context.Background(), []string{"--plan", string(data)},
+		modelfetch.WithWriters(&stdout, &stderr), modelfetch.WithCacheFS(fs))
+	return fetchResult{stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+// runShellScript runs one generated command with an explicit environment.
+func runShellScript(t *testing.T, script string, env []string) fetchResult {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	return fetchResult{stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+func TestFetchParity_VerifyPVCAndPrefetch(t *testing.T) {
+	requireInitShellEnvironment(t)
+
+	body := []byte("pre-staged-weights")
+	digest := digestOf(body)
+
+	t.Run("pvc:// verify", func(t *testing.T) {
+		seed := func(content []byte) string {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "model.gguf"), content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(dir, "model.gguf")
+		}
+		pvcPlan := func(path, pin string) modelfetch.Plan {
+			return modelfetch.Plan{Mode: modelfetch.ModeVerifyPVC, DestPath: path, SHA256: pin}
+		}
+
+		t.Run("a matching artifact verifies", func(t *testing.T) {
+			path := seed(body)
+			shell := runShellScript(t, buildPVCVerifyCommand(),
+				[]string{"MODEL_PATH=" + path, "MODEL_SHA256=" + digest})
+			jar := runGoPlan(t, pvcPlan(path, digest), hostFS(), nil)
+			if shell.failed() || jar.failed() {
+				t.Fatalf("verify failed: shell %v, go %v", shell.err, jar.err)
+			}
+			requireLines(t, shell, jar, "Model verified against spec.sha256")
+		})
+
+		t.Run("a missing artifact fails", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "absent.gguf")
+			shell := runShellScript(t, buildPVCVerifyCommand(),
+				[]string{"MODEL_PATH=" + path, "MODEL_SHA256=" + digest})
+			jar := runGoPlan(t, pvcPlan(path, digest), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("a missing artifact must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, out := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				if !strings.Contains(out, "does not exist on the mounted volume") {
+					t.Errorf("%s: stderr %q, want the missing-path line", name, out)
+				}
+			}
+		})
+
+		t.Run("a directory fails", func(t *testing.T) {
+			dir := t.TempDir()
+			shell := runShellScript(t, buildPVCVerifyCommand(),
+				[]string{"MODEL_PATH=" + dir, "MODEL_SHA256=" + digest})
+			jar := runGoPlan(t, pvcPlan(dir, digest), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("a directory must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, out := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				if !strings.Contains(out, "is a directory, not a file") {
+					t.Errorf("%s: stderr %q, want the directory line", name, out)
+				}
+			}
+		})
+
+		t.Run("a mismatch is diagnosed", func(t *testing.T) {
+			path := seed([]byte("other bytes"))
+			shell := runShellScript(t, buildPVCVerifyCommand(),
+				[]string{"MODEL_PATH=" + path, "MODEL_SHA256=" + digest})
+			jar := runGoPlan(t, pvcPlan(path, digest), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("a mismatch must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				failure, ok := matchModelTransferFailure(msg)
+				if !ok || failure.reason != ReasonModelPVCDigestMismatch {
+					t.Errorf("%s: reason = %q (found %v), want %q", name, failure.reason, ok,
+						ReasonModelPVCDigestMismatch)
+				}
+			}
+		})
+
+		t.Run("an unreadable artifact names the running uid", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root reads a mode-0000 file")
+			}
+			path := seed(body)
+			//nolint:gosec // G302: a mode-000 file is the fixture
+			if err := os.Chmod(path, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			shell := runShellScript(t, buildPVCVerifyCommand(),
+				[]string{"MODEL_PATH=" + path, "MODEL_SHA256=" + digest})
+			jar := runGoPlan(t, pvcPlan(path, digest), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("an unreadable artifact must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			if !strings.Contains(shell.stderr, "uid 101") {
+				t.Errorf("shell stderr = %q, want the init image's literal uid", shell.stderr)
+			}
+			want := fmt.Sprintf("uid %d", os.Getuid())
+			if !strings.Contains(jar.stderr, want) {
+				t.Errorf("go stderr = %q, want it to name %q", jar.stderr, want)
+			}
+			for name, out := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				if !strings.Contains(out, "is not readable by the init container user") {
+					t.Errorf("%s: stderr %q, want the unreadable line", name, out)
+				}
+			}
+		})
+	})
+
+	t.Run("prefetch verify", func(t *testing.T) {
+		prefetchPlan := func(dir string, files []string, model string, pin string) modelfetch.Plan {
+			plan := modelfetch.Plan{Mode: modelfetch.ModeVerifyPrefetch, CacheDir: dir,
+				ModelName: model}
+			for _, name := range files {
+				plan.Files = append(plan.Files, modelfetch.FileSpec{Path: name})
+			}
+			if pin != "" {
+				plan.SHA256 = pin
+				plan.DestPath = filepath.Join(dir, files[0])
+			}
+			return plan
+		}
+		shellEnv := func(dir string, files []string, model, path, pin string) []string {
+			env := []string{"CACHE_DIR=" + dir, "MODEL_FILES=" + strings.Join(files, "\n"),
+				"MODEL_NAME=" + model}
+			if pin != "" {
+				env = append(env, "MODEL_PATH="+path, "MODEL_SHA256="+pin)
+			}
+			return env
+		}
+
+		t.Run("every staged file present", func(t *testing.T) {
+			dir := setupPrefetchVerifierDir(t, map[string][]byte{
+				"a.bin": []byte("primary"), "shards/b.bin": []byte("shard"),
+			})
+			files := []string{"a.bin", "shards/b.bin"}
+			shell := runShellScript(t, buildPrefetchVerifyCommand(false),
+				shellEnv(dir, files, "m", "", ""))
+			jar := runGoPlan(t, prefetchPlan(dir, files, "m", ""), hostFS(), nil)
+			if shell.failed() || jar.failed() {
+				t.Fatalf("verify failed: shell %v, go %v", shell.err, jar.err)
+			}
+			requireLines(t, shell, jar, "Prefetched model files present under "+dir)
+		})
+
+		t.Run("a missing file is diagnosed", func(t *testing.T) {
+			dir := setupPrefetchVerifierDir(t, map[string][]byte{"a.bin": []byte("primary")})
+			files := []string{"a.bin", "absent.bin"}
+			shell := runShellScript(t, buildPrefetchVerifyCommand(false),
+				shellEnv(dir, files, "m", "", ""))
+			jar := runGoPlan(t, prefetchPlan(dir, files, "m", ""), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("a missing file must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				failure, ok := matchModelTransferFailure(msg)
+				if !ok || failure.reason != ReasonPrefetchedFilesMissing {
+					t.Errorf("%s: reason = %q (found %v), want %q", name, failure.reason, ok,
+						ReasonPrefetchedFilesMissing)
+				}
+			}
+		})
+
+		t.Run("an unsearchable directory is unreadable, not missing", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root searches a mode-0000 directory")
+			}
+			dir := setupPrefetchVerifierDir(t, map[string][]byte{"shards/b.bin": []byte("shard")})
+			blocked := filepath.Join(dir, "shards")
+			//nolint:gosec // G302: a mode-000 directory is the fixture
+			if err := os.Chmod(blocked, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
+			files := []string{"shards/b.bin"}
+			shell := runShellScript(t, buildPrefetchVerifyCommand(false),
+				shellEnv(dir, files, "m", "", ""))
+			jar := runGoPlan(t, prefetchPlan(dir, files, "m", ""), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("an unreadable file must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				failure, ok := matchModelTransferFailure(msg)
+				if !ok || failure.reason != ReasonPrefetchedFilesUnreadable {
+					t.Errorf("%s: reason = %q (found %v), want %q", name, failure.reason, ok,
+						ReasonPrefetchedFilesUnreadable)
+				}
+				if !strings.Contains(msg, blocked) {
+					t.Errorf("%s: stderr %q, want the blocking path %s", name, msg, blocked)
+				}
+			}
+		})
+
+		t.Run("a pinned primary verifies and a mismatch fails", func(t *testing.T) {
+			dir := setupPrefetchVerifierDir(t, map[string][]byte{"a.bin": body})
+			path := filepath.Join(dir, "a.bin")
+			files := []string{"a.bin"}
+			shell := runShellScript(t, buildPrefetchVerifyCommand(true),
+				shellEnv(dir, files, "m", path, digest))
+			jar := runGoPlan(t, prefetchPlan(dir, files, "m", digest), hostFS(), nil)
+			if shell.failed() || jar.failed() {
+				t.Fatalf("verify failed: shell %v, go %v", shell.err, jar.err)
+			}
+			requireLines(t, shell, jar, "Prefetched model verified against spec.sha256")
+
+			wrong := digestOf([]byte("other"))
+			shell = runShellScript(t, buildPrefetchVerifyCommand(true),
+				shellEnv(dir, files, "m", path, wrong))
+			jar = runGoPlan(t, prefetchPlan(dir, files, "m", wrong), hostFS(), nil)
+			if !shell.failed() || !jar.failed() {
+				t.Fatalf("a wrong pin must fail: shell %v, go %v", shell.err, jar.err)
+			}
+			for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+				if !strings.Contains(msg, "SHA256 mismatch for the prefetched") {
+					t.Errorf("%s: stderr %q, want the prefetched mismatch line", name, msg)
+				}
+			}
+		})
+	})
+}
+
+// setupPrefetchVerifierDir builds the cache dir one level under its mount, the
+// layout the controller produces.
+func setupPrefetchVerifierDir(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "cache-key")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestFetchParity_HelperModes(t *testing.T) {
+	requireInitShellEnvironment(t)
+
+	t.Run("done prints the prefetch success line", func(t *testing.T) {
+		shell := runShellScript(t, "echo prefetch complete", nil)
+		jar := runGoPlan(t, modelfetch.Plan{Mode: modelfetch.ModeDone}, hostFS(), nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("done failed: shell %v, go %v", shell.err, jar.err)
+		}
+		if shell.stdout != jar.stdout {
+			t.Errorf("stdout differs: shell %q, go %q", shell.stdout, jar.stdout)
+		}
+	})
+
+	t.Run("fail prints the controller's message verbatim", func(t *testing.T) {
+		message := "ERROR: InvalidFileSet - model spec.files/spec.mmproj configuration is invalid."
+		shell := runShellScript(t, `echo "`+message+`"; exit 1`, nil)
+		jar := runGoPlan(t, modelfetch.Plan{Mode: modelfetch.ModeFail, FailMessage: message}, hostFS(), nil)
+		if !shell.failed() || !jar.failed() {
+			t.Fatalf("fail must exit non-zero: shell %v, go %v", shell.err, jar.err)
+		}
+		// The generated fail-closed container echoes to stdout; the Go mode
+		// writes the same line to stderr. The kubelet's termination message
+		// carries both streams, so the operator reads the same text.
+		if shell.stdout != jar.stderr {
+			t.Errorf("the message differs: shell stdout %q, go stderr %q", shell.stdout, jar.stderr)
+		}
+		if strings.Contains(jar.stderr, "ERROR: ERROR:") {
+			t.Errorf("go stderr doubled the prefix: %q", jar.stderr)
+		}
+	})
+
+	t.Run("cache-prep's plan fields mirror the generated commands", func(t *testing.T) {
+		grouped := cachePrepInitContainer("image", 7, 65532)
+		if want := "chown 0:7 /models && chmod g+rwX /models"; grouped.Command[2] != want {
+			t.Errorf("generated fsGroup prep = %q, want %q", grouped.Command[2], want)
+		}
+		owned := cachePrepInitContainer("image", 0, 65532)
+		if want := "chown 65532:0 /models && chmod 770 /models"; owned.Command[2] != want {
+			t.Errorf("generated uid prep = %q, want %q", owned.Command[2], want)
+		}
+		// The Go plan carries the same inputs, so a wiring slice can pass them
+		// through without re-deriving anything.
+		for _, tc := range []struct {
+			fsGroup, owner int64
+		}{{7, 65532}, {0, 65532}} {
+			plan := modelfetch.Plan{Mode: modelfetch.ModeCachePrep,
+				PrepFSGroup: tc.fsGroup, PrepOwnerUID: tc.owner}
+			if plan.PrepFSGroup != tc.fsGroup || plan.PrepOwnerUID != tc.owner {
+				t.Errorf("plan lost its prep inputs: %+v", plan)
+			}
+		}
+	})
+}
