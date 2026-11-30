@@ -41,6 +41,7 @@ import (
 // size-matching cache. It skips when curl is unavailable (the init image ships
 // curlimages/curl 8.x, and CI runners have curl).
 func TestRemoteRevalidateScript_Behavioral(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl not available; skipping behavioral revalidation test")
 	}

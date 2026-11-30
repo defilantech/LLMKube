@@ -422,6 +422,7 @@ func execVerifierScript(t *testing.T, pathPrefix, script string, args []string) 
 // probe's exit code lands in the termination log, and the controller's parser
 // reads it back.
 func TestMetalNodeVerifierScriptReportsEachProbe(t *testing.T) {
+	t.Parallel()
 	sent := []string{"100.64.0.2", "192.168.1.47", "fd7a::2"}
 	// The URL is the last argument: answer by host.
 	msg := runVerifierScript(t, `case "$*" in
@@ -449,6 +450,7 @@ esac
 // addresses it probed, so a reachable address found before the kill counts.
 // The stub kills the script during the second probe, as the deadline would.
 func TestMetalNodeVerifierScriptReportsProbesBeforeItIsKilled(t *testing.T) {
+	t.Parallel()
 	sent := []string{"100.64.0.2", "192.168.1.47", "10.0.0.9"}
 	msg := runVerifierScript(t, `case "$*" in
   *100.64.0.2*) exit 0 ;;

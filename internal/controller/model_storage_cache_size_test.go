@@ -30,6 +30,7 @@ import (
 )
 
 func TestMultiFileCachedSize(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, kind := range []string{"http", "hf", "s3", "partially-pinned"} {
 		for _, state := range []string{"truncated", "oversized", "matching", "empty", "unknown-size", "head-failed", "rate-limited", "offline", "download-failed"} {
@@ -158,6 +159,7 @@ func assertMultiFileCachedSizeResult(t *testing.T, state, out string, gotGets in
 }
 
 func TestMultiFileIfNotPresentKeepsRecordedSizeAcrossOriginChange(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	content := "staged revision"
 	var origin atomic.Value
@@ -212,6 +214,7 @@ func TestMultiFileIfNotPresentKeepsRecordedSizeAcrossOriginChange(t *testing.T) 
 }
 
 func TestMultiFileOnChangeRejectsMismatchedCache(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, s3 := range []bool{false, true} {
 		for _, pinned := range []bool{false, true} {
@@ -254,6 +257,7 @@ func TestMultiFileOnChangeRejectsMismatchedCache(t *testing.T) {
 }
 
 func TestMultiFilePublishedSize(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	realMV, err := exec.LookPath("mv")
 	if err != nil {
@@ -297,6 +301,7 @@ func TestMultiFilePublishedSize(t *testing.T) {
 }
 
 func TestMultiFileOnChangeOfflineCache(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, kind := range []string{"http", "hf", "s3", "partially-pinned"} {
 		for _, state := range []string{"offline", "503"} {
@@ -339,6 +344,7 @@ func TestMultiFileOnChangeOfflineCache(t *testing.T) {
 }
 
 func TestMultiFileOnChangeRecordedSize(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, kind := range []string{"http", "hf", "s3", "partially-pinned"} {
 		for _, state := range []string{"truncated-offline", "complete-offline", "truncated-online"} {
@@ -403,6 +409,7 @@ func runMultiFileOnChangeRecordedSizeCase(t *testing.T, kind, state string) {
 // The origin's current size says whether a cache is stale, not whether its
 // original bytes are intact. Exercise both policies against a changed origin.
 func TestMultiFileChangedOriginKeepsCache(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, policy := range []string{RefreshPolicyIfNotPresent, RefreshPolicyOnChange} {
 		for _, kind := range []string{"http", "hf", "s3", "partially-pinned"} {
@@ -491,6 +498,7 @@ func runMultiFileChangedOriginCase(t *testing.T, policy, kind, record string) {
 }
 
 func TestMultiFileSizeRecordAtomic(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	realMV, err := exec.LookPath("mv")
 	if err != nil {

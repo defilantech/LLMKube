@@ -485,6 +485,7 @@ func TestMergeStorageConfigs(t *testing.T) {
 // genuinely invalid keeps the InvalidFileSet message, which does point at
 // spec.files.
 func TestModelStorageConfig_StagedFilesNotCurrent(t *testing.T) {
+	t.Parallel()
 	stale := &inferencev1alpha1.Model{
 		ObjectMeta: metav1.ObjectMeta{Name: "qwen-image", Namespace: "default", Generation: 2},
 		Spec: inferencev1alpha1.ModelSpec{

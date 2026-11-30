@@ -328,6 +328,7 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 }
 
 func TestRuntimeCachePrepCommand(t *testing.T) {
+	t.Parallel()
 	dirs := (&VLLMBackend{}).RuntimeCacheDirs()
 	const claimDir = "_runtime-cache/default/svc"
 

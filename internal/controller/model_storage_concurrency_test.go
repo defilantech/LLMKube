@@ -69,6 +69,16 @@ type gatedOrigin struct {
 	stallFirstHead map[string]bool
 }
 
+// configure changes the origin's HEAD behavior (noLength, fakeLength,
+// stallFirstHead) under its lock. The server is already serving when a test
+// calls it, and its handler reads them under the same lock; set directly,
+// they were a data race under -race (#2622).
+func (o *gatedOrigin) configure(set func(*gatedOrigin)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	set(o)
+}
+
 // newGatedOrigin returns an origin that holds every transfer until the test
 // calls release for its file or releaseAll.
 func newGatedOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
@@ -100,6 +110,7 @@ func newGatedOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
 			o.heads[name]++
 			o.headPaths[r.URL.Path]++
 			stall := o.stallFirstHead[name] && o.heads[name] == 1
+			fakeLength, noLength := o.fakeLength, o.noLength
 			o.mu.Unlock()
 			if stall {
 				// A code path that stops bounding its own probe leaves this
@@ -114,9 +125,9 @@ func newGatedOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
 				return
 			}
 			switch {
-			case o.fakeLength != "":
-				w.Header().Set("Content-Length", o.fakeLength)
-			case !o.noLength:
+			case fakeLength != "":
+				w.Header().Set("Content-Length", fakeLength)
+			case !noLength:
 				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			}
 			return
@@ -410,6 +421,7 @@ func (v poolVariant) run(t *testing.T, script string, o *gatedOrigin, dir, files
 // TestMultiFileConcurrentStaging_Behavioral drives the worker pool (#2364) under
 // sh against an origin that counts overlapping transfers, for every loop variant.
 func TestMultiFileConcurrentStaging_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, v := range poolVariants {
@@ -433,6 +445,7 @@ func TestMultiFileConcurrentStaging_Behavioral(t *testing.T) {
 // FUSE cache such as blobfuse2's keeps each open file on the node's disk. Each
 // fixture file is 64 KiB.
 func TestMultiFileByteCap_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, v := range poolVariants {
@@ -452,6 +465,7 @@ func TestMultiFileByteCap_Behavioral(t *testing.T) {
 // never answers must not hold every later file: the probe gives up, and the
 // file counts as the whole cap.
 func TestMultiFileByteCapProbeTimeout_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, v := range poolVariants {
@@ -461,7 +475,7 @@ func TestMultiFileByteCapProbeTimeout_Behavioral(t *testing.T) {
 		t.Run("gives up on a size probe that never answers/"+v.name, func(t *testing.T) {
 			files := concurrencyFixture("a.bin", "b.bin")
 			o := newGatedOrigin(t, files)
-			o.stallFirstHead = map[string]bool{"b.bin": true}
+			o.configure(func(o *gatedOrigin) { o.stallFirstHead = map[string]bool{"b.bin": true} })
 			dir := t.TempDir()
 
 			// The dispatcher's probe gives up after MODEL_SIZE_PROBE_TIMEOUT;
@@ -487,6 +501,7 @@ func TestMultiFileByteCapProbeTimeout_Behavioral(t *testing.T) {
 // An IfNotPresent warm start under a cap makes no request for a cached file,
 // whether its size record vouches for it or not.
 func TestMultiFileByteCapPresentFile_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, v := range poolVariants {
@@ -528,6 +543,7 @@ func TestMultiFileByteCapPresentFile_Behavioral(t *testing.T) {
 // the present a.bin is half that: counted by disk, a.bin and b.bin fit
 // 100000 bytes together.
 func TestMultiFileByteCapReplacedFile_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, v := range poolVariants {
@@ -829,6 +845,7 @@ func testCapHoldsBackFile(t *testing.T, v poolVariant) {
 // 210ms; with a whole-second poll it costs 1.01s, which is what the bound
 // separates.
 func TestMultiFileConcurrentPoolHandsOffWithoutAWholeSecondDelay(t *testing.T) {
+	// serial: asserts a hand-off under 750ms, which load would stretch.
 	requireInitShellEnvironment(t)
 
 	names := make([]string, 12)
@@ -916,7 +933,7 @@ func testCapClampsHugeSize(t *testing.T, v poolVariant) {
 	script := v.script(true)
 	files := concurrencyFixture(names[:3]...)
 	o := newGatedOrigin(t, files)
-	o.fakeLength = "99999999999999999999"
+	o.configure(func(o *gatedOrigin) { o.fakeLength = "99999999999999999999" })
 	dir := t.TempDir()
 
 	// An HTTP worker then rejects the body, whose size does not match
@@ -942,7 +959,7 @@ func testCapCountsUnknownSize(t *testing.T, v poolVariant) {
 	script := v.script(true)
 	files := concurrencyFixture(names[:3]...)
 	o := newGatedOrigin(t, files)
-	o.noLength = true
+	o.configure(func(o *gatedOrigin) { o.noLength = true })
 	dir := t.TempDir()
 
 	// All three would fit 1 MiB if their sizes were known.
@@ -961,6 +978,7 @@ func testCapCountsUnknownSize(t *testing.T, v poolVariant) {
 // dispatch from it, and size each file at its own URL with its own auth: a
 // probe of $MODEL_SOURCE/<file> would size a file the worker never fetches.
 func TestMultiFileConcurrentMixedSources_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	for _, policy := range []string{RefreshPolicyIfNotPresent, RefreshPolicyOnChange} {
@@ -1030,6 +1048,7 @@ func TestMultiFileConcurrentMixedSources_Behavioral(t *testing.T) {
 // own stale partials before its transfer: the directory-wide sweep the serial
 // loop runs would delete a neighbour's partial in the middle of its transfer.
 func TestMultiFileConcurrentSweepSparesOtherFiles(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	// a*b.bin's name is a find pattern that matches aXb.bin; escaped, it does not.
@@ -1083,6 +1102,7 @@ func TestMultiFileConcurrentSweepSparesOtherFiles(t *testing.T) {
 // publish; a cache hit on the stamp names the file it skipped. None of it may
 // read as a mismatch to the transfer diagnosis.
 func TestMultiFileSHA256VerifyLogs(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 
 	files := concurrencyFixture("a.bin")

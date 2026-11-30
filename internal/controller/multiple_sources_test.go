@@ -37,6 +37,7 @@ import (
 )
 
 func TestMultipleSourcesDownloader(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, policy := range []string{"IfNotPresent", "OnChange"} {
 		for _, withSource := range []bool{false, true} {

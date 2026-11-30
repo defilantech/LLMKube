@@ -62,7 +62,7 @@ type rangeOrigin struct {
 	srv           *httptest.Server
 	version       atomic.Value // string: "A" or "B"
 	sendETag      bool
-	ignoreRange   bool         // answer Range with 200 + full body, advertise no Accept-Ranges
+	ignoreRange   atomic.Bool  // answer Range with 200 + full body, advertise no Accept-Ranges
 	fullFromZero  atomic.Int32 // GETs with no Range header
 	rangeRequests atomic.Int32 // GETs with a Range header
 }
@@ -93,11 +93,11 @@ func (o *rangeOrigin) handle(w http.ResponseWriter, r *http.Request) {
 	if o.sendETag {
 		w.Header().Set("ETag", o.validator())
 	}
-	if !o.ignoreRange {
+	if !o.ignoreRange.Load() {
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
 
-	if rng := r.Header.Get("Range"); rng != "" && !o.ignoreRange {
+	if rng := r.Header.Get("Range"); rng != "" && !o.ignoreRange.Load() {
 		start := parseRangeStart(rng)
 		if start < 0 || start >= full {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", full))
@@ -163,7 +163,7 @@ func parseRangeStart(rng string) int {
 
 // runInitScript runs a generated init script under sh, exactly as the init
 // container does, and fails the test on a non-zero exit.
-func runInitScript(t *testing.T, script, modelSource, modelPath, cacheDir string) {
+func runInitScript(t *testing.T, script, modelSource, modelPath, cacheDir string, extra ...string) {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(),
@@ -171,6 +171,7 @@ func runInitScript(t *testing.T, script, modelSource, modelPath, cacheDir string
 		"MODEL_PATH="+modelPath,
 		"CACHE_DIR="+cacheDir,
 	)
+	cmd.Env = append(cmd.Env, extra...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("init script failed: %v\n%s", err, out)
@@ -178,6 +179,7 @@ func runInitScript(t *testing.T, script, modelSource, modelPath, cacheDir string
 }
 
 func TestModelDownloadResume_Behavioral(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl not available; skipping behavioral resume test")
 	}
@@ -214,10 +216,10 @@ func TestModelDownloadResume_Behavioral(t *testing.T) {
 	// modelPath every variant seeds and asserts on.
 	for _, policy := range []string{RefreshPolicyIfNotPresent, RefreshPolicyOnChange} {
 		t.Run("MultiFile"+policy, func(t *testing.T) {
-			t.Setenv("MODEL_FILES", "model.gguf")
 			testResumeVariant(t, resumeVariant{
 				name:   "MultiFile" + policy,
 				script: func() string { return buildMultiFileInitCommand(true, false, false, false, false, policy) },
+				env:    []string{"MODEL_FILES=model.gguf"},
 			})
 		})
 	}
@@ -239,9 +241,8 @@ func testMultiFileSweepsDebrisAfterLoop(t *testing.T) {
 	if err := os.WriteFile(orphan, []byte("stale"), 0o644); err != nil {
 		t.Fatalf("seed orphan partial: %v", err)
 	}
-	t.Setenv("MODEL_FILES", "model.gguf")
-
-	runInitScript(t, buildMultiFileInitCommand(true, false, false, false, false, RefreshPolicyIfNotPresent), o.srv.URL, "", dir)
+	runInitScript(t, buildMultiFileInitCommand(true, false, false, false, false, RefreshPolicyIfNotPresent), o.srv.URL, "", dir,
+		"MODEL_FILES=model.gguf")
 
 	if got, err := os.ReadFile(filepath.Join(dir, "model.gguf")); err != nil || string(got) != string(o.content()) {
 		t.Fatalf("model.gguf not published intact (err %v)", err)
@@ -296,6 +297,10 @@ func testMultiFileFailedLoopKeepsPartials(t *testing.T) {
 type resumeVariant struct {
 	name   string
 	script func() string
+	// env is added to every run of script: the multi-file variants name
+	// their one file through MODEL_FILES here rather than through t.Setenv,
+	// which a parallel test cannot call.
+	env []string
 }
 
 // testResumeVariant drives one generated resume script under sh against a
@@ -331,7 +336,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 			t.Fatalf("seed stale partial: %v", err)
 		}
 
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		got, err := os.ReadFile(modelPath)
 		if err != nil {
@@ -367,7 +372,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 
 		o.rangeRequests.Store(0)
 		o.fullFromZero.Store(0)
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		if o.fullFromZero.Load() != 0 {
 			t.Errorf("expected a resumed (ranged) transfer, but the origin served %d from-zero GETs", o.fullFromZero.Load())
@@ -398,7 +403,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 
 		o.rangeRequests.Store(0)
 		o.fullFromZero.Store(0)
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		got, err := os.ReadFile(modelPath)
 		if err != nil {
@@ -418,7 +423,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 		dir := t.TempDir()
 		modelPath := filepath.Join(dir, "model.gguf")
 
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		got, err := os.ReadFile(modelPath)
 		if err != nil {
@@ -453,7 +458,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 
 		o.rangeRequests.Store(0)
 		o.fullFromZero.Store(0)
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		got, err := os.ReadFile(modelPath)
 		if err != nil {
@@ -479,7 +484,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 			t.Fatalf("seed stale tmp: %v", err)
 		}
 
-		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+		runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 		got, err := os.ReadFile(modelPath)
 		if err != nil {
@@ -500,7 +505,7 @@ func testResumeVariant(t *testing.T, v resumeVariant) {
 func assertIgnoringOriginRestarts(t *testing.T, v resumeVariant) {
 	t.Helper()
 	o := newRangeOrigin(t, true)
-	o.ignoreRange = true
+	o.ignoreRange.Store(true)
 	dir := t.TempDir()
 	modelPath := filepath.Join(dir, "model.gguf")
 
@@ -512,7 +517,7 @@ func assertIgnoringOriginRestarts(t *testing.T, v resumeVariant) {
 
 	o.rangeRequests.Store(0)
 	o.fullFromZero.Store(0)
-	runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir)
+	runInitScript(t, v.script(), o.srv.URL+"/model.gguf", modelPath, dir, v.env...)
 
 	got, err := os.ReadFile(modelPath)
 	if err != nil {
@@ -540,6 +545,7 @@ func assertIgnoringOriginRestarts(t *testing.T, v resumeVariant) {
 // a HEAD (and, with no --max-time on the curl, a possible stall on an air-gapped
 // node) to a start that previously made none.
 func TestWarmCacheIfNotPresentMakesNoNetworkRequest(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("flock"); err != nil {
 		t.Skip("flock not available; the cached init scripts lock the cache dir with it")
 	}
