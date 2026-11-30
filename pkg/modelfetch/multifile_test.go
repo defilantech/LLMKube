@@ -488,6 +488,28 @@ func TestMultiFile_WarmOversizedFileUnderCapStartsAlone(t *testing.T) {
 	}
 }
 
+func TestClampPoolSize(t *testing.T) {
+	limit := int64(4)
+	for _, tc := range []struct {
+		name string
+		size int64
+		want int64
+	}{
+		{"over the cap", 10, limit},
+		{"under the cap", 3, 3},
+		{"zero", 0, 0},
+		{"exactly the cap", 4, 4},
+		{"negative", -1, limit},
+		{"too many digits to compare", 1000000000000000000, limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := clampPoolSize(tc.size, limit); got != tc.want {
+				t.Errorf("clampPoolSize(%d, %d) = %d, want %d", tc.size, limit, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMultiFile_NoCapMeansNoSizeProbe(t *testing.T) {
 	o := newTempOrigin(t, map[string][]byte{
 		"a.bin": bytes.Repeat([]byte("a"), 10),

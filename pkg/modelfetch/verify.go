@@ -172,7 +172,7 @@ func (f *fetcher) cachePrep() error {
 			mode |= 0o010
 		}
 		if err := f.fs.Chmod(path, mode); err != nil {
-			return fmt.Errorf("chmod %04o %s: %w", mode, path, err)
+			return fmt.Errorf("chmod %s %s: %w", octalMode(mode), path, err)
 		}
 		return nil
 	}
@@ -183,6 +183,22 @@ func (f *fetcher) cachePrep() error {
 		return fmt.Errorf("chmod 0770 %s: %w", path, err)
 	}
 	return nil
+}
+
+// octalMode prints a mode the way chmod does, moving Go's special-bit flags
+// into the leading octal digit.
+func octalMode(mode os.FileMode) string {
+	bits := mode.Perm()
+	if mode&os.ModeSetuid != 0 {
+		bits |= 0o4000
+	}
+	if mode&os.ModeSetgid != 0 {
+		bits |= 0o2000
+	}
+	if mode&os.ModeSticky != 0 {
+		bits |= 0o1000
+	}
+	return fmt.Sprintf("%04o", bits)
 }
 
 // done is the prefetch Job's success container.

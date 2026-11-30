@@ -348,7 +348,7 @@ func TestCachePrep_ChownAndChmod(t *testing.T) {
 		// The kubelet mounts an fsGroup volume with S_ISGID on its
 		// directories. The shell's chmod g+rwX only adds bits, so the
 		// replacement must not rewrite the mode from its permission bits.
-		info := modeInfo{FileInfo: dir, mode: os.ModeDir | os.ModeSetgid | 0o775}
+		info := modeInfo{FileInfo: dir, mode: os.ModeDir | os.ModeSetgid | 0o755}
 		fs := &prepFS{fakeFS: fakeFS{known: true}, info: info}
 		plan := Plan{Mode: ModeCachePrep, PrepPath: "/models", PrepFSGroup: 7, PrepOwnerUID: 65532}
 		if _, _, err := runMultiPlan(t, plan, fs); err != nil {

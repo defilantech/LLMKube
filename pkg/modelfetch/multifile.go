@@ -259,9 +259,9 @@ func (f *fetcher) poolFileSize(ctx context.Context, run *multiRun, spec FileSpec
 // clampPoolSize mirrors the shell's llmkube_pool_clamp: a size that is negative,
 // too long to compare, or larger than the cap counts as the whole cap, so the
 // file runs alone instead of waiting for room it can never have.
-func clampPoolSize(size, cap int64) int64 {
-	if size < 0 || size > cap || len(strconv.FormatInt(size, 10)) > maxSizeDigits {
-		return cap
+func clampPoolSize(size, limit int64) int64 {
+	if size < 0 || size > limit || len(strconv.FormatInt(size, 10)) > maxSizeDigits {
+		return limit
 	}
 	return size
 }
