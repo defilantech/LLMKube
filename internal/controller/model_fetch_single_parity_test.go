@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -243,6 +244,167 @@ func parityHTTPCoTenantSweep(t *testing.T) {
 		}
 	}
 	assertSameTree(t, shell, jar)
+}
+
+// TestFetchParity_SingleFileRangeRefusals covers what an origin does with a
+// range request. The 416 rows must agree; the 200 row must disagree, because
+// Go restarts from byte 0 where curl gives up.
+func TestFetchParity_SingleFileRangeRefusals(t *testing.T) {
+	requireInitShellEnvironment(t)
+	t.Run("a 416 without a Content-Range across two starts", parityRangeRefusal)
+	t.Run("a 416 without a Content-Range publishes a complete partial", parityRangeRefusalComplete)
+	t.Run("a 200 to a range request diverges as designed", parityRange200)
+}
+
+// rfc416Origin serves body with the resumable headers, and answers a GET
+// according to mode: 0 sends 1000 bytes and aborts the connection, 1 answers
+// 416 with no Content-Range, 2 sends the whole object.
+func rfc416Origin(t *testing.T, body []byte, mode *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			_, _ = w.Write(body[:1000])
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		case 1:
+			w.Header().Del("Content-Length")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		default:
+			_, _ = w.Write(body)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func parityRangeRefusal(t *testing.T) {
+	body := bytes.Repeat([]byte("A"), contentALen)
+	validator := shellValidator(strconv.Itoa(len(body)), `"v1"`)
+	partialName := "model.gguf." + partialKey(validator) + ".tmp"
+	var mode atomic.Int32
+	srv := rfc416Origin(t, body, &mode)
+	fx := fetchFixture{source: srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+		useCache: true, refresh: RefreshPolicyIfNotPresent}
+	shellDir, goDir := t.TempDir(), t.TempDir()
+
+	mode.Store(0)
+	shell := runShellFetch(t, fx, shellDir, nil, "")
+	jar := runGoFetch(t, fx, goDir, hostFS(), nil)
+	if !shell.failed() || !jar.failed() {
+		t.Fatalf("a truncated first transfer must fail: shell %v, go %v", shell.err, jar.err)
+	}
+	for name, dir := range map[string]string{"shell": shellDir, "go": goDir} {
+		fi, err := os.Stat(filepath.Join(dir, partialName))
+		if err != nil {
+			t.Fatalf("%s: the first start left no partial: %v", name, err)
+		}
+		if fi.Size() != 1000 {
+			t.Errorf("%s: partial is %d bytes, want the 1000 the origin sent", name, fi.Size())
+		}
+	}
+
+	// Second start: the origin refuses the range and names no total in the
+	// response, so only the HEAD probe knows the size. The partial is short, so
+	// both sides discard it and fail with the size guard, which is what lets the
+	// next start begin at byte 0 instead of asking for the same range forever.
+	mode.Store(1)
+	shell = runShellFetch(t, fx, shellDir, nil, "")
+	jar = runGoFetch(t, fx, goDir, hostFS(), nil)
+	if !shell.failed() || !jar.failed() {
+		t.Fatalf("a 416 on a short partial must fail: shell %v, go %v", shell.err, jar.err)
+	}
+	for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+		if !strings.Contains(msg, "but the origin advertised") {
+			t.Errorf("%s: stderr %q, want the size guard's line", name, msg)
+		}
+	}
+	assertSameTree(t, shell, jar)
+
+	mode.Store(2)
+	shell = runShellFetch(t, fx, shellDir, nil, "")
+	jar = runGoFetch(t, fx, goDir, hostFS(), nil)
+	if shell.failed() || jar.failed() {
+		t.Fatalf("the restart after a discarded partial must succeed: shell %v, go %v\n%s\n%s",
+			shell.err, jar.err, shell.stderr, jar.stderr)
+	}
+	assertSameTree(t, shell, jar)
+	for name, dir := range map[string]string{"shell": shellDir, "go": goDir} {
+		if got := readOrFailBytes(t, filepath.Join(dir, "model.gguf")); !bytes.Equal(got, body) {
+			t.Errorf("%s: dest is %d bytes, want %d", name, len(got), len(body))
+		}
+	}
+}
+
+func parityRangeRefusalComplete(t *testing.T) {
+	body := bytes.Repeat([]byte("A"), contentALen)
+	validator := shellValidator(strconv.Itoa(len(body)), `"v1"`)
+	partialName := "model.gguf." + partialKey(validator) + ".tmp"
+	var mode atomic.Int32
+	mode.Store(1)
+	srv := rfc416Origin(t, body, &mode)
+	fx := fetchFixture{source: srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+		useCache: true, refresh: RefreshPolicyIfNotPresent}
+	seed := map[string][]byte{partialName: body}
+	shell := runShellFetch(t, fx, setupCacheDir(t, seed), nil, "")
+	jar := runGoFetch(t, fx, setupCacheDir(t, seed), hostFS(), nil)
+	if shell.failed() || jar.failed() {
+		t.Fatalf("a complete partial must publish on a 416: shell %v, go %v\n%s\n%s",
+			shell.err, jar.err, shell.stderr, jar.stderr)
+	}
+	assertSameTree(t, shell, jar)
+	for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+		if got := readOrFailBytes(t, filepath.Join(dir, "model.gguf")); !bytes.Equal(got, body) {
+			t.Errorf("%s: dest is %d bytes, want %d", name, len(got), len(body))
+		}
+	}
+}
+
+func parityRange200(t *testing.T) {
+	body := bytes.Repeat([]byte("A"), contentALen)
+	validator := shellValidator(strconv.Itoa(len(body)), `"v1"`)
+	partialName := "model.gguf." + partialKey(validator) + ".tmp"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	fx := fetchFixture{source: srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+		useCache: true, refresh: RefreshPolicyIfNotPresent}
+	stale := bytes.Repeat([]byte("B"), 1000)
+	seed := map[string][]byte{partialName: stale}
+	shell := runShellFetch(t, fx, setupCacheDir(t, seed), nil, "")
+	jar := runGoFetch(t, fx, setupCacheDir(t, seed), hostFS(), nil)
+
+	// The one deliberate divergence. Go restarts from byte 0 and publishes;
+	// curl exits 33 and leaves the partial as it found it.
+	if !shell.failed() {
+		t.Fatalf("the shell must fail on a 200 to a range request, got %v", shell.err)
+	}
+	if jar.failed() {
+		t.Fatalf("Go restarts from byte 0 by design, got %v\n%s", jar.err, jar.stderr)
+	}
+	if got := readOrFailBytes(t, filepath.Join(jar.dir, "model.gguf")); !bytes.Equal(got, body) {
+		t.Errorf("go dest is %d bytes, want %d", len(got), len(body))
+	}
+	if _, err := os.Stat(filepath.Join(shell.dir, "model.gguf")); !os.IsNotExist(err) {
+		t.Errorf("the shell published a destination (err %v); curl exits 33", err)
+	}
+	if got := readOrFailBytes(t, filepath.Join(shell.dir, partialName)); !bytes.Equal(got, stale) {
+		t.Errorf("the shell's partial is %d bytes, want the seeded %d untouched", len(got), len(stale))
+	}
 }
 
 // parity runs one fixture through both sides on separate directories and
@@ -1089,6 +1251,15 @@ func TestFetchParity_SingleFileOnChange(t *testing.T) {
 			t.Fatalf("an unreachable origin must keep the cache: shell %v, go %v", shell.err, jar.err)
 		}
 		requireLines(t, shell, jar, "Revalidation unreachable; kept cached copy")
+		// The kept path still names the cause: the shell's line is curl's own
+		// error and Go's is the warning it writes from the transfer error, so a
+		// silent Go run would leave the operator with no reason at all.
+		for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+			if _, ok := matchModelTransferFailure(msg); !ok {
+				t.Errorf("%s: stderr %q carries no diagnosis; the cause must survive the kept copy",
+					name, msg)
+			}
+		}
 		assertSameTree(t, shell, jar)
 	})
 
@@ -1567,6 +1738,43 @@ func TestFetchParity_DiagnosticErrors(t *testing.T) {
 				t.Errorf("%s: reason = %q (found %v), want %q\n%s",
 					name, failure.reason, ok, ReasonModelSourceUnreachable, msg)
 			}
+		}
+	})
+
+	t.Run("an OnChange revalidation with nothing cached classifies identically", func(t *testing.T) {
+		notFound := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(notFound.Close)
+		untrusted := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "7")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("weights"))
+			}
+		}))
+		t.Cleanup(untrusted.Close)
+		for _, tc := range []struct {
+			name   string
+			source string
+			want   string
+		}{
+			{"404", notFound.URL + "/model.gguf", ReasonModelSourceNotFound},
+			{"untrusted CA", untrusted.URL + "/model.gguf", ReasonModelSourceUntrusted},
+			{"dns", "http://nonexistent.invalid/model.gguf", ReasonModelSourceUnreachable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := fetchFixture{source: tc.source, kind: modelfetch.SourceKindHTTP,
+					useCache: true, refresh: RefreshPolicyOnChange}
+				shell, jar := parity(t, fx, nil, hostFS(), "")
+				if !shell.failed() || !jar.failed() {
+					t.Fatalf("a failed revalidation with no cache must fail: shell %v, go %v", shell.err, jar.err)
+				}
+				for name, msg := range map[string]string{"shell": shell.stderr, "go": jar.stderr} {
+					failure, ok := matchModelTransferFailure(msg)
+					if !ok || failure.reason != tc.want {
+						t.Errorf("%s: reason = %q (found %v), want %q\n%s",
+							name, failure.reason, ok, tc.want, msg)
+					}
+				}
+			})
 		}
 	})
 

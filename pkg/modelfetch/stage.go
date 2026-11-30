@@ -213,7 +213,7 @@ func (f *fetcher) stageS3(ctx context.Context, fuseReader bool) error {
 	}
 	f.info("Downloading model from S3...")
 	stop := startProgress(f.stdout, partial, 0, f.progress)
-	err := f.get(ctx, partial, 0, true)
+	err := f.get(ctx, partial, 0, true, "")
 	stop()
 	if err != nil {
 		return err
@@ -290,8 +290,12 @@ func (f *fetcher) keepOrRefuse(total int64) error {
 func (f *fetcher) keepCached(transferErr error) error {
 	p := f.plan
 	if !fileExists(p.DestPath) {
-		return errors.New("model missing and revalidation failed")
+		// The generated shell fails with curl's own line on stderr, and that
+		// line is what model_transfer_diag classifies, so the cause has to
+		// reach the failure message.
+		return fmt.Errorf("model missing and revalidation failed: %w", transferErr)
 	}
+	f.warn("WARNING: keeping the cached copy: %v", transferErr)
 	if p.SHA256 == "" {
 		f.info("Revalidation unreachable; kept cached copy")
 		return nil
@@ -317,7 +321,7 @@ func (f *fetcher) fetchResumable(ctx context.Context, probe ProbeResult) error {
 	f.sweepPartials(filepath.Dir(f.plan.DestPath), filepath.Base(partial))
 	total := ValidatorSize(probe.Validator)
 	stop := startProgress(f.stdout, partial, total, f.progress)
-	err := f.get(ctx, partial, sizeOf(partial), false)
+	err := f.get(ctx, partial, sizeOf(partial), false, probe.Validator)
 	stop()
 	if errors.Is(err, errAlreadyComplete) {
 		err = nil
@@ -331,11 +335,13 @@ func (f *fetcher) fetchResumable(ctx context.Context, probe ProbeResult) error {
 	return f.publish(partial, f.plan.DestPath)
 }
 
-// get streams target into partial. A resumed request appends at offset; a
-// server that answers the range request with the whole object restarts the
-// file, and a 416 is only success when the Content-Range names a total equal
-// to the partial's size, which is the rule curl applies to -C -.
-func (f *fetcher) get(ctx context.Context, partial string, offset int64, truncate bool) error {
+// get streams target into partial. A resumed request appends at offset. A 416
+// is success only when the total the probe already read, or the response's
+// Content-Range, equals the partial's size: then the bytes are all there. A
+// server that answers a range request with the whole object restarts the file
+// and succeeds, where curl exits 33 and leaves the partial; that divergence is
+// deliberate and pinned by the parity suite.
+func (f *fetcher) get(ctx context.Context, partial string, offset int64, truncate bool, validator string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.target, nil)
 	if err != nil {
 		return TransferError(err)
@@ -362,10 +368,17 @@ func (f *fetcher) get(ctx context.Context, partial string, offset int64, truncat
 			offset, restart = 0, true
 		}
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0:
-		if ProbeFullSize("", resp) == offset {
+		total := ProbeFullSize(validator, resp)
+		if total > 0 && total == offset {
 			return errAlreadyComplete
 		}
-		return fmt.Errorf("%s: %s", f.plan.Source, resp.Status)
+		_ = os.Remove(partial)
+		if total > 0 {
+			return fmt.Errorf("%s is %d bytes but the origin advertised %d; discarded it",
+				partial, offset, total)
+		}
+		return fmt.Errorf("%s: %s; discarded the partial, which the origin would not resume",
+			f.plan.Source, resp.Status)
 	default:
 		return fmt.Errorf("%s: %s", f.plan.Source, resp.Status)
 	}

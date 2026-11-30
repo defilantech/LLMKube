@@ -505,7 +505,10 @@ func TestStage_ResumeOutcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("a 416 without a Content-Range fails and keeps the partial", func(t *testing.T) {
+	t.Run("a 416 without a Content-Range publishes a complete partial", func(t *testing.T) {
+		// The probe already read the total, so a 416 on a resume of a complete
+		// file is success even when the response omits Content-Range. The
+		// generated shell treats a 416 on -C - the same way and publishes.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodHead {
 				w.Header().Set("ETag", `"v1"`)
@@ -524,17 +527,83 @@ func TestStage_ResumeOutcomes(t *testing.T) {
 		if err := os.WriteFile(partial, body, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if _, stderr, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP, dest, dir), &fakeFS{known: true}); err != nil {
+			t.Fatalf("Run: %v\n%s", err, stderr)
+		}
+		if got := readFile(t, dest); !bytes.Equal(got, body) {
+			t.Errorf("dest holds %d bytes, want %d", len(got), len(body))
+		}
+	})
+
+	t.Run("a 416 on a short partial discards it", func(t *testing.T) {
+		// A complete partial publishes on a 416; a short one cannot, so the
+		// partial goes and the run fails with the size guard's line. Keeping it
+		// would make every restart ask for the same range and fail again.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `"v1"`)
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				return
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		}))
+		t.Cleanup(srv.Close)
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "m.gguf")
+		validator := "CL" + strconv.Itoa(len(body)) + `ET"v1"`
+		partial := dest + "." + ValidatorKey(validator) + ".tmp"
+		if err := os.WriteFile(partial, body[:1000], 0o644); err != nil {
+			t.Fatal(err)
+		}
 		_, _, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP, dest, dir), &fakeFS{known: true})
 		if err == nil {
-			t.Fatal("a 416 the origin cannot describe must fail")
+			t.Fatal("a 416 on a short partial must fail")
 		}
-		if _, statErr := os.Stat(partial); statErr != nil {
-			t.Errorf("the partial was removed: %v; it must be kept for the next start", statErr)
+		if !strings.Contains(err.Error(), "but the origin advertised") {
+			t.Errorf("err = %v, want the size guard's line", err)
+		}
+		if _, statErr := os.Stat(partial); !os.IsNotExist(statErr) {
+			t.Errorf("the partial survived (err %v); it must go so the next start begins at 0", statErr)
 		}
 		if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
 			t.Errorf("dest exists (err %v); nothing was published", statErr)
 		}
 	})
+
+	t.Run("a 200 to a range request restarts and succeeds", func(t *testing.T) {
+		// Go restarts from byte 0 where curl exits 33 and leaves the partial.
+		// That divergence is deliberate and pinned against the shell in the
+		// parity suite; this row pins the Go half.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `"v1"`)
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		}))
+		t.Cleanup(srv.Close)
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "m.gguf")
+		validator := "CL" + strconv.Itoa(len(body)) + `ET"v1"`
+		partial := dest + "." + ValidatorKey(validator) + ".tmp"
+		if err := os.WriteFile(partial, bytes.Repeat([]byte("B"), 1000), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, stderr, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP, dest, dir), &fakeFS{known: true}); err != nil {
+			t.Fatalf("Run: %v\n%s", err, stderr)
+		}
+		if got := readFile(t, dest); !bytes.Equal(got, body) {
+			t.Errorf("dest holds %d bytes, want %d", len(got), len(body))
+		}
+	})
+
 }
 
 func TestStage_PartialSizeGuard(t *testing.T) {
