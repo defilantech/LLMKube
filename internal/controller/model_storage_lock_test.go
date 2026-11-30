@@ -63,6 +63,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // starts on the same cache directory. The replacement must wait for that curl
 // to exit instead of resuming the same partial alongside it.
 func TestModelDownloadLock_Behavioral(t *testing.T) {
+	t.Parallel()
 	skipWithoutInitScriptTools(t)
 	for _, tc := range []struct {
 		name   string
@@ -183,6 +184,7 @@ func TestModelDownloadLock_Behavioral(t *testing.T) {
 // A partial that is longer than the origin's Content-Length (what two appending
 // writers leave behind) must be discarded, never published.
 func TestModelDownloadSizeGuard_Behavioral(t *testing.T) {
+	t.Parallel()
 	skipWithoutInitScriptTools(t)
 	for _, tc := range []struct {
 		name   string
@@ -230,6 +232,7 @@ func TestModelDownloadSizeGuard_Behavioral(t *testing.T) {
 // docs/MODEL-CACHE.md can leave behind, must still start: the lock is skipped
 // with a warning instead of failing to create the lockfile.
 func TestModelDownloadLock_ReadOnlyWarmCache(t *testing.T) {
+	t.Parallel()
 	skipWithoutInitScriptTools(t)
 	if os.Geteuid() == 0 {
 		t.Skip("root writes through directory permissions")

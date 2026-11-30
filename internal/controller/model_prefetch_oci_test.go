@@ -748,6 +748,7 @@ func TestOCIPrefetchInvalidFileManifest(t *testing.T) {
 }
 
 func TestOCIPrefetchMixedURLs(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	r, model := ociPrefetchFixture(t)
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

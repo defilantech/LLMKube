@@ -250,6 +250,7 @@ func parityHTTPCoTenantSweep(t *testing.T) {
 // range request. The 416 rows must agree; the 200 row must disagree, because
 // Go restarts from byte 0 where curl gives up.
 func TestFetchParity_SingleFileRangeRefusals(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 	t.Run("a 416 without a Content-Range across two starts", parityRangeRefusal)
 	t.Run("a 416 without a Content-Range publishes a complete partial", parityRangeRefusalComplete)
@@ -555,6 +556,7 @@ func tempPartials(t *testing.T, dir string) []string {
 }
 
 func TestFetchParity_SingleFileHTTPAndResume(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	t.Run("cold download", func(t *testing.T) {
@@ -730,6 +732,7 @@ func TestFetchParity_SingleFileHTTPAndResume(t *testing.T) {
 }
 
 func TestFetchParity_SingleFileHFAuthAndRedirect(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	// newHop records the Authorization header of every request it serves and
@@ -815,6 +818,7 @@ func TestFetchParity_SingleFileHFAuthAndRedirect(t *testing.T) {
 }
 
 func TestFetchParity_SingleFileS3(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	// newS3Origin serves path-style objects and refuses an empty access key the
@@ -927,6 +931,7 @@ func TestFetchParity_SingleFileS3(t *testing.T) {
 }
 
 func TestFetchParity_SingleFileLocal(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	src := filepath.Join(t.TempDir(), "model.gguf")
@@ -1021,6 +1026,7 @@ func writeStampFor(t *testing.T, dir, name, digest string) {
 }
 
 func TestFetchParity_SingleFileSHA256(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 	t.Run("a verified publish writes the stamp", paritySHA256Publish)
 	t.Run("an uppercase digest stages like the lowercased one", paritySHA256Uppercase)
@@ -1200,6 +1206,7 @@ func paritySHA256PinnedKept(t *testing.T) {
 }
 
 func TestFetchParity_SingleFileOnChange(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	deadOrigin := func(t *testing.T) string {
@@ -1311,6 +1318,7 @@ func fuseShellPath(t *testing.T) string {
 }
 
 func TestFetchParity_SingleFileFUSE(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 	t.Run("a serving pod refuses cold staging", parityFUSERefusesCold)
 	t.Run("the remedy follows the source kind", parityFUSERemedyByKind)
@@ -1574,6 +1582,7 @@ func assertHeartbeat(t *testing.T, name, out string) {
 }
 
 func TestFetchParity_Progress(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 	body := bytes.Repeat([]byte("A"), 3<<20)
 	fx := fetchFixture{source: "ORIGIN/model.gguf", kind: modelfetch.SourceKindHTTP,
@@ -1677,6 +1686,7 @@ func (w *lineSignalWriter) String() string {
 }
 
 func TestFetchParity_DiagnosticErrors(t *testing.T) {
+	// serial: runGoFetch sets the process environment the Go engine reads (setFetchEnv), and Go refuses t.Setenv in a parallel test.
 	requireInitShellEnvironment(t)
 
 	t.Run("http status rows classify identically", func(t *testing.T) {

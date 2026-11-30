@@ -13,6 +13,7 @@ import (
 // namespace, whatever its uid, while stdin is not (#2097). Each helper runs
 // under a real shell against a fake curl that records what it was given.
 func TestCredentialHelpers_KeepSecretsOffArgv(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
@@ -100,6 +101,7 @@ func TestCredentialHelpers_KeepSecretsOffArgv(t *testing.T) {
 // backslash starts an escape, a newline ends the line) must fail the transfer,
 // not send a mangled credential.
 func TestCredentialHelpers_RejectUnquotableValues(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
@@ -187,6 +189,7 @@ func writeFakeCurl(t *testing.T, dir string) {
 // The never-in-argv guarantee rests on printf being a shell builtin. A helper
 // that reaches for an external printf would run this PATH fake and fail here.
 func TestCredentialHelpers_PrintfIsBuiltin(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}

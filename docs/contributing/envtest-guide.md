@@ -149,7 +149,11 @@ it needs a subset, uses `privateTestEnv`. Every helper assigns a fresh
 `testNS`, so a test that takes one still finds everything it names off
 `testNS` there. Never call `newTestNamespace` and then keep using the
 namespace a helper assigned earlier: that one is no longer `testNS`. Never
-call `t.Parallel` in this package: it would race the assignment.
+call `t.Parallel` in a test that reaches `sharedTestEnv`, `privateTestEnv`,
+`newTestNamespace` or `testNS`: it would race the assignment. The shell script
+tests touch none of them and run in parallel; `TestScriptTestsRunInParallel`
+fails a parallel test that reaches the envtest, and a script test that is
+serial without a `serial:` reason (#2622).
 `TestMain` fails the package when a run starts more control planes than
 `maxTestControlPlanes`, and `make test-scripts` fails on a test that builds an
 `envtest.Environment` of its own.

@@ -174,6 +174,7 @@ func partialsOf(t *testing.T, modelPath string) []string {
 }
 
 func TestModelInitSHA256_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	t.Run("download publishes stamp", sha256DownloadPublishesStamp)
 	t.Run("mismatch discards the partial and records the rejection", sha256MismatchDiscardsPartialAndRecordsRejection)
@@ -741,6 +742,7 @@ func sha256HFAuthMismatchDiscardsPartialAndRecordsRejection(t *testing.T) {
 // unpinned file is staged exactly as before, and a pinned mismatch fails the
 // start and records the digest-keyed rejection (#1978).
 func TestModelMultiFileSHA256_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	t.Run("pinned file verified, unpinned staged", multiFileSHA256PinnedAndUnpinned)
 	t.Run("pinned mismatch discards and records the rejection", multiFileSHA256MismatchRejects)
@@ -1106,6 +1108,7 @@ func multiFileSHA256WhitespaceKeyFailsClosed(t *testing.T) {
 // a temp file here instead of a mount; it must verify and must write no stamp,
 // because the mount it really runs against is read-only.
 func TestModelPVCSHA256_Behavioral(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	t.Run("matching bytes verify without stamping", pvcSHA256MatchingVerifies)
 	t.Run("mismatch fails the init container", pvcSHA256MismatchFails)

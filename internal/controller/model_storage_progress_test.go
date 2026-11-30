@@ -67,6 +67,7 @@ func progressTestReady(t *testing.T) {
 // assertion can pin the exact MiB and percent the heartbeat prints rather than
 // merely that some line appeared.
 func TestDownloadWithProgress(t *testing.T) {
+	// serial: counts progress lines over seconds of wall clock, and load stretches the poll enough to drop one.
 	progressTestReady(t)
 
 	// labeled is what a pool's workers run, with the two names the pool defines
@@ -340,6 +341,7 @@ var progressLine = regexp.MustCompile(`Downloaded ([1-9][0-9]*) MiB of ([1-9][0-
 // carriage return. It FAILS if the transfer is not wrapped: no line appears and
 // the watchdog reports the timeout.
 func TestModelDownloadProgress_Behavioral(t *testing.T) {
+	t.Parallel()
 	progressTestReady(t)
 
 	const size = 5 << 20 // 5 MiB

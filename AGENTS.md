@@ -128,8 +128,11 @@ A change is not done until all of these hold.
 - In `internal/controller`, a test must not start its own envtest control
   plane: it is started once per CRD path set in
   `internal/controller/envtest_shared_test.go` (`sharedTestEnv`), and each test
-  works in its own namespace (`newTestNamespace`); do not call `t.Parallel`
-  there. `make test-scripts` fails on a test that constructs an
+  works in its own namespace (`newTestNamespace`). A test that reaches an env
+  helper or `testNS` stays serial; a test that runs a shell script and touches
+  neither calls `t.Parallel()`, or says why not in a comment containing
+  `serial:`. `TestScriptTestsRunInParallel` enforces both (#2622).
+  `make test-scripts` fails on a test that constructs an
   `envtest.Environment` of its own (#2141). The other envtest packages
   (`pkg/cli`, `internal/watchcanary`) keep their own control planes; they run
   in seconds.

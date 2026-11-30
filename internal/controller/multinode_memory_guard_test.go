@@ -430,6 +430,7 @@ func runGuardScriptShmem(t *testing.T, memFreeMiB, cachedMiB, shmemMiB int, flus
 }
 
 func TestMultiNodeMemoryGuardScriptFlushes(t *testing.T) {
+	t.Parallel()
 	// MemFree 2 GiB under a 4 GiB flush floor with 8 GiB of cache, no suspend
 	// floor: the loop drops and keeps running until killed.
 	out, code, dropped, term := runGuardScript(t, 2048, 8192, "4096", "0", 2500*time.Millisecond)
@@ -445,6 +446,7 @@ func TestMultiNodeMemoryGuardScriptFlushes(t *testing.T) {
 }
 
 func TestMultiNodeMemoryGuardScriptLeavesSmallCache(t *testing.T) {
+	t.Parallel()
 	// Under the flush floor but with only 256 MiB of cache: nothing to gain,
 	// so no drop.
 	out, _, dropped, _ := runGuardScript(t, 2048, 256, "4096", "0", 1500*time.Millisecond)
@@ -457,6 +459,7 @@ func TestMultiNodeMemoryGuardScriptLeavesSmallCache(t *testing.T) {
 // node whose Cached is nearly all Shmem has nothing to drop, so the flusher
 // must leave it alone instead of syncing and dropping every few seconds.
 func TestMultiNodeMemoryGuardScriptDoesNotCountShmem(t *testing.T) {
+	t.Parallel()
 	// 8 GiB Cached of which 7.8 GiB is Shmem: 200 MiB of real page cache.
 	out, _, dropped, _ := runGuardScriptShmem(t, 2048, 8192, 7992, "4096", "0", 2500*time.Millisecond)
 	if dropped != "" {
@@ -475,6 +478,7 @@ func TestMultiNodeMemoryGuardScriptDoesNotCountShmem(t *testing.T) {
 // A meminfo without a Shmem line must not break the arithmetic: the missing
 // field reads as 0 and the loop behaves as before.
 func TestMultiNodeMemoryGuardScriptWithoutShmemLine(t *testing.T) {
+	t.Parallel()
 	out, code, dropped, _ := runGuardScript(t, 2048, 8192, "4096", "0", 2500*time.Millisecond)
 	if dropped != "3" {
 		t.Errorf("no drop when meminfo has no Shmem line:\n%s", out)
@@ -491,6 +495,7 @@ func TestMultiNodeMemoryGuardScriptWithoutShmemLine(t *testing.T) {
 // the guard then exits: memory a drop cannot give back is exactly the case
 // the suspend floor is for.
 func TestMultiNodeMemoryGuardScriptSuspendsWhenCacheIsShmem(t *testing.T) {
+	t.Parallel()
 	out, code, dropped, term := runGuardScriptShmem(t, 6416, 16688, 16600, "4096", "8192", 10*time.Second)
 	if code != multiNodeMemoryGuardExitCode {
 		t.Fatalf("exit %d, want %d; output:\n%s", code, multiNodeMemoryGuardExitCode, out)
@@ -504,6 +509,7 @@ func TestMultiNodeMemoryGuardScriptSuspendsWhenCacheIsShmem(t *testing.T) {
 }
 
 func TestMultiNodeMemoryGuardScriptSuspends(t *testing.T) {
+	t.Parallel()
 	// MemFree 900 MiB stays under a 1536 MiB floor (the fake meminfo never
 	// changes, so the last drop does not help): exit 42 with the reason in
 	// the termination message.
@@ -520,6 +526,7 @@ func TestMultiNodeMemoryGuardScriptSuspends(t *testing.T) {
 }
 
 func TestMultiNodeMemoryGuardScriptAboveFloorStays(t *testing.T) {
+	t.Parallel()
 	out, code, dropped, term := runGuardScript(t, 10240, 4096, "4096", "1536", 2500*time.Millisecond)
 	if code == multiNodeMemoryGuardExitCode || dropped != "" || term != "" {
 		t.Errorf("MemFree 10 GiB: exit %d, drop %q, message %q; output:\n%s", code, dropped, term, out)
@@ -714,6 +721,7 @@ func TestSuspendForMemoryGuardConflictAndCount(t *testing.T) {
 // The 5 s gap holds between two flush drops: with a long gap a node that
 // stays under the flush floor is dropped once, not on every pass.
 func TestMultiNodeMemoryGuardScriptRespectsDropGap(t *testing.T) {
+	t.Parallel()
 	out, _, dropped, _ := runGuard(t, guardRun{memFreeMiB: 2048, cachedMiB: 8192, shmemMiB: 100, flush: "4096", floor: "0", gapS: "30", timeout: 3500 * time.Millisecond})
 	guardScriptHealthy(t, out)
 	if dropped != "3" {
@@ -732,6 +740,7 @@ func TestMultiNodeMemoryGuardScriptRespectsDropGap(t *testing.T) {
 // page cache (a weight load), the guard's own drop brings it back, and the
 // group is not suspended. The loop then goes on watching.
 func TestMultiNodeMemoryGuardScriptDropThatHelpsDoesNotSuspend(t *testing.T) {
+	t.Parallel()
 	out, code, dropped, term := runGuard(t, guardRun{memFreeMiB: 7000, cachedMiB: 35000, shmemMiB: 5000, flush: "0", floor: "8192", afterDropMemFreeMiB: 32000, timeout: 4500 * time.Millisecond})
 	guardScriptHealthy(t, out)
 	if dropped != "3" {
@@ -752,6 +761,7 @@ func TestMultiNodeMemoryGuardScriptDropThatHelpsDoesNotSuspend(t *testing.T) {
 // pass must not sync and drop twice: the flush branch drops, and the guard
 // decides on that drop instead of adding its own.
 func TestMultiNodeMemoryGuardScriptOneDropWhenUnderBothFloors(t *testing.T) {
+	t.Parallel()
 	out, code, _, term := runGuard(t, guardRun{memFreeMiB: 2000, cachedMiB: 8192, shmemMiB: 100, flush: "4096", floor: "8192", gapS: "30", timeout: 10 * time.Second})
 	guardScriptHealthy(t, out)
 	if code != multiNodeMemoryGuardExitCode {
@@ -771,6 +781,7 @@ func TestMultiNodeMemoryGuardScriptOneDropWhenUnderBothFloors(t *testing.T) {
 // A meminfo with no MemFree line must not read as 0 MiB free and suspend the
 // group: the guard says so once and does nothing.
 func TestMultiNodeMemoryGuardScriptMissingMemFreeDoesNothing(t *testing.T) {
+	t.Parallel()
 	out, code, dropped, term := runGuard(t, guardRun{noMemFree: true, cachedMiB: 8192, shmemMiB: 100, flush: "4096", floor: "8192", timeout: 3500 * time.Millisecond})
 	if code == multiNodeMemoryGuardExitCode || term != "" {
 		t.Fatalf("a missing MemFree suspended the group: exit %d, message %q\n%s", code, term, out)
@@ -787,6 +798,7 @@ func TestMultiNodeMemoryGuardScriptMissingMemFreeDoesNothing(t *testing.T) {
 // The trap makes the loop leave at once on SIGTERM, so deleting a member does
 // not wait out the grace period for the guard.
 func TestMultiNodeMemoryGuardScriptStopsOnSIGTERM(t *testing.T) {
+	t.Parallel()
 	start := time.Now()
 	out, code, _, term := runGuard(t, guardRun{memFreeMiB: 20000, cachedMiB: 4096, shmemMiB: 100, flush: "4096", floor: "8192", timeout: 20 * time.Second, termAfter: 1500 * time.Millisecond})
 	guardScriptHealthy(t, out)
@@ -805,6 +817,7 @@ func TestMultiNodeMemoryGuardScriptStopsOnSIGTERM(t *testing.T) {
 // curlimages/curl), while a developer's sh is dash or bash. Where busybox is
 // installed, the same script must behave the same under its sh.
 func TestMultiNodeMemoryGuardScriptUnderBusybox(t *testing.T) {
+	t.Parallel()
 	ash := []string{"busybox", "sh"}
 	out, code, _, term := runGuard(t, guardRun{memFreeMiB: 900, cachedMiB: 4096, shmemMiB: 4000, flush: "4096", floor: "1536", shell: ash, timeout: 10 * time.Second})
 	guardScriptHealthy(t, out)

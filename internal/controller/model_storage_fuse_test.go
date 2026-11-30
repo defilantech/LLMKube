@@ -63,6 +63,7 @@ func fakeStatScript(fs string) string {
 }
 
 func TestMultiFileFUSEStaging(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	realStat, err := exec.LookPath("stat")
 	if err != nil {
@@ -162,6 +163,7 @@ func TestMultiFileFUSEStaging(t *testing.T) {
 }
 
 func TestMultiFileFUSEWarmCache(t *testing.T) {
+	// serial: asserts a concurrent warm start under 750ms (assertWarmStartIsImmediate), which load would stretch.
 	requireInitShellEnvironment(t)
 	realStat, err := exec.LookPath("stat")
 	if err != nil {
@@ -403,6 +405,7 @@ func runDownloaderOnFS(t *testing.T, c *corev1.Container, dir, fs string, envFro
 // can prefetch and one that cannot (#2251). The output is the real
 // downloader's, run from the container the storage builder renders.
 func TestCacheLockRemedyLogMatchesCondition(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, tc := range []struct {
 		name   string
@@ -448,6 +451,7 @@ func singleFileFUSEModel(source, policy string) *inferencev1alpha1.Model {
 // writes anything; other filesystems, and a stat that cannot tell, stage under
 // the directory lock as before.
 func TestSingleFileFUSEStaging(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, kind := range []string{"http-IfNotPresent", "http-OnChange", "s3"} {
 		for _, fs := range []string{"fuse", "fuseblk", "busybox-fuse", "ext4", "unavailable"} {
@@ -539,6 +543,7 @@ func runSingleFileFUSEStagingCase(t *testing.T, kind, fs string, prefetch bool) 
 // single-file cache (#2254), whatever the origin says, and changes nothing on
 // the claim: no lock file, no sweep, no transfer.
 func TestSingleFileFUSEWarmCache(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, tc := range []struct {
 		policy, origin string
@@ -616,6 +621,7 @@ func TestSingleFileFUSEWarmCache(t *testing.T) {
 // prefetch stager may write there, so its IfNotPresent pass records the cached
 // file's size without a transfer, and later starts stop warning (#2255).
 func TestMultiFileFUSEStagerBackfillsSizeRecord(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -669,6 +675,7 @@ func TestMultiFileFUSEStagerBackfillsSizeRecord(t *testing.T) {
 // pod on FUSE writes nothing, so it sweeps nothing either. Both builders open
 // with the same prologue; each is run on a warm cache, so no transfer runs.
 func TestCacheAtomicWriteDebrisSweep(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	const marker = "model.0123abcd.sha256-rejected"
 	for _, builder := range []string{"single-file", "multi-file"} {
@@ -748,6 +755,7 @@ func TestCacheAtomicWriteDebrisSweep(t *testing.T) {
 // its temp file instead of leaving it on the claim, and a successful write
 // leaves none (#2255).
 func TestAtomicWriteRemovesItsTempOnFailure(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	for _, failMv := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mv-fails-%v", failMv), func(t *testing.T) {
@@ -784,6 +792,7 @@ func TestAtomicWriteRemovesItsTempOnFailure(t *testing.T) {
 // and the sweep: the temp file a pod dying mid-write leaves (here, mv and rm
 // that do nothing) is one atomicWriteDebrisSweep removes once it is old.
 func TestAtomicWriteDebrisMatchesTheSweep(t *testing.T) {
+	t.Parallel()
 	requireInitShellEnvironment(t)
 	dir, bin := t.TempDir(), t.TempDir()
 	for _, stub := range []string{"mv", "rm"} {

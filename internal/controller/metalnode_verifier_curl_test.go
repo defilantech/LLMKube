@@ -155,6 +155,7 @@ func runRealVerifier(t *testing.T, mn *inferencev1alpha1.MetalNode, pin, cert st
 // by address and key, but whose certificate does not name the MetalNode, does
 // not, and neither does an agent whose certificate does not name it.
 func TestMetalNodeVerifierWithRealCurl(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("curl not installed")
 	}

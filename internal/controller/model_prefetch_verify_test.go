@@ -29,6 +29,7 @@ import (
 // unreadable, with its uid and groups and the blocking path, not as missing,
 // because a re-stage cannot fix an ownership mismatch (#2450).
 func TestPrefetchVerifyCommand_MissingOrUnreadable(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("root reads through any mode; the permission cases need a non-root user")
 	}
