@@ -46,8 +46,10 @@ import (
 // test calls an env helper, and it changes when a test calls
 // newTestNamespace, so a test that takes its own namespace still finds
 // everything it names off testNS in the namespace it created. That is only
-// sound because no test in this package calls t.Parallel: a parallel test
-// would race another's assignment.
+// sound because no test that reaches an env helper or testNS calls t.Parallel:
+// a parallel one would race another's assignment. The shell script tests run in
+// parallel and touch none of them, and TestScriptTestsRunInParallel
+// (script_tests_parallel_test.go) reports a parallel test that does (#2622).
 var (
 	sharedEnvMu        sync.Mutex
 	sharedEnvs         = map[string]*sharedEnv{}

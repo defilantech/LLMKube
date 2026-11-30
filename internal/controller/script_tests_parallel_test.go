@@ -46,8 +46,11 @@ import (
 // ("sh", "bash", or a path ending in /sh or /bash) among its literal
 // arguments, or calls either with any program while naming a shell literal
 // elsewhere (runGuard's `[]string{"sh"}` picked into a variable), or names
-// another declaration that does. A parallel test that also reaches the shared
-// envtest is reported too. Package-level variables
+// another declaration that does. The shell's name has to appear as a literal
+// in one of those declarations: a command whose argv comes from production code
+// (multiple_sources_test.go runs a rendered downloader) is not seen. Any
+// parallel test that reaches the shared envtest or testNS is reported too,
+// shell or not. Package-level variables
 // count, so a table of variants whose run funcs start the shell marks every
 // test that ranges over it. Methods are matched by name.
 func TestScriptTestsRunInParallel(t *testing.T) {
@@ -88,6 +91,11 @@ func TestScriptTestRuleBites(t *testing.T) {
 		t.Errorf("counted %d script tests in the fixtures, want 8 (every one but TestNoShell)", scriptTests)
 	}
 }
+
+// envtestNames are the declarations that start or share the envtest control
+// plane or move the package-level testNS (envtest_shared_test.go). A test that
+// reaches one must stay serial.
+var envtestNames = map[string]bool{"sharedTestEnv": true, "privateTestEnv": true, "newTestNamespace": true, "testNS": true}
 
 // scriptDecl is one package-level declaration in the parsed test files: a
 // func, a method (keyed ".name") or a var.
@@ -245,7 +253,7 @@ func (ix *scriptIndex) step(name string) bool {
 		if ref == name {
 			continue
 		}
-		if ref == "sharedTestEnv" && !d.envtest {
+		if envtestNames[ref] && !d.envtest {
 			d.envtest, changed = true, true
 		}
 		o, ok := ix.decls[ref]
@@ -267,15 +275,17 @@ func (ix *scriptIndex) violations() ([]string, int) {
 	scriptTests := 0
 	for _, name := range ix.order {
 		d := ix.decls[name]
-		if !d.test || !d.shell {
+		if !d.test {
 			continue
 		}
-		scriptTests++
+		if d.shell {
+			scriptTests++
+		}
 		var why string
 		switch {
 		case d.parallel && d.envtest:
 			why = "is parallel but uses the shared envtest, whose fixture helpers move the package-level testNS: drop t.Parallel()"
-		case d.parallel || d.envtest || hasSerialReason(d.file, d.node):
+		case !d.shell, d.parallel, d.envtest, hasSerialReason(d.file, d.node):
 			continue
 		default:
 			why = "runs a shell script serially: call t.Parallel() first, or add a comment containing \"serial:\" with the reason"
