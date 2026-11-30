@@ -395,9 +395,6 @@ func TestMultiFile_ConcurrentWorkerFailureDrainsInFlight(t *testing.T) {
 	handle := startMultiPlan(t, plan, &fakeFS{known: true})
 
 	await(t, "a.bin's transfer to start", func() bool { return o.getCount("a.bin") > 0 })
-	await(t, "missing.bin's failure to be logged", func() bool {
-		return strings.Contains(handle.stderr.String(), "failed to download missing.bin")
-	})
 	if n := o.getCount("c.bin"); n != 0 {
 		t.Errorf("c.bin started after a worker failed (%d GETs)", n)
 	}
@@ -415,10 +412,10 @@ func TestMultiFile_ConcurrentWorkerFailureDrainsInFlight(t *testing.T) {
 	if !strings.HasSuffix(strings.TrimRight(out, "\n"), "failed to download missing.bin") {
 		t.Errorf("the failure is not the last line logged, so the tail cannot diagnose it:\n%s", out)
 	}
-	// The worker's own line is printed when it ends and replayed once the pool
-	// joins, so a line a later worker logs cannot bury the failure.
-	if got := strings.Count(out, "failed to download missing.bin"); got != 2 {
-		t.Errorf("the failure was logged %d times, want the worker's line and one replay:\n%s", got, out)
+	// A failed worker exits before flushing its own stderr, as the shell's
+	// subshell does, so the pool's replay is the only copy.
+	if got := strings.Count(out, "failed to download missing.bin"); got != 1 {
+		t.Errorf("the failure was logged %d times, want the one replayed copy:\n%s", got, out)
 	}
 }
 
@@ -510,6 +507,32 @@ func TestClampPoolSize(t *testing.T) {
 	}
 }
 
+// The shell keeps curl's -w output as the validator when a HEAD fails, so an
+// origin that answers HEAD 4xx but serves GET 200 fails every attempt there.
+// The Go probe falls back to an empty validator, so it stages. Pinned as a
+// deliberate divergence: a failed HEAD does not block a GET that works.
+func TestMultiFile_SizeProbeFailureStillStages(t *testing.T) {
+	body := []byte("weights")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			http.Error(w, "no size for you", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	plan := multiPlan(dir, srv.URL, 2, 64, plainFile("a.bin"))
+	if _, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
+		t.Fatalf("a failed sizing probe must not block the transfer: %v\n%s", err, stderr)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "a.bin"))
+	if err != nil || !bytes.Equal(got, body) {
+		t.Errorf("a.bin not staged (err %v)", err)
+	}
+}
+
 func TestMultiFile_NoCapMeansNoSizeProbe(t *testing.T) {
 	o := newTempOrigin(t, map[string][]byte{
 		"a.bin": bytes.Repeat([]byte("a"), 10),
@@ -550,12 +573,14 @@ func TestMultiFile_OwnSweepSparesAnotherFilesPartial(t *testing.T) {
 	handle := startMultiPlan(t, plan, &fakeFS{known: true})
 
 	await(t, "a.bin's transfer to start", func() bool { return o.getCount("a.bin") > 0 })
-	await(t, "the failing file to be reported", func() bool {
-		return strings.Contains(handle.stderr.String(), "failed to download missing.bin")
-	})
 	o.releaseAll()
 	if err := handle.wait(t); err == nil {
 		t.Fatalf("the run must fail on missing.bin\n%s", handle.stdout.String())
+	}
+	// The failed worker's stderr is replayed when the pool joins, so it
+	// appears once the in-flight transfer is released, not before.
+	if !strings.Contains(handle.stderr.String(), "failed to download missing.bin") {
+		t.Errorf("the failure was not replayed:\n%s", handle.stderr.String())
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Errorf("a worker's sweep removed another file's partial: %v", err)
@@ -701,6 +726,8 @@ func TestMultiFile_PlanIsAuthoritativeOverEnv(t *testing.T) {
 		"a.bin": bytes.Repeat([]byte("a"), 16),
 		"b.bin": bytes.Repeat([]byte("b"), 16),
 	})
+	// The env asks for a pool; a plan that says serial must ignore it.
+	t.Setenv("MODEL_DOWNLOAD_CONCURRENCY", "4")
 	dir := t.TempDir()
 	plan := multiPlan(dir, o.srv.URL, 1, 0, plainFile("a.bin"), plainFile("b.bin"))
 	handle := startMultiPlan(t, plan, &fakeFS{known: true})

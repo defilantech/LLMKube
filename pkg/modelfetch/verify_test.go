@@ -229,11 +229,15 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("an empty file list passes", func(t *testing.T) {
+	t.Run("an empty file list fails", func(t *testing.T) {
 		dir := setupPrefetchDir(t, nil)
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m"}
-		if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
-			t.Fatalf("an empty file list must pass: %v", err)
+		_, _, err := runMultiPlan(t, plan, &fakeFS{known: true})
+		if err == nil {
+			t.Fatal("verify-prefetch with no files must fail")
+		}
+		if !strings.Contains(err.Error(), "at least one file") {
+			t.Errorf("error = %v, want the empty-file-list message", err)
 		}
 	})
 

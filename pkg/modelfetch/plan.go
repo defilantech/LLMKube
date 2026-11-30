@@ -255,7 +255,7 @@ func (p *Plan) validateMultiFile() error {
 	if p.MaxInFlightBytes < 0 {
 		p.MaxInFlightBytes = 0
 	}
-	if err := p.validateFilePaths(true); err != nil {
+	if err := p.validateFilePaths(p.HasFileSHA256); err != nil {
 		return err
 	}
 	pinned := 0
@@ -317,6 +317,9 @@ func (p *Plan) validateVerifyPrefetch() error {
 	}
 	if p.ModelName == "" {
 		return errors.New("plan has no modelName")
+	}
+	if len(p.Files) == 0 {
+		return errors.New("verify-prefetch needs at least one file to check")
 	}
 	if err := p.validateFilePaths(false); err != nil {
 		return err

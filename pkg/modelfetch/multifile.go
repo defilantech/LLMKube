@@ -201,7 +201,9 @@ dispatch:
 			worker := *f
 			worker.stderr = &lineWriter{w: &buf}
 			err := worker.stageOne(ctx, run, spec)
-			f.stderr.write(buf.Bytes())
+			if err == nil {
+				f.stderr.write(buf.Bytes())
+			}
 			run.mu.Lock()
 			run.inFlight--
 			run.bytesInFlight -= size
@@ -337,12 +339,15 @@ func (f *fetcher) revalidateOne(ctx context.Context, run *multiRun, spec FileSpe
 	probe := f.probe(ctx, client, target, token, onChangeMultiFallback)
 	remoteSize := ValidatorSize(probe.Validator)
 	if fi, err := f.fs.Stat(dest); err == nil && fi.Size() == remoteSize && remoteSize != 0 &&
-		f.acceptFile(run, spec, dest) {
+		f.revalidatedUnchanged(run, spec, dest) {
 		f.info("Model artifact %s revalidated (unchanged, skipped download)", spec.Path)
 		return nil
 	}
 	if run.fuseReader {
 		return f.keepOrRefuseMulti(run, spec, dest, remoteSize)
+	}
+	if err := f.prepareDestination(run, dest, spec.Path); err != nil {
+		return err
 	}
 	var cause error
 	if f.plan.SourceKind == SourceKindS3 {
@@ -355,6 +360,16 @@ func (f *fetcher) revalidateOne(ctx context.Context, run *multiRun, spec FileSpe
 	}
 	f.info("Model artifact %s revalidated (downloaded)", spec.Path)
 	return nil
+}
+
+// revalidatedUnchanged is the shell's unchanged test: the cached size already
+// matched the origin, and a pinned file must also pass its digest while an
+// unpinned one needs only to exist.
+func (f *fetcher) revalidatedUnchanged(run *multiRun, spec FileSpec, dest string) bool {
+	if spec.SHA256 == "" {
+		return true
+	}
+	return f.acceptFile(run, spec, dest)
 }
 
 // transferHTTP is the per-file IfNotPresent HTTP/HF transfer.
@@ -510,7 +525,8 @@ func readSizeRecord(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	raw := string(data)
+	// The shell reads the record with $(cat), which strips trailing newlines.
+	raw := strings.TrimRight(string(data), "\r\n")
 	if raw == "" || !decimalDigits(raw) {
 		return "", false
 	}
@@ -577,6 +593,9 @@ func (f *fetcher) verifyAndRename(run *multiRun, partial, dest, digest string) e
 		f.info("SHA256 OK for %s: %s (%d MiB in %d s)",
 			dest, actual, sizeOf(partial)/mebibyte, int(time.Since(start).Seconds()))
 	}
+	// The shell resets its timer after the hash, so the rename line reports the
+	// publish step, not the hashing.
+	renameStart := time.Now()
 	if err := renamePublished(partial, dest); err != nil {
 		return err
 	}
@@ -585,7 +604,7 @@ func (f *fetcher) verifyAndRename(run *multiRun, partial, dest, digest string) e
 	}
 	_ = os.Remove(RejectionMarkerPath(dest, digest))
 	if run.logged {
-		f.info("Published %s (rename %d s)", dest, int(time.Since(start).Seconds()))
+		f.info("Published %s (rename %d s)", dest, int(time.Since(renameStart).Seconds()))
 	}
 	return nil
 }
