@@ -52,9 +52,10 @@ func WithWriters(stdout, stderr io.Writer) Option {
 	}
 }
 
-// Run is the /manager fetch subcommand. It writes every operator-facing line,
-// including the failure, to stderr and returns the error only for the caller's
-// exit status, so the message is never printed twice.
+// Run is the /manager fetch subcommand. A failure it prints goes to stderr and
+// is returned for the caller's exit status, so the line is not repeated; the one
+// exception is the uncached-local refusal, which the generated shell writes to
+// stdout and which returns errReported instead.
 func Run(ctx context.Context, args []string, opts ...Option) error {
 	o := runOptions{fs: OSCacheFS{}, stdout: os.Stdout, stderr: os.Stderr, getenv: os.Getenv}
 	for _, opt := range opts {

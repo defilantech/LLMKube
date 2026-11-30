@@ -44,10 +44,9 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/defilantech/llmkube/pkg/downloadprogress"
-
-	"time"
 )
 
 // These tests are cross-platform: the FUSE decision, the lock and the origin
@@ -659,7 +658,14 @@ func TestStage_ProgressLine(t *testing.T) {
 	t.Run("the interval is honored above one second", func(t *testing.T) {
 		// A transfer shorter than the interval prints nothing at all, which is
 		// what makes the interval, rather than the one-second poll, the cadence.
+		// The origin holds the last 2 MiB until the test releases it, so the
+		// only clock this row depends on is the reporting interval itself.
 		body := bytes.Repeat([]byte("A"), 3<<20)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(release) }) }
+		defer unblock()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			w.Header().Set("Accept-Ranges", "bytes")
@@ -668,20 +674,35 @@ func TestStage_ProgressLine(t *testing.T) {
 			}
 			_, _ = w.Write(body[:1<<20])
 			w.(http.Flusher).Flush()
-			time.Sleep(1200 * time.Millisecond)
+			close(started)
+			<-release
 			_, _ = w.Write(body[1<<20:])
 		}))
 		t.Cleanup(srv.Close)
-		t.Setenv("PROGRESS_INTERVAL", "10")
-		out, stderr, err := runPlan(t, cachedPlan(srv.URL, SourceKindHTTP,
-			filepath.Join(t.TempDir(), "m.gguf"), t.TempDir()), &fakeFS{known: true})
-		if err != nil {
-			t.Fatalf("Run: %v\n%s", err, stderr)
+		t.Setenv("PROGRESS_INTERVAL", "3")
+
+		dir := t.TempDir()
+		args := planArgs(t, cachedPlan(srv.URL, SourceKindHTTP, filepath.Join(dir, "m.gguf"), dir))
+		var out, errb bytes.Buffer
+		done := make(chan error, 1)
+		go func() { done <- runPlanTo(context.Background(), args, &fakeFS{known: true}, &out, &errb) }()
+
+		select {
+		case <-started:
+		case <-time.After(20 * time.Second):
+			unblock()
+			t.Fatalf("the origin never served the first MiB")
 		}
-		if lines := progressLines(out); len(lines) != 0 {
-			t.Errorf("progress lines at PROGRESS_INTERVAL=10 for a 1.2s transfer: %v", lines)
+		time.Sleep(1500 * time.Millisecond)
+		if lines := progressLines(out.String()); len(lines) != 0 {
+			t.Errorf("progress lines at PROGRESS_INTERVAL=3 after 1.5s: %v", lines)
+		}
+		unblock()
+		if err := <-done; err != nil {
+			t.Fatalf("Run: %v\n%s", err, errb.String())
 		}
 	})
+
 }
 
 // lastProgressLine returns the last heartbeat in out.
@@ -867,6 +888,10 @@ func TestStage_LockContentionMessage(t *testing.T) {
 	if got := out.String(); !strings.Contains(got, "Waiting for the download lock held by another pod...") {
 		t.Errorf("contended prologue printed %q; want the waiting line", got)
 	}
+	// Release the lock, then wait: without this the test ends while the
+	// contended goroutine is still blocked in flock on the temp dir.
+	unlock()
+	<-done
 }
 
 // firstPrologue runs one fetcher's cache prologue and returns its unlock.
@@ -893,8 +918,8 @@ func TestStage_DigestCanonicalization(t *testing.T) {
 	if !strings.HasPrefix(stamp, digest+" ") {
 		t.Errorf("stamp = %q, want it to start with the lowercase digest %q", stamp, digest)
 	}
-	if _, err := os.Stat(RejectionMarkerPath(dest, strings.ToUpper(digest))); !os.IsNotExist(err) {
-		t.Errorf("marker exists (err %v); the marker name must be lowercase", err)
+	if markers, err := filepath.Glob(filepath.Join(dir, "*.sha256-rejected")); err != nil || len(markers) != 0 {
+		t.Errorf("markers = %v (err %v); a successful publish leaves none", markers, err)
 	}
 }
 

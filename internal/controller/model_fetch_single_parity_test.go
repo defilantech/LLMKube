@@ -44,9 +44,11 @@ import (
 // The Go fetcher is a second implementation of the init container's contract,
 // so every behavior here is proved by running the SAME fixture through both:
 // the generated shell from buildModelInitCommand, executed the way the init
-// container runs it, and modelfetch.Run. The assertions compare the two output
-// streams, the exit status, the whole artifact tree each side leaves behind,
-// and the reason model_transfer_diag reports.
+// container runs it, and modelfetch.Run. parity compares the exit status, the
+// whole artifact tree each side leaves behind, and, for a failure, the reason
+// model_transfer_diag reports. The operator-facing text is per-branch rather
+// than uniform, so a subtest that cares about a line asserts it itself with
+// requireLines or assertHeartbeat.
 //
 // These tests need the init image's shell environment (Linux curl, flock,
 // stat -c, sha256sum), so they run under lk-linux and skip on macOS. The
@@ -212,6 +214,37 @@ type fuseFS struct{ modelfetch.OSCacheFS }
 
 func (fuseFS) IsFUSE(string) (bool, bool) { return true, true }
 
+// parityHTTPCoTenantSweep pins the sweep a cold IfNotPresent single-file run
+// performs in the shared directory. The single-file IfNotPresent sweep is
+// `find <dir> -maxdepth 1 -name '*.tmp' ! -name <own> -delete`
+// (validatorDeriveAndSweep); the keyed `-name <base>.????????????.tmp` sweep
+// belongs to the multi-file path (validatorDeriveAndSweepOwn). Both sides here
+// must therefore remove a co-tenant Model's partial, and the tree comparison
+// catches drift past a filename this row does not name.
+func parityHTTPCoTenantSweep(t *testing.T) {
+	o := newRangeOrigin(t, true)
+	fx := fetchFixture{source: o.srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+		useCache: true, refresh: RefreshPolicyIfNotPresent}
+	seed := map[string][]byte{
+		"other.gguf.aaaaaaaaaaaa.tmp": []byte("a co-tenant resume"),
+		"other.gguf.tmp":              []byte("a co-tenant local partial"),
+	}
+	shell := runShellFetch(t, fx, setupCacheDir(t, seed), nil, "")
+	jar := runGoFetch(t, fx, setupCacheDir(t, seed), hostFS(), nil)
+	if shell.failed() || jar.failed() {
+		t.Fatalf("cold download failed: shell %v, go %v", shell.err, jar.err)
+	}
+	for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+		for _, coTenant := range []string{"other.gguf.aaaaaaaaaaaa.tmp", "other.gguf.tmp"} {
+			if _, err := os.Stat(filepath.Join(dir, coTenant)); !os.IsNotExist(err) {
+				t.Errorf("%s kept %s (err %v); the single-file sweep is directory-wide",
+					name, coTenant, err)
+			}
+		}
+	}
+	assertSameTree(t, shell, jar)
+}
+
 // parity runs one fixture through both sides on separate directories and
 // asserts the exit status, the tree each left, and, for a failure, the
 // diagnosis the controller would report.
@@ -372,6 +405,8 @@ func TestFetchParity_SingleFileHTTPAndResume(t *testing.T) {
 			t.Errorf("go dest = %d bytes, want the origin's %d", len(got), len(o.content()))
 		}
 	})
+
+	t.Run("a co-tenant partial is swept like the shell sweeps it", parityHTTPCoTenantSweep)
 
 	t.Run("emptyDir download", func(t *testing.T) {
 		o := newRangeOrigin(t, true)
@@ -1129,6 +1164,7 @@ func parityFUSEOnChange(t *testing.T) {
 			t.Fatalf("revalidation failed: shell %v, go %v", shell.err, jar.err)
 		}
 		requireLines(t, shell, jar, "Model revalidated (unchanged, skipped download)")
+		assertSameTree(t, shell, jar)
 	})
 
 	t.Run("a changed origin keeps the cached copy", func(t *testing.T) {
@@ -1143,6 +1179,7 @@ func parityFUSEOnChange(t *testing.T) {
 		}
 		requireLines(t, shell, jar,
 			"Upstream changed for model.gguf; a serving pod does not stage on a FUSE cache, so it kept the cached copy")
+		assertSameTree(t, shell, jar)
 	})
 
 	t.Run("an unreachable origin keeps the cached copy", func(t *testing.T) {
@@ -1154,6 +1191,30 @@ func parityFUSEOnChange(t *testing.T) {
 			t.Fatalf("an unreachable origin must keep the copy: shell %v, go %v", shell.err, jar.err)
 		}
 		requireLines(t, shell, jar, "Revalidation unreachable for model.gguf; kept cached copy")
+	})
+
+	t.Run("a probe without Content-Length is unreachable, not changed", func(t *testing.T) {
+		// A HEAD that omits Content-Length yields an empty remote size in the
+		// shell (%header{content-length}) and -1 in Go (resp.ContentLength), and
+		// fuseKeptCachedEcho's case ''|0) calls both unreachable. Only a probe
+		// that answered is a change.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			_, _ = w.Write(o.content())
+		}))
+		t.Cleanup(srv.Close)
+		fx := fetchFixture{source: srv.URL + "/model.gguf", kind: modelfetch.SourceKindHTTP,
+			useCache: true, refresh: RefreshPolicyOnChange}
+		shell := runShellFetch(t, fx, setupCacheDir(t, cached), nil, fuseShellPath(t))
+		jar := runGoFetch(t, fx, setupCacheDir(t, cached), fuseFS{}, nil)
+		if shell.failed() || jar.failed() {
+			t.Fatalf("an unmeasured origin must keep the copy: shell %v, go %v", shell.err, jar.err)
+		}
+		requireLines(t, shell, jar, "Revalidation unreachable for model.gguf; kept cached copy")
+		assertSameTree(t, shell, jar)
 	})
 
 	t.Run("a cold cache refuses", func(t *testing.T) {
@@ -1350,9 +1411,10 @@ func TestFetchParity_Progress(t *testing.T) {
 		defer release()
 		fixture := fx
 		fixture.source = srv.URL + "/model.gguf"
-		t.Setenv("PROGRESS_INTERVAL", "1")
 		dir := t.TempDir()
-		cmd, err := shellFetchCommand(fixture, dir, nil, "", statPath(t))
+		// The child gets a curated environment, so PROGRESS_INTERVAL has to be
+		// passed in rather than set on the test process.
+		cmd, err := shellFetchCommand(fixture, dir, fetchEnv{"PROGRESS_INTERVAL": "1"}, "", statPath(t))
 		if err != nil {
 			t.Fatalf("build the shell fixture: %v", err)
 		}
