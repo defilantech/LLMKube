@@ -46,13 +46,13 @@ import (
 // ("sh", "bash", or a path ending in /sh or /bash) among its literal
 // arguments, or calls either with any program while naming a shell literal
 // elsewhere (runGuard's `[]string{"sh"}` picked into a variable), or names
-// another declaration that does. The shell's name has to appear as a literal
-// in one of those declarations: a command whose argv comes from production code
-// (multiple_sources_test.go runs a rendered downloader) is not seen. Any
+// another declaration that does. Package-level variables count, so a table of
+// variants whose run funcs start the shell marks every test that ranges over
+// it. Methods are matched by name. The shell's name has to appear as a literal
+// in one of those declarations: a command whose argv comes from production
+// code (multiple_sources_test.go runs a rendered downloader) is not seen. Any
 // parallel test that reaches the shared envtest or testNS is reported too,
-// shell or not. Package-level variables
-// count, so a table of variants whose run funcs start the shell marks every
-// test that ranges over it. Methods are matched by name.
+// shell or not; only a top-level t.Parallel() is read.
 func TestScriptTestsRunInParallel(t *testing.T) {
 	violations, scriptTests := scriptTestParallelViolations(t, ".")
 	if scriptTests == 0 {
