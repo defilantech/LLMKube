@@ -73,7 +73,10 @@ empty: the controller treats it as `llamacpp`, and the metal-agent treats it as
 
 A runtime served only by the metal-agent (no in-cluster backend) also goes in
 `IsMetalOnlyRuntime` in `api/v1alpha1/constants.go`, so the controller refuses
-it on non-Metal Models instead of falling through to llama.cpp.
+it on non-Metal Models instead of falling through to llama.cpp. A metal-agent
+runtime that also has an in-cluster backend (today `tensorfold`) stays in that
+list for the agent and is named in `HasInClusterBackend`, so placement lets it
+through on non-Metal Models.
 
 ### 6. Regenerate and sync
 
@@ -114,10 +117,14 @@ Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 | `tgi` | TGI | 80 | HTTP /health | No (HF download) | tgi:queue_size |
 | `sglang` | SGLang | 30000 | HTTP /health_generate | Yes (curl) | sglang:num_running_reqs |
 | `generic` | Any container | 8080 | TCP socket | No (opt in with `spec.stageModel`) | — |
+| `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /health | Yes | none |
 
 The metal-agent runtimes `mlx-server`, `omlx`, `vllm-swift`, `ollama`, and
 `tensorfold` are served through the out-of-cluster `metal-agent` rather than
-as pods, and need a Model with `hardware.accelerator: metal`. In LLMKube, the
+as pods when the Model has `hardware.accelerator: metal`. `tensorfold` alone
+also has an in-cluster backend (`TensorFoldBackend`), used for any other
+Model; `HasInClusterBackend` in `api/v1alpha1/constants.go` marks it, so
+placement does not refuse it off Metal. In LLMKube, the
 agent executors for `mlx-server`, `omlx`, `vllm-swift`, and `tensorfold` run
 on Apple Silicon hosts (macOS), while `ollama` talks to a host daemon on
 macOS or Linux. See `deployment/macos/README.md`.

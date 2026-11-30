@@ -165,6 +165,8 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 		return &TGIBackend{}
 	case RuntimeSGLANG:
 		return &SGLangBackend{}
+	case inferencev1alpha1.RuntimeTensorFold:
+		return &TensorFoldBackend{}
 	case "generic":
 		return &GenericBackend{}
 	default:
@@ -178,7 +180,7 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 // instead of the primary file (#1157).
 func directoryOrientedRuntime(runtime string) bool {
 	switch runtime {
-	case RuntimeVLLM, RuntimeSGLANG:
+	case RuntimeVLLM, RuntimeSGLANG, inferencev1alpha1.RuntimeTensorFold:
 		return true
 	default:
 		return false
@@ -186,9 +188,11 @@ func directoryOrientedRuntime(runtime string) bool {
 }
 
 // validateRuntimePlacement rejects a metal-agent-only runtime (mlx-server,
-// omlx, vllm-swift, ollama, tensorfold) on a Model the metal-agent will not
-// pick up. Those runtimes have no in-cluster backend: resolveBackend would fall
-// through to llama.cpp and serve something other than what the CR asked for. Placement is
+// omlx, vllm-swift, ollama) on a Model the metal-agent will not pick up. Those
+// runtimes have no in-cluster backend: resolveBackend would fall through to
+// llama.cpp and serve something other than what the CR asked for. tensorfold
+// has both: the agent serves it on a Metal Model (the reconciler takes that
+// path before this check) and TensorFoldBackend everywhere else. Placement is
 // decided by the referenced Model's accelerator (the same test the agent's
 // watcher applies), which CEL on the InferenceService cannot see, so this runs
 // in the validating webhook and again at reconcile. A nil Model (not created
@@ -205,7 +209,7 @@ func validateRuntimePlacement(isvc *inferencev1alpha1.InferenceService, model *i
 			return err
 		}
 	}
-	if !inferencev1alpha1.IsMetalOnlyRuntime(runtime) || model == nil || isMetalModel(model) {
+	if !inferencev1alpha1.IsMetalOnlyRuntime(runtime) || inferencev1alpha1.HasInClusterBackend(runtime) || model == nil || isMetalModel(model) {
 		return nil
 	}
 	accel := "accelerator unset"
@@ -215,7 +219,7 @@ func validateRuntimePlacement(isvc *inferencev1alpha1.InferenceService, model *i
 	return fmt.Errorf(
 		"spec.runtime %q is served only by the metal-agent, but Model %q has "+
 			"hardware.%s; set the Model's hardware.accelerator to metal, or choose an in-cluster "+
-			"runtime (llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic)",
+			"runtime (llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic, tensorfold)",
 		runtime, model.Name, accel)
 }
 

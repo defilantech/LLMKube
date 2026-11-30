@@ -581,6 +581,8 @@ type MultiNodeRecreateStatus struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.stageModel) && self.stageModel && has(self.skipModelInit) && self.skipModelInit)",message="stageModel and skipModelInit cannot both be true: one asks the operator to stage the Model, the other declines staging"
 // +kubebuilder:validation:XValidation:rule="!has(self.endpoint) || !has(self.endpoint.apiKeySecretRef) || (has(self.runtime) && self.runtime in ['vllm','sglang'])",message="endpoint.apiKeySecretRef is supported for runtime vllm and sglang in this release"
 // +kubebuilder:validation:XValidation:rule="!has(self.endpoint) || !has(self.endpoint.apiKeySecretRef) || !has(self.runtime) || self.runtime != 'sglang' || !has(self.command) || self.command.size() == 0",message="with spec.command set, LLMKube cannot configure SGLang endpoint authentication; drop spec.command, or remove endpoint.apiKeySecretRef and configure authentication in your custom command"
+// +kubebuilder:validation:XValidation:rule="!has(self.tensorFoldConfig) || (has(self.runtime) && self.runtime == 'tensorfold')",message="tensorFoldConfig is only used with runtime tensorfold"
+// +kubebuilder:validation:XValidation:rule="!has(self.tensorFoldConfig) || !has(self.tensorFoldConfig.unifiedMemory) || !self.tensorFoldConfig.unifiedMemory || (has(self.resources) && (has(self.resources.memory) || has(self.resources.hostMemory)))",message="tensorFoldConfig.unifiedMemory needs resources.memory or resources.hostMemory: the engine's CUDA cap is derived from the pod's memory limit"
 type InferenceServiceSpec struct {
 	// ModelRef references the Model CR that contains the model to serve
 	// +kubebuilder:validation:Required
@@ -874,8 +876,11 @@ type InferenceServiceSpec struct {
 
 	// SpeculativeDecoding configures speculative decoding for the llama.cpp
 	// runtime using MTP (Multi-Token Prediction) or draft-model decoding.
-	// Maps to llama.cpp --spec-type and --spec-draft-n-max flags. Only the
-	// "llamacpp" runtime supports this field; other runtimes must not set it.
+	// Maps to llama.cpp --spec-type and --spec-draft-n-max flags. The
+	// "tensorfold" runtime reads only draftModelRef (with a draft type such as
+	// draft-dflash): the operator stages that Model and passes its directory
+	// to --drafter; draftModel and numSpeculativeTokens are not used there.
+	// Other runtimes must not set it.
 	// +optional
 	SpeculativeDecoding *SpeculativeDecodingSpec `json:"speculativeDecoding,omitempty"`
 
@@ -1128,6 +1133,12 @@ type InferenceServiceSpec struct {
 	// Only used when Runtime is "sglang".
 	// +optional
 	SGLangConfig *SGLangConfig `json:"sglangConfig,omitempty"`
+
+	// TensorFoldConfig holds configuration for the TensorFold runtime on GPU
+	// nodes. Only used when Runtime is "tensorfold" and the Model is not a
+	// Metal Model (those are served by the metal-agent).
+	// +optional
+	TensorFoldConfig *TensorFoldConfig `json:"tensorFoldConfig,omitempty"`
 
 	// ImagePullSecrets for pulling container images from private registries.
 	// +optional
@@ -1960,6 +1971,30 @@ type SpeculativeConfig struct {
 	// +kubebuilder:default=4
 	// +optional
 	NumSpeculativeTokens *int32 `json:"numSpeculativeTokens,omitempty"`
+}
+
+// TensorFoldConfig holds configuration for TensorFold's native CUDA engine.
+type TensorFoldConfig struct {
+	// UnifiedMemory says the GPU shares host memory (DGX Spark, GB10). There
+	// the pod's memory limit does not bound CUDA allocations, so the operator
+	// caps the engine itself: TENSORFOLD_CUDA_MEMORY_LIMIT_GB is set to the
+	// pod's memory limit less a tenth of it (at least 4 GiB), in whole GiB.
+	// Leave it unset on a discrete GPU, where the pod's memory is host RAM and
+	// says nothing about the card. A TENSORFOLD_CUDA_MEMORY_LIMIT_GB entry in
+	// spec.env wins over the derived value.
+	// +optional
+	UnifiedMemory bool `json:"unifiedMemory,omitempty"`
+
+	// DropPageCacheBeforeBoot syncs and drops the node's page cache after the
+	// pod has staged its weights and right before the engine starts. On a GPU
+	// that shares host memory, staged weights stay in the page cache, which
+	// CUDA's free memory does not count, so the engine can refuse a start on a
+	// node with plenty available but little free. It adds one privileged init
+	// container (the namespace's Pod Security level must allow privileged
+	// pods), and the drop is node-wide, as with
+	// spec.multiNode.memory.dropPageCacheBeforeBoot.
+	// +optional
+	DropPageCacheBeforeBoot bool `json:"dropPageCacheBeforeBoot,omitempty"`
 }
 
 // TGIConfig holds configuration for the HuggingFace Text Generation Inference server.

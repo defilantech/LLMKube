@@ -406,7 +406,9 @@ func (r *ModelRouterReconciler) resolveInferenceServiceAddress(
 // agree or the router rewrites to a name oMLX rejects. Ollama serves
 // inferencev1alpha1.OllamaModelTag, the one function the agent's executor
 // also pulls by: the tag of a hailo:// source, else the Model name mapped
-// through the catalog table (#2586). llama.cpp ignores the field. A missing
+// through the catalog table (#2586). TensorFold answers to its --name, which
+// the agent and TensorFoldBackend both set to the modelRef unless the user
+// passes one (tensorFoldServedName). llama.cpp ignores the field. A missing
 // InferenceService or Model, or an empty ModelRef, degrades to "" (the
 // InferenceService name fallback) rather than failing the compile; the
 // address path already reports the backend unhealthy.
@@ -425,6 +427,8 @@ func (r *ModelRouterReconciler) localBackendServedModel(
 			return names[0]
 		}
 		return ""
+	case inferencev1alpha1.RuntimeTensorFold:
+		return tensorFoldServedName(isvc)
 	case inferencev1alpha1.RuntimeOMLX, inferencev1alpha1.RuntimeOllama:
 	default:
 		return ""

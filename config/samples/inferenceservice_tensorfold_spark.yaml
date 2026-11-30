@@ -1,0 +1,71 @@
+# TensorFold's native CUDA engine on one DGX Spark (GB10), with a DFlash2
+# drafter. runtime: tensorfold on a non-Metal Model runs in-cluster; a Metal
+# Model with the same runtime goes to the metal-agent instead.
+#
+# - The operator stages both repositories and passes their directories to
+#   `tensorfold-native serve` and `--drafter`. spec.files is what makes it stage
+#   a repository as a directory: TensorFold does not download, so a bare repo
+#   id with no files cannot serve (the operator warns TensorFoldModelNotStaged).
+# - On GB10 the GPU shares host memory and the pod's memory limit does not
+#   bound CUDA allocations, so tensorFoldConfig.unifiedMemory has the operator
+#   cap the engine (TENSORFOLD_CUDA_MEMORY_LIMIT_GB) at the memory limit less
+#   a tenth: 90 GiB here. Leave it off on a discrete GPU.
+# - The image defaults to upstream's signed release image, pinned by digest.
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen38-27b-mlx-4bit
+  namespace: default
+spec:
+  source: "TensorFold/Qwen3.8-27B-MLX-4bit"
+  format: safetensors
+  # The first entry is the primary and must match exactly one file.
+  files: ["config.json", "*.json", "*.safetensors", "*.jinja"]
+  hardware:
+    accelerator: cuda
+    gpu:
+      enabled: true
+      count: 1
+      vendor: nvidia
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen38-27b-dflash2
+  namespace: default
+spec:
+  source: "z-lab/Qwen3.8-27B-DFlash2"
+  format: safetensors
+  files: ["config.json", "*.safetensors"]
+  hardware:
+    accelerator: cuda
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen38-27b-tf
+  namespace: default
+spec:
+  modelRef: qwen38-27b-mlx-4bit
+  runtime: tensorfold
+  contextSize: 262144
+  # parallelSlots left unset: the engine serves up to 8 that fit. A number is
+  # a fixed count it refuses at load when fewer fit.
+  speculativeDecoding:
+    type: draft-dflash
+    draftModelRef: qwen38-27b-dflash2
+  extraArgs: ["--kv-cache", "fp8"]
+  tensorFoldConfig:
+    unifiedMemory: true
+    # Staged weights stay in the page cache, which CUDA's free memory does not
+    # count on GB10; drop it before the engine starts (a privileged init
+    # container: the namespace's Pod Security level must allow it).
+    dropPageCacheBeforeBoot: true
+  endpoint:
+    port: 8080
+    type: ClusterIP
+  resources:
+    gpu: 1
+    cpu: "8"
+    memory: 100Gi
