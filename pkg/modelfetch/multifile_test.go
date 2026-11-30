@@ -166,11 +166,8 @@ func await(t *testing.T, what string, cond func() bool) {
 }
 
 // runMultiPlan runs one plan through Run and returns what it printed.
-func runMultiPlan(t *testing.T, plan Plan, fs CacheFS, env map[string]string) (string, string, error) {
+func runMultiPlan(t *testing.T, plan Plan, fs CacheFS) (string, string, error) {
 	t.Helper()
-	for key, value := range env {
-		t.Setenv(key, value)
-	}
 	data, err := json.Marshal(plan)
 	if err != nil {
 		t.Fatalf("marshal plan: %v", err)
@@ -314,7 +311,7 @@ func TestMultiFile_PlanValidation(t *testing.T) {
 			"every file of an s3 set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, stderr, err := runMultiPlan(t, tc.plan, &fakeFS{known: true}, nil)
+			_, stderr, err := runMultiPlan(t, tc.plan, &fakeFS{known: true})
 			if err == nil {
 				t.Fatalf("Run accepted an invalid plan: %+v", tc.plan)
 			}
@@ -369,7 +366,7 @@ func TestMultiFile_PostRenameSizeMismatch(t *testing.T) {
 	dest := filepath.Join(dir, "a.bin")
 	fs := lyingFS{fakeFS: &fakeFS{known: true}, path: dest, size: int64(len(body)) + 1}
 
-	_, stderr, err := runMultiPlan(t, plan, fs, nil)
+	_, stderr, err := runMultiPlan(t, plan, fs)
 	if err == nil {
 		t.Fatal("a published file with the wrong size must fail the run")
 	}
@@ -460,6 +457,37 @@ func TestMultiFile_ByteCapHeadOfLine(t *testing.T) {
 	}
 }
 
+// A warm file whose recorded size exceeds the cap must be clamped to the cap
+// and dispatched alone, as the shell's llmkube_pool_clamp does. Unclamped, the
+// pool can never admit it and the run never finishes.
+func TestMultiFile_WarmOversizedFileUnderCapStartsAlone(t *testing.T) {
+	files := map[string][]byte{"a.bin": bytes.Repeat([]byte("a"), 10)}
+	o := newTempOrigin(t, files)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.bin"), files["a.bin"], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.bin.llmkube-size"), []byte("10"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := multiPlan(dir, o.srv.URL, 2, 4, plainFile("a.bin"))
+	handle := startMultiPlan(t, plan, &fakeFS{known: true})
+
+	await(t, "the warm file to be dispatched and kept", func() bool {
+		return strings.Contains(handle.stdout.String(), "already cached, skipping download")
+	})
+	if err := handle.wait(t); err != nil {
+		t.Fatalf("the capped warm run failed: %v", err)
+	}
+	if got := o.getCount("a.bin") + o.headCount("a.bin"); got != 0 {
+		t.Errorf("a warm file under the cap made %d request(s)", got)
+	}
+	if got := strings.Count(handle.stdout.String(), "Waiting to start"); got != 0 {
+		t.Errorf("a file clamped to the cap waited %d time(s) instead of starting alone:\n%s",
+			got, handle.stdout.String())
+	}
+}
+
 func TestMultiFile_NoCapMeansNoSizeProbe(t *testing.T) {
 	o := newTempOrigin(t, map[string][]byte{
 		"a.bin": bytes.Repeat([]byte("a"), 10),
@@ -468,7 +496,7 @@ func TestMultiFile_NoCapMeansNoSizeProbe(t *testing.T) {
 	o.releaseAll()
 	dir := t.TempDir()
 	plan := multiPlan(dir, o.srv.URL, 2, 0, plainFile("a.bin"), plainFile("b.bin"))
-	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil); err != nil {
+	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
 		t.Fatalf("the uncapped run failed: %v", err)
 	}
 	for _, name := range []string{"a.bin", "b.bin"} {
@@ -528,7 +556,7 @@ func TestMultiFile_SizeRecordBackfillAndStale(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.bin"), []byte("origin-weights"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+	stdout, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 	if err != nil {
 		t.Fatalf("a warm legacy cache must be kept: %v", err)
 	}
@@ -546,7 +574,7 @@ func TestMultiFile_SizeRecordBackfillAndStale(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.bin.llmkube-size"), []byte("999"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil); err != nil {
+	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
 		t.Fatalf("a stale record must re-download: %v", err)
 	}
 	if o.getCount("a.bin") != 1 {
@@ -577,7 +605,7 @@ func TestMultiFile_PostLoopSweepScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := multiPlan(dir, o.srv.URL, 1, 0, plainFile("a.bin"))
-	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil); err != nil {
+	if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
 		t.Fatalf("the run failed: %v", err)
 	}
 	if _, err := os.Stat(inside); !os.IsNotExist(err) {

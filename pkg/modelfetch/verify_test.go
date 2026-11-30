@@ -35,7 +35,7 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		plan := Plan{Mode: ModeVerifyPVC, DestPath: path, SHA256: digest}
-		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err != nil {
 			t.Fatalf("verify failed: %v", err)
 		}
@@ -54,7 +54,7 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 	t.Run("a missing artifact fails", func(t *testing.T) {
 		plan := Plan{Mode: ModeVerifyPVC,
 			DestPath: filepath.Join(t.TempDir(), "absent.gguf"), SHA256: digest}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("a missing pvc:// artifact must fail")
 		}
@@ -65,7 +65,7 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 
 	t.Run("a directory fails", func(t *testing.T) {
 		plan := Plan{Mode: ModeVerifyPVC, DestPath: t.TempDir(), SHA256: digest}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("a directory must fail")
 		}
@@ -81,7 +81,7 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		plan := Plan{Mode: ModeVerifyPVC, DestPath: path, SHA256: digest}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("a digest mismatch must fail")
 		}
@@ -107,7 +107,7 @@ func TestVerifyPVC_Outcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		plan := Plan{Mode: ModeVerifyPVC, DestPath: path, SHA256: digest}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("an unreadable artifact must fail")
 		}
@@ -126,10 +126,10 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 			"a.bin":             []byte("primary"),
 			"shards/b.bin":      []byte("shard"),
 			"shards/deep/c.bin": []byte("nested"),
-		}, 0o755)
+		})
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			Files: []FileSpec{{Path: "a.bin"}, {Path: "shards/b.bin"}, {Path: "shards/deep/c.bin"}}}
-		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err != nil {
 			t.Fatalf("verify failed: %v", err)
 		}
@@ -139,10 +139,10 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 	})
 
 	t.Run("a missing file says missing", func(t *testing.T) {
-		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")}, 0o755)
+		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")})
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			Files: []FileSpec{{Path: "a.bin"}, {Path: "absent.bin"}}}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("a missing staged file must fail")
 		}
@@ -155,16 +155,17 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root searches a mode-0000 directory")
 		}
-		dir := setupPrefetchDir(t, map[string][]byte{"shards/b.bin": []byte("shard")}, 0o755)
+		dir := setupPrefetchDir(t, map[string][]byte{"shards/b.bin": []byte("shard")})
 		blocked := filepath.Join(dir, "shards")
 		//nolint:gosec // G302: a mode-000 directory is the fixture
 		if err := os.Chmod(blocked, 0o000); err != nil {
 			t.Fatal(err)
 		}
+		//nolint:gosec // G302: restoring the fixture's mode so the temp dir can be removed
 		t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			Files: []FileSpec{{Path: "shards/b.bin"}}}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("an unreadable staged file must fail")
 		}
@@ -180,16 +181,17 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root reads a mode-0000 file")
 		}
-		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")}, 0o755)
+		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")})
 		path := filepath.Join(dir, "a.bin")
 		//nolint:gosec // G302: a mode-000 file is the fixture
 		if err := os.Chmod(path, 0o000); err != nil {
 			t.Fatal(err)
 		}
+		//nolint:gosec // G302: restoring the fixture's mode so the temp dir can be removed
 		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			Files: []FileSpec{{Path: "a.bin"}}}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("an unreadable staged file must fail")
 		}
@@ -200,11 +202,11 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 
 	t.Run("a pinned primary verifies its digest", func(t *testing.T) {
 		body := []byte("primary")
-		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": body}, 0o755)
+		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": body})
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			DestPath: filepath.Join(dir, "a.bin"), SHA256: digestOf(body),
 			Files: []FileSpec{{Path: "a.bin"}}}
-		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		stdout, _, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err != nil {
 			t.Fatalf("verify failed: %v", err)
 		}
@@ -214,11 +216,11 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 	})
 
 	t.Run("a pinned primary with the wrong digest fails", func(t *testing.T) {
-		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")}, 0o755)
+		dir := setupPrefetchDir(t, map[string][]byte{"a.bin": []byte("primary")})
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m",
 			DestPath: filepath.Join(dir, "a.bin"), SHA256: digestOf([]byte("other")),
 			Files: []FileSpec{{Path: "a.bin"}}}
-		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil)
+		_, stderr, err := runMultiPlan(t, plan, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("a wrong prefetched digest must fail")
 		}
@@ -228,17 +230,17 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 	})
 
 	t.Run("an empty file list passes", func(t *testing.T) {
-		dir := setupPrefetchDir(t, nil, 0o755)
+		dir := setupPrefetchDir(t, nil)
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir, ModelName: "m"}
-		if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil); err != nil {
+		if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err != nil {
 			t.Fatalf("an empty file list must pass: %v", err)
 		}
 	})
 
 	t.Run("a plan without a model name fails", func(t *testing.T) {
-		dir := setupPrefetchDir(t, nil, 0o755)
+		dir := setupPrefetchDir(t, nil)
 		plan := Plan{Mode: ModeVerifyPrefetch, CacheDir: dir}
-		if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}, nil); err == nil {
+		if _, _, err := runMultiPlan(t, plan, &fakeFS{known: true}); err == nil {
 			t.Fatal("a verify-prefetch plan without a model name must fail")
 		}
 	})
@@ -246,16 +248,16 @@ func TestVerifyPrefetch_Outcomes(t *testing.T) {
 
 // setupPrefetchDir builds a prefetch cache dir one level under its mount, the
 // layout the controller produces.
-func setupPrefetchDir(t *testing.T, files map[string][]byte, dirPerm os.FileMode) string {
+func setupPrefetchDir(t *testing.T, files map[string][]byte) string {
 	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "cache-key")
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for name, content := range files {
 		path := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, content, 0o644); err != nil {
@@ -288,6 +290,16 @@ func (p *prepFS) Chmod(path string, mode os.FileMode) error {
 
 func (p *prepFS) Stat(string) (os.FileInfo, error) { return p.info, nil }
 
+// modeInfo is a FileInfo with a chosen mode, so a case can present the setgid
+// bit a kubelet puts on an fsGroup volume's directories.
+type modeInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (m modeInfo) Mode() os.FileMode { return m.mode }
+func (m modeInfo) IsDir() bool       { return m.mode.IsDir() }
+
 func TestCachePrep_ChownAndChmod(t *testing.T) {
 	dir, err := os.Stat(t.TempDir())
 	if err != nil {
@@ -297,7 +309,7 @@ func TestCachePrep_ChownAndChmod(t *testing.T) {
 	t.Run("a known fsGroup gets 0:group and the group bits", func(t *testing.T) {
 		fs := &prepFS{fakeFS: fakeFS{known: true}, info: dir}
 		plan := Plan{Mode: ModeCachePrep, PrepPath: "/models", PrepFSGroup: 7, PrepOwnerUID: 65532}
-		if _, _, err := runMultiPlan(t, plan, fs, nil); err != nil {
+		if _, _, err := runMultiPlan(t, plan, fs); err != nil {
 			t.Fatalf("cache-prep failed: %v", err)
 		}
 		if fs.chownPath != "/models" || fs.chownUID != 0 || fs.chownGID != 7 {
@@ -311,7 +323,7 @@ func TestCachePrep_ChownAndChmod(t *testing.T) {
 	t.Run("no fsGroup gets the downloader's uid and 0770", func(t *testing.T) {
 		fs := &prepFS{fakeFS: fakeFS{known: true}, info: dir}
 		plan := Plan{Mode: ModeCachePrep, PrepPath: "/models", PrepOwnerUID: 65532}
-		if _, _, err := runMultiPlan(t, plan, fs, nil); err != nil {
+		if _, _, err := runMultiPlan(t, plan, fs); err != nil {
 			t.Fatalf("cache-prep failed: %v", err)
 		}
 		if fs.chownPath != "/models" || fs.chownUID != 65532 || fs.chownGID != 0 {
@@ -324,18 +336,35 @@ func TestCachePrep_ChownAndChmod(t *testing.T) {
 
 	t.Run("a plan without a path uses the mount root", func(t *testing.T) {
 		fs := &prepFS{fakeFS: fakeFS{known: true}, info: dir}
-		if _, _, err := runMultiPlan(t, Plan{Mode: ModeCachePrep, PrepOwnerUID: 1}, fs, nil); err != nil {
+		if _, _, err := runMultiPlan(t, Plan{Mode: ModeCachePrep, PrepOwnerUID: 1}, fs); err != nil {
 			t.Fatalf("cache-prep failed: %v", err)
 		}
 		if fs.chownPath != defaultPrepPath {
 			t.Errorf("chown path = %q, want %q", fs.chownPath, defaultPrepPath)
 		}
 	})
+
+	t.Run("a setgid directory keeps the bit", func(t *testing.T) {
+		// The kubelet mounts an fsGroup volume with S_ISGID on its
+		// directories. The shell's chmod g+rwX only adds bits, so the
+		// replacement must not rewrite the mode from its permission bits.
+		info := modeInfo{FileInfo: dir, mode: os.ModeDir | os.ModeSetgid | 0o775}
+		fs := &prepFS{fakeFS: fakeFS{known: true}, info: info}
+		plan := Plan{Mode: ModeCachePrep, PrepPath: "/models", PrepFSGroup: 7, PrepOwnerUID: 65532}
+		if _, _, err := runMultiPlan(t, plan, fs); err != nil {
+			t.Fatalf("cache-prep failed: %v", err)
+		}
+		want := os.ModeSetgid | 0o775
+		if fs.chmodMode != want {
+			t.Errorf("chmod mode = %v (%04o), want %v (%04o); setgid was dropped",
+				fs.chmodMode, fs.chmodMode.Perm(), want, want.Perm())
+		}
+	})
 }
 
 func TestHelperModes_DoneAndFail(t *testing.T) {
 	t.Run("done prints the success line", func(t *testing.T) {
-		stdout, stderr, err := runMultiPlan(t, Plan{Mode: ModeDone}, &fakeFS{known: true}, nil)
+		stdout, stderr, err := runMultiPlan(t, Plan{Mode: ModeDone}, &fakeFS{known: true})
 		if err != nil {
 			t.Fatalf("done failed: %v", err)
 		}
@@ -350,7 +379,7 @@ func TestHelperModes_DoneAndFail(t *testing.T) {
 	t.Run("fail prints the message verbatim and exits non-zero", func(t *testing.T) {
 		message := "ERROR: InvalidFileSet - model spec.files/spec.mmproj configuration is invalid."
 		stdout, stderr, err := runMultiPlan(t,
-			Plan{Mode: ModeFail, FailMessage: message}, &fakeFS{known: true}, nil)
+			Plan{Mode: ModeFail, FailMessage: message}, &fakeFS{known: true})
 		if err == nil {
 			t.Fatal("fail must return a non-nil error")
 		}
@@ -363,7 +392,7 @@ func TestHelperModes_DoneAndFail(t *testing.T) {
 	})
 
 	t.Run("fail without a message fails validation", func(t *testing.T) {
-		if _, _, err := runMultiPlan(t, Plan{Mode: ModeFail}, &fakeFS{known: true}, nil); err == nil {
+		if _, _, err := runMultiPlan(t, Plan{Mode: ModeFail}, &fakeFS{known: true}); err == nil {
 			t.Fatal("a fail plan without a message must be rejected")
 		}
 	})

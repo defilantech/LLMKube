@@ -163,7 +163,11 @@ func (f *fetcher) cachePrep() error {
 		if err != nil {
 			return err
 		}
-		mode := fi.Mode().Perm() | 0o060
+		// chmod g+rwX only adds bits, so the setgid (and setuid, sticky) bits
+		// the volume arrived with survive; the kubelet sets S_ISGID on an
+		// fsGroup volume's directories.
+		mode := fi.Mode() & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+		mode |= 0o060
 		if fi.IsDir() || fi.Mode().Perm()&0o111 != 0 {
 			mode |= 0o010
 		}

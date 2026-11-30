@@ -235,25 +235,33 @@ func (f *fetcher) announcePool(run *multiRun) {
 
 // poolFileSize is the size the pool reserves for spec before it dispatches it.
 // A present file under IfNotPresent is sized from its size record without a
-// request, because it is then kept as it is; anything else is probed, and a
-// probe that fails or cannot be compared counts as the whole cap, so that file
-// starts alone.
+// request, because it is then kept as it is; a present file whose record does
+// not vouch for it counts as the whole cap, and an absent file is probed. Every
+// size is clamped to the cap, so a file larger than it, or one whose size could
+// not be read, starts alone.
 func (f *fetcher) poolFileSize(ctx context.Context, run *multiRun, spec FileSpec) int64 {
 	if !f.plan.onChange() {
 		dest := filepath.Join(f.plan.CacheDir, spec.Path)
 		if fi, err := f.fs.Stat(dest); err == nil {
 			if raw, ok := readSizeRecord(dest); ok && raw == strconv.FormatInt(fi.Size(), 10) {
-				return fi.Size()
+				return clampPoolSize(fi.Size(), run.cap)
 			}
 			return run.cap
 		}
 	}
 	size, err := f.probeFileSize(ctx, spec, run)
-	if err != nil || size < 0 {
+	if err != nil {
 		return run.cap
 	}
-	if len(strconv.FormatInt(size, 10)) > maxSizeDigits || size > run.cap {
-		return run.cap
+	return clampPoolSize(size, run.cap)
+}
+
+// clampPoolSize mirrors the shell's llmkube_pool_clamp: a size that is negative,
+// too long to compare, or larger than the cap counts as the whole cap, so the
+// file runs alone instead of waiting for room it can never have.
+func clampPoolSize(size, cap int64) int64 {
+	if size < 0 || size > cap || len(strconv.FormatInt(size, 10)) > maxSizeDigits {
+		return cap
 	}
 	return size
 }
@@ -340,7 +348,7 @@ func (f *fetcher) revalidateOne(ctx context.Context, run *multiRun, spec FileSpe
 	if f.plan.SourceKind == SourceKindS3 {
 		cause = f.downloadS3(ctx, run, spec, dest, client, target, token)
 	} else {
-		cause = f.downloadResumable(ctx, run, spec, dest, client, target, token, probe, false)
+		cause = f.downloadResumable(ctx, run, spec, dest, client, target, token, probe)
 	}
 	if cause != nil {
 		return f.keepCachedMulti(run, spec, dest, cause)
@@ -351,7 +359,7 @@ func (f *fetcher) revalidateOne(ctx context.Context, run *multiRun, spec FileSpe
 
 // transferHTTP is the per-file IfNotPresent HTTP/HF transfer.
 func (f *fetcher) transferHTTP(ctx context.Context, run *multiRun, spec FileSpec, dest string) error {
-	if err := f.prepareDestination(run, dest); err != nil {
+	if err := f.prepareDestination(run, dest, spec.Path); err != nil {
 		return err
 	}
 	client, target, token, err := f.fileTarget(run, spec)
@@ -360,7 +368,7 @@ func (f *fetcher) transferHTTP(ctx context.Context, run *multiRun, spec FileSpec
 	}
 	f.info("Downloading model artifact %s...", spec.Path)
 	probe := f.probe(ctx, client, target, token, "")
-	if cause := f.downloadResumable(ctx, run, spec, dest, client, target, token, probe, true); cause != nil {
+	if cause := f.downloadResumable(ctx, run, spec, dest, client, target, token, probe); cause != nil {
 		return f.downloadFailed(spec.Path, cause)
 	}
 	return nil
@@ -370,7 +378,7 @@ func (f *fetcher) transferHTTP(ctx context.Context, run *multiRun, spec FileSpec
 // generated shell keeps a plain transfer for S3, because a ranged SigV4 read is
 // unverified.
 func (f *fetcher) transferS3(ctx context.Context, run *multiRun, spec FileSpec, dest string) error {
-	if err := f.prepareDestination(run, dest); err != nil {
+	if err := f.prepareDestination(run, dest, spec.Path); err != nil {
 		return err
 	}
 	client, target, token, err := f.fileTarget(run, spec)
@@ -386,10 +394,10 @@ func (f *fetcher) transferS3(ctx context.Context, run *multiRun, spec FileSpec, 
 
 // prepareDestination is the shell's llmkube_prepare_download: a serving pod on
 // a FUSE cache refuses before it writes anything, and every other run creates
-// the file's directory.
-func (f *fetcher) prepareDestination(run *multiRun, dest string) error {
+// the file's directory. rel is the plan's path, which the refusal names.
+func (f *fetcher) prepareDestination(run *multiRun, dest, rel string) error {
 	if run.fuseReader {
-		return f.refuseStagingRel(filepath.Base(dest))
+		return f.refuseStagingRel(rel)
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), cacheDirPerm); err != nil {
 		return f.multiFailure(err)
@@ -400,7 +408,7 @@ func (f *fetcher) prepareDestination(run *multiRun, dest string) error {
 // downloadResumable assembles one file's bytes and publishes them.
 func (f *fetcher) downloadResumable(
 	ctx context.Context, run *multiRun, spec FileSpec, dest string,
-	client *http.Client, target, token string, probe ProbeResult, announce bool,
+	client *http.Client, target, token string, probe ProbeResult,
 ) error {
 	partial, err := f.assemble(ctx, client, target, token, dest, probe, run.logged, spec.Path, run.count, run.conc > 1)
 	if err != nil {
