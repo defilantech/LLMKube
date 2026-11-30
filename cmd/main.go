@@ -56,6 +56,7 @@ import (
 	"github.com/defilantech/llmkube/internal/ocipublish"
 	"github.com/defilantech/llmkube/internal/tracing"
 	"github.com/defilantech/llmkube/internal/watchcanary"
+	"github.com/defilantech/llmkube/pkg/modelfetch"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -140,6 +141,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "list-repo-files" {
 		if err := controller.RunListRepoFiles(context.Background(), os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "fetch" {
+		// modelfetch.Run writes its own operator-facing error line.
+		if err := modelfetch.Run(context.Background(), os.Args[2:]); err != nil {
 			os.Exit(1)
 		}
 		return
