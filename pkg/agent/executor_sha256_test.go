@@ -36,8 +36,8 @@ import (
 	"testing"
 )
 
-// sha256Hex is defined in s3.go (used for AWS SigV4 payload hashing) and
-// reused here for computing expected test digests.
+// sha256Hex (the lowercase hex SHA256 of the given bytes) is the test helper
+// defined in executor_s3_test.go and reused here for expected digests.
 
 // withHashFileCounter swaps the hashFile seam for one that counts calls
 // while still computing the real digest, restoring the original on cleanup.
