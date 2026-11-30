@@ -150,13 +150,16 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 	@echo "ginkgo seed: $(GINKGO_SEED) (replay: make test GINKGO_SEED=$(GINKGO_SEED))"
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" GINKGO_SEED=$(GINKGO_SEED) go test -timeout $(GO_TEST_TIMEOUT) $(GO_TEST_FLAGS) $$(go list ./... | grep -v '/test/e2e$$') -coverprofile cover.out
 
-# The envtest suites only, so CI can run a second fixed seed over just the
-# specs whose ordering matters (#1693). Not part of the agent gate, which
-# stays single-pass.
+# The Ginkgo controller suite only, so CI can run a second fixed seed over just
+# the specs whose ordering matters (#1693). TestControllers is the one test the
+# seed orders (internal/controller/suite_test.go); the package's other tests
+# run in declaration order whatever the seed, so a second pass over them only
+# repeated the first and cost about eight minutes of CI (#2622). Not part of
+# the agent gate, which stays single-pass.
 .PHONY: test-envtest
-test-envtest: manifests generate fmt vet setup-envtest ## Run the envtest suites only (CI second seed pass, #1693).
+test-envtest: manifests generate fmt vet setup-envtest ## Run the Ginkgo controller suite only (CI second seed pass, #1693).
 	@echo "ginkgo seed: $(GINKGO_SEED) (replay: make test-envtest GINKGO_SEED=$(GINKGO_SEED))"
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" GINKGO_SEED=$(GINKGO_SEED) go test -timeout $(GO_TEST_TIMEOUT) $(GO_TEST_FLAGS) ./internal/controller/ -count=1
+	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" GINKGO_SEED=$(GINKGO_SEED) go test -timeout $(GO_TEST_TIMEOUT) $(GO_TEST_FLAGS) -run '^TestControllers$$' ./internal/controller/ -count=1
 
 # The gate and test-affected pin the seed inside the scripts (default 4242)
 # so go's test cache survives between rounds: go help test caches a result
@@ -198,6 +201,9 @@ test-affected: setup-envtest ## Test packages affected by changes since BASE_REF
 # timeout (#2141). check-test-metrics-bind_test.sh is the same kind of source
 # rule: a test manager that serves metrics on the default :8080 collides with
 # one in another package that go test runs in parallel (#2377).
+# check-test-envtest-target_test.sh is a source rule too: test-envtest's -run
+# filter must name the Ginkgo suite that exists, or CI's seed 22 pass would
+# go green having run nothing (#2622).
 # macos-sign_test.sh covers hack/macos-sign.sh, the release
 # hook that signs the darwin binaries (#2084), and its real-tool case runs only
 # on macOS with rcodesign on PATH; macos-notarize_test.sh and
@@ -212,12 +218,13 @@ test-affected: setup-envtest ## Test packages affected by changes since BASE_REF
 # report's package time budgets and its growth list against the last green
 # main run (#2382).
 .PHONY: test-scripts
-test-scripts: ## Run the shell regression tests (gate, test-affected, affected-packages, GINKGO_SEED single evaluation, envtest sharing, test metrics ports, macOS signing and notarization, pinned release tools, Go module download retries, govulncheck verdict and tracking issue, CI timing report, docs link check).
+test-scripts: ## Run the shell regression tests (gate, test-affected, affected-packages, GINKGO_SEED single evaluation, envtest sharing, the test-envtest filter, test metrics ports, macOS signing and notarization, pinned release tools, Go module download retries, govulncheck verdict and tracking issue, CI timing report, docs link check).
 	@bash scripts/gate_test.sh
 	@bash scripts/test-affected_test.sh
 	@bash scripts/affected-packages_test.sh
 	@bash scripts/check-ginkgo-seed_test.sh
 	@bash scripts/check-envtest-sharing_test.sh
+	@bash scripts/check-test-envtest-target_test.sh
 	@bash scripts/check-test-metrics-bind_test.sh
 	@bash scripts/macos-sign_test.sh
 	@bash scripts/macos-notarize_test.sh

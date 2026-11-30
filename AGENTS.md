@@ -50,7 +50,7 @@ contributors share. The human onboarding narrative lives in
 | Build the router-proxy              | `make build-router-proxy` |
 | Build the metal-agent               | `make build-metal-agent`  |
 | Unit tests (envtest, all packages)  | `make test`             |
-| envtest suites only (fixed seed)    | `make test-envtest`     |
+| Ginkgo suite only (fixed seed)      | `make test-envtest`     |
 | Affected packages while editing     | `make test-affected`    |
 | Agent gate (once per round)         | `make gate`             |
 | Agent tooling script tests          | `make test-scripts`     |
