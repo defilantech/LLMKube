@@ -17,6 +17,8 @@ limitations under the License.
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,6 +38,14 @@ import (
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
+
+// sha256Hex is the test helper the agent's digest expectations are built with:
+// the lowercase hex SHA256 of the given bytes. Production hashing lives in
+// pkg/modelfetch, and this package no longer has a signer that needs it.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
 
 // An s3:// source must be signed with AWS SigV4, never sent as a plain GET.
 //

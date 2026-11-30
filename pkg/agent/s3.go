@@ -25,23 +25,17 @@ package agent
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/defilantech/llmkube/internal/safehttp"
 	"github.com/defilantech/llmkube/pkg/hfsource"
+	"github.com/defilantech/llmkube/pkg/modelfetch"
 )
 
 // s3Credentials holds the resolved AWS credentials/endpoint for an s3:// source.
@@ -77,7 +71,7 @@ func sourceSecretKeyFor(namespace string, ref *corev1.LocalObjectReference) sour
 // lowercases schemes, so a case-variant scheme ("S3://...") must not dodge this
 // classifier and fall through to the plain-GET path.
 func isS3Source(source string) bool {
-	return len(source) >= len("s3://") && strings.EqualFold(source[:len("s3://")], "s3://")
+	return modelfetch.IsS3Source(source)
 }
 
 // parseS3Source splits s3://bucket/key into bucket and key. Endpoint, region,
@@ -85,36 +79,7 @@ func isS3Source(source string) bool {
 // (AWS_ENDPOINT_URL, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY).
 // Mirrors the controller's parseS3Source (internal/controller/source.go).
 func parseS3Source(source string) (bucket, key string, err error) {
-	if !isS3Source(source) {
-		return "", "", fmt.Errorf("not an S3 source: %s", source)
-	}
-
-	// Slice off the scheme by length rather than TrimPrefix: isS3Source already
-	// guarantees the prefix is present and case-folded, and slicing (unlike a
-	// case-sensitive TrimPrefix) leaves a case-variant scheme ("S3://...") with
-	// its bucket/key intact. S3 bucket and key are case-sensitive, so the rest
-	// of the source must not be lower-cased.
-	rest := source[len("s3://"):]
-	if rest == "" {
-		return "", "", fmt.Errorf("empty S3 source: %s", source)
-	}
-
-	slashIdx := strings.Index(rest, "/")
-	if slashIdx < 0 {
-		return "", "", fmt.Errorf("S3 source must include a key: %s (expected s3://bucket/key)", source)
-	}
-
-	bucket = rest[:slashIdx]
-	key = rest[slashIdx+1:]
-
-	if bucket == "" {
-		return "", "", fmt.Errorf("S3 source has empty bucket: %s", source)
-	}
-	if key == "" {
-		return "", "", fmt.Errorf("S3 source has empty key: %s", source)
-	}
-
-	return bucket, key, nil
+	return modelfetch.ParseS3Source(source)
 }
 
 // isHFAuthHostForEndpoint reports whether a bearer token should be attached to
@@ -210,7 +175,7 @@ func (e *MetalExecutor) s3DownloadClient(source string, creds s3Credentials) (*h
 	if perr != nil {
 		return nil, "", perr
 	}
-	objectURL := strings.TrimRight(creds.Endpoint, "/") + "/" + bucket + "/" + key
+	objectURL := modelfetch.S3ObjectURL(creds.Endpoint, bucket, key)
 	endpoint, err := url.Parse(creds.Endpoint)
 	if err != nil || endpoint.Host == "" {
 		return nil, "", fmt.Errorf("s3 source %q: AWS_ENDPOINT_URL %q is not an absolute URL", source, creds.Endpoint)
@@ -240,7 +205,7 @@ func (e *MetalExecutor) s3DownloadClient(source string, creds s3Credentials) (*h
 
 // withCACerts returns a RoundTripper whose TLS config trusts the supplied PEM CA
 // bundles, in addition to the system roots. When the s3 endpoint is a private
-// MinIO behind a self-signed CA, this is what lets the agent trust it — the
+// MinIO behind a self-signed CA, this is what lets the agent trust it: the
 // in-process equivalent of the init container's CURL_CA_BUNDLE (addCACertVolume,
 // internal/controller/model_storage.go).
 func withCACerts(base http.RoundTripper, caCerts [][]byte) http.RoundTripper {
@@ -251,41 +216,20 @@ func withCACerts(base http.RoundTripper, caCerts [][]byte) http.RoundTripper {
 	if t.TLSClientConfig == nil {
 		t.TLSClientConfig = &tls.Config{} //nolint:gosec // zero MinVersion means Go's client default, TLS 1.2
 	}
-	t.TLSClientConfig.RootCAs = withCACertPool(t.TLSClientConfig.RootCAs, caCerts)
+	t.TLSClientConfig.RootCAs = modelfetch.WithCACertPool(t.TLSClientConfig.RootCAs, caCerts)
 	return t
 }
 
-// withCACertPool returns a cert pool seeded with the system roots plus any
-// supplied PEM CA bundles. When the s3 endpoint is a private MinIO behind a
-// self-signed CA, this is what lets the agent trust it — the in-process
-// equivalent of the init container's CURL_CA_BUNDLE (addCACertVolume,
-// internal/controller/model_storage.go).
-func withCACertPool(base *x509.CertPool, caCerts [][]byte) *x509.CertPool {
-	pool := base
-	if pool == nil {
-		pool, _ = x509.SystemCertPool()
-	}
-	if pool == nil {
-		pool = x509.NewCertPool()
-	}
-	for _, ca := range caCerts {
-		pool.AppendCertsFromPEM(ca)
-	}
-	return pool
-}
-
 // sigv4RoundTripper signs each request to endpoint with AWS Signature Version 4
-// for the s3 service, then delegates to the wrapped transport. This is the
-// in-process equivalent of the init container's s3_curl helper (s3AuthFn in
-// internal/controller/model_storage.go), which passes the AWS keys to curl as
-// config on stdin rather than -u arguments (#2097), and is a faithful copy of
-// the controller's sigv4RoundTripper (internal/controller/model_controller.go);
-// the two share the origin check, safehttp.SameOrigin.
+// for the s3 service, then delegates to the wrapped transport. The signing
+// itself lives in pkg/modelfetch.SigV4RoundTripper, the one implementation the
+// controller and the agent share (#2616); this type keeps the agent's field
+// shape so every caller and test constructs it the same way it always has.
 //
 // A request to any other origin (a redirect the store answered with) passes
 // through unsigned and unmodified. The client runs every redirect hop through
 // this RoundTripper after it has already dropped Authorization for a
-// cross-host redirect, so signing here would hand the access key ID and a
+// cross-host redirect, so signing there would hand the access key ID and a
 // signature to whatever host the store named (#1955). A presigned-URL redirect
 // still works: it carries its own query-string signature.
 type sigv4RoundTripper struct {
@@ -297,54 +241,13 @@ type sigv4RoundTripper struct {
 }
 
 func (t *sigv4RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !safehttp.SameOrigin(req.URL, t.endpoint) {
-		return t.base.RoundTrip(req)
-	}
-	// Sign a clone: a RoundTripper must not modify the caller's request.
-	req = req.Clone(req.Context())
-
-	now := time.Now().UTC()
-	amzDate := now.Format("20060102T150405Z")
-	dateStamp := now.Format("20060102")
-
-	// S3 GET/HEAD carry no body; the payload hash is the SHA256 of the empty
-	// string. Model downloads are body-less GETs.
-	payloadHash := sha256Hex(nil)
-
-	req.Header.Set("x-amz-date", amzDate)
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-
-	canonicalHeaders, signedHeaders := canonicalHeaders(req)
-	canonicalRequest := strings.Join([]string{
-		req.Method,
-		canonicalURI(req.URL),
-		canonicalQuery(req.URL),
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
-	scope := dateStamp + "/" + t.region + "/s3/aws4_request"
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		sha256Hex([]byte(canonicalRequest)),
-	}, "\n")
-
-	signingKey := hmacSHA256([]byte("AWS4"+t.secretKey), dateStamp)
-	signingKey = hmacSHA256(signingKey, t.region)
-	signingKey = hmacSHA256(signingKey, "s3")
-	signingKey = hmacSHA256(signingKey, "aws4_request")
-
-	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
-
-	auth := "AWS4-HMAC-SHA256 Credential=" + t.accessKey + "/" + scope +
-		", SignedHeaders=" + signedHeaders +
-		", Signature=" + signature
-	req.Header.Set("Authorization", auth)
-
-	return t.base.RoundTrip(req)
+	return (&modelfetch.SigV4RoundTripper{
+		Base:      t.base,
+		Endpoint:  t.endpoint,
+		AccessKey: t.accessKey,
+		SecretKey: t.secretKey,
+		Region:    t.region,
+	}).RoundTrip(req)
 }
 
 // CloseIdleConnections forwards to the wrapped transport, so
@@ -354,72 +257,4 @@ func (t *sigv4RoundTripper) CloseIdleConnections() {
 	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		c.CloseIdleConnections()
 	}
-}
-
-// canonicalURI percent-encodes each path segment, matching AWS SigV4's
-// requirement that the path be URI-encoded (S3 path-style bucket included).
-func canonicalURI(u *url.URL) string {
-	segments := strings.Split(u.EscapedPath(), "/")
-	for i, s := range segments {
-		if s == "" {
-			continue
-		}
-		segments[i] = url.PathEscape(s)
-	}
-	return strings.Join(segments, "/")
-}
-
-// canonicalQuery sorts and URI-encodes the query parameters per SigV4.
-func canonicalQuery(u *url.URL) string {
-	vals := u.Query()
-	keys := make([]string, 0, len(vals))
-	for k := range vals {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte('&')
-		}
-		b.WriteString(url.QueryEscape(k))
-		b.WriteByte('=')
-		b.WriteString(url.QueryEscape(vals[k][0]))
-	}
-	return b.String()
-}
-
-// canonicalHeaders returns the SigV4 canonical headers block and the
-// semicolon-joined signed-header list. Only the host and x-amz-* headers are
-// signed, which is sufficient for S3 and keeps the signature stable.
-func canonicalHeaders(req *http.Request) (string, string) {
-	headers := map[string]string{
-		"host":                 req.URL.Host,
-		"x-amz-date":           req.Header.Get("x-amz-date"),
-		"x-amz-content-sha256": req.Header.Get("x-amz-content-sha256"),
-	}
-	keys := make([]string, 0, len(headers))
-	for k := range headers {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(k)
-		b.WriteByte(':')
-		b.WriteString(strings.TrimSpace(headers[k]))
-		b.WriteByte('\n')
-	}
-	return b.String(), strings.Join(keys, ";")
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func hmacSHA256(key []byte, data string) []byte {
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte(data))
-	return h.Sum(nil)
 }

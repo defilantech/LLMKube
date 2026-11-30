@@ -18,8 +18,6 @@ package agent
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +27,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +38,7 @@ import (
 	"github.com/defilantech/llmkube/internal/safehttp"
 	"github.com/defilantech/llmkube/pkg/gguf"
 	"github.com/defilantech/llmkube/pkg/hfsource"
+	"github.com/defilantech/llmkube/pkg/modelfetch"
 )
 
 type ExecutorConfig struct {
@@ -894,46 +892,11 @@ func probeValidator(
 	httpClient *http.Client,
 	url, token string,
 ) (validator string, size int64, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	probe, err := modelfetch.ProbeValidator(ctx, httpClient, url, token)
 	if err != nil {
 		return "", 0, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return "", 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 400 {
-		return "", 0, fmt.Errorf("HEAD %s: %s", url, resp.Status)
-	}
-	etag := resp.Header.Get("ETag")
-	sizeStr := resp.Header.Get("Content-Length")
-	if sizeStr == "" {
-		sizeStr = fmt.Sprintf("%d", resp.ContentLength)
-	}
-	size, _ = strconv.ParseInt(sizeStr, 10, 64)
-	return "CL" + sizeStr + "ET" + etag, size, nil
-}
-
-// validatorSize parses the length out of a "CL<len>ET..." validator string, or -1
-// when it is unparseable (an empty/absent probe result).
-func validatorSize(validator string) int64 {
-	if !strings.HasPrefix(validator, "CL") {
-		return -1
-	}
-	rest := strings.TrimPrefix(validator, "CL")
-	et := strings.Index(rest, "ET")
-	if et < 0 {
-		et = len(rest)
-	}
-	n, err := strconv.ParseInt(rest[:et], 10, 64)
-	if err != nil {
-		return -1
-	}
-	return n
+	return probe.Validator, probe.Size, nil
 }
 
 // probeFullSize returns the total size the ranged response implies, used to
@@ -942,17 +905,7 @@ func validatorSize(validator string) int64 {
 // response's Content-Range header, returning 0 when neither is known (nothing to
 // check against).
 func probeFullSize(validator string, resp *http.Response) int64 {
-	if n := validatorSize(validator); n > 0 {
-		return n
-	}
-	if cr := resp.Header.Get("Content-Range"); cr != "" {
-		if slash := strings.LastIndexByte(cr, '/'); slash >= 0 {
-			if total, err := strconv.ParseInt(cr[slash+1:], 10, 64); err == nil {
-				return total
-			}
-		}
-	}
-	return 0
+	return modelfetch.ProbeFullSize(validator, resp)
 }
 
 // validatorPartialPath names the partial that holds resume progress for a
@@ -963,9 +916,8 @@ func probeFullSize(validator string, resp *http.Response) int64 {
 // behind is the one a later attempt looks for; only the probe-failure path, which
 // has no validator, collapses to the fixed empty-validator name.
 func validatorPartialPath(filePath, validator string) string {
-	sum := sha256.Sum256([]byte(validator))
-	key := hex.EncodeToString(sum[:])[:12]
-	return filepath.Join(filepath.Dir(filePath), "."+filepath.Base(filePath)+"."+key+".partial")
+	name := "." + filepath.Base(filePath) + "." + modelfetch.ValidatorKey(validator) + ".partial"
+	return filepath.Join(filepath.Dir(filePath), name)
 }
 
 // sweepStalePartials deletes every content-keyed partial for filePath in its
@@ -1013,19 +965,7 @@ func (e *MetalExecutor) downloadClient() *http.Client {
 // client's hop cap) runs first, and base's transport is shared, so every hop
 // still dials through the guard.
 func hfRedirectStripper(base *http.Client) *http.Client {
-	c := *base
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if base.CheckRedirect != nil {
-			if err := base.CheckRedirect(req, via); err != nil {
-				return err
-			}
-		}
-		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-			req.Header.Del("Authorization")
-		}
-		return nil
-	}
-	return &c
+	return modelfetch.HFRedirectStripper(base)
 }
 
 // copyToFileNoResume streams r into filePath atomically through the plain
@@ -1314,28 +1254,14 @@ func (e *MetalExecutor) verifyAndPublish(assembledPath, destPath, expectedSHA256
 // package-level variable rather than a plain function so tests can substitute
 // a call-counting wrapper, proving for example that a cache hit whose stamp
 // already matches Model.spec.sha256 never re-hashes the file.
-var hashFile = computeFileSHA256
-
-func computeFileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
+var hashFile = modelfetch.HashFile
 
 // sha256StampPath names the sidecar file a verified download's digest is
 // stamped into: <file>.sha256. The name and the digest+size+mtime format are
 // shared with the controller's model-downloader init container (#1980); a
 // legacy bare-digest stamp is a miss, not a hit.
 func sha256StampPath(filePath string) string {
-	return filePath + ".sha256"
+	return modelfetch.StampPath(filePath)
 }
 
 // sha256StampValue renders the sidecar's contents: the lowercase digest, the
@@ -1345,40 +1271,28 @@ func sha256StampPath(filePath string) string {
 // release does not compare equal, so it is a miss that hashes once and is
 // rewritten rather than a trust decision.
 func sha256StampValue(digest string, fi os.FileInfo) string {
-	return fmt.Sprintf("%s %d %d", strings.ToLower(digest), fi.Size(), fi.ModTime().Unix())
+	return modelfetch.StampValue(digest, fi)
 }
 
 // writeSHA256Stamp records filePath's verified SHA256 as a
 // digest+size+mtime triple, so a later ensureModel cache hit can skip
 // re-hashing only while the stamp still describes the file on disk. Mode 0600:
 // it is written only after a successful verification and never needs to be
-// group- or world-readable, and it is opened without following a symlink
-// planted at the stamp path.
+// group- or world-readable. A symlink planted at the stamp path is refused
+// rather than replaced, as the store's other writes are (#1980).
 func writeSHA256Stamp(filePath, digest string) error {
-	fi, err := os.Stat(filePath)
-	if err != nil {
-		return fmt.Errorf("stat %s for SHA256 stamp: %w", filePath, err)
+	stampPath := sha256StampPath(filePath)
+	if fi, err := os.Lstat(stampPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write SHA256 stamp %s: it is a symlink", stampPath)
 	}
-	f, err := createNoFollow(sha256StampPath(filePath))
-	if err != nil {
-		return err
-	}
-	if _, err := f.WriteString(sha256StampValue(digest, fi)); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	return modelfetch.WriteStamp(filePath, digest, 0o600)
 }
 
 // readSHA256Stamp reads and trims filePath's stamp, returning "" (never an
 // error) when it is missing or unreadable: an absent stamp just means the
 // caller must hash the file itself.
 func readSHA256Stamp(filePath string) string {
-	data, err := os.ReadFile(sha256StampPath(filePath))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
+	return modelfetch.ReadStamp(filePath)
 }
 
 // waitForHealthy polls /health until it returns 200, the timeout fires, or
