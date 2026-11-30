@@ -665,6 +665,8 @@ func TestStage_ProgressLine(t *testing.T) {
 		release := make(chan struct{})
 		var once sync.Once
 		unblock := func() { once.Do(func() { close(release) }) }
+		var startOnce sync.Once
+		signalStarted := func() { startOnce.Do(func() { close(started) }) }
 		defer unblock()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -674,7 +676,7 @@ func TestStage_ProgressLine(t *testing.T) {
 			}
 			_, _ = w.Write(body[:1<<20])
 			w.(http.Flusher).Flush()
-			close(started)
+			signalStarted()
 			<-release
 			_, _ = w.Write(body[1<<20:])
 		}))
@@ -683,7 +685,10 @@ func TestStage_ProgressLine(t *testing.T) {
 
 		dir := t.TempDir()
 		args := planArgs(t, cachedPlan(srv.URL, SourceKindHTTP, filepath.Join(dir, "m.gguf"), dir))
-		var out, errb bytes.Buffer
+		// The run writes stdout from its own goroutine while this row reads it at
+		// the 1.5s mark, so the buffer has to be safe to read mid-run.
+		var out lockedBuffer
+		var errb bytes.Buffer
 		done := make(chan error, 1)
 		go func() { done <- runPlanTo(context.Background(), args, &fakeFS{known: true}, &out, &errb) }()
 
@@ -703,6 +708,24 @@ func TestStage_ProgressLine(t *testing.T) {
 		}
 	})
 
+}
+
+// lockedBuffer is a bytes.Buffer safe to read while a run writes it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // lastProgressLine returns the last heartbeat in out.

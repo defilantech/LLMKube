@@ -1089,6 +1089,7 @@ func TestFetchParity_SingleFileOnChange(t *testing.T) {
 			t.Fatalf("an unreachable origin must keep the cache: shell %v, go %v", shell.err, jar.err)
 		}
 		requireLines(t, shell, jar, "Revalidation unreachable; kept cached copy")
+		assertSameTree(t, shell, jar)
 	})
 
 	t.Run("an unreachable origin with a wrong cached digest fails closed", func(t *testing.T) {
@@ -1191,6 +1192,7 @@ func parityFUSEOnChange(t *testing.T) {
 			t.Fatalf("an unreachable origin must keep the copy: shell %v, go %v", shell.err, jar.err)
 		}
 		requireLines(t, shell, jar, "Revalidation unreachable for model.gguf; kept cached copy")
+		assertSameTree(t, shell, jar)
 	})
 
 	t.Run("a probe without Content-Length is unreachable, not changed", func(t *testing.T) {
