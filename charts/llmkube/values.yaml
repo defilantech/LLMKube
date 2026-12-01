@@ -605,10 +605,13 @@ modelSource:
   # Where the containers that stage, verify and cache-prep a model come from
   # (#2619). "shell" (the default) runs the generated curl script on
   # controllerManager.initContainer.image. "go" runs /manager fetch on the
-  # operator's own image (rendered from --model-downloader-image below), so an
-  # air-gapped cluster needs no curlimages/curl mirror, but the operator image
-  # must be pullable in every namespace that serves or prefetches a Model. A
-  # cache written by the shell downloader (uid 101) can need
+  # operator's own image (rendered from --model-downloader-image below), so
+  # model staging and prefetch Jobs need no curlimages/curl mirror, but the
+  # operator image must be pullable in every namespace that serves or
+  # prefetches a Model. The containers that are not model staging
+  # (runtime-cache-prep, the tensor-fold and multi-node memory prep, and the
+  # MetalNode verifier) still run the init image, so keep that mirror either
+  # way. A cache written by the shell downloader (uid 101) can need
   # `chmod -R g+w /models`, or re-staging, before Go mode (uid 65532) can write
   # into it. See docs/MODEL-CACHE.md.
   downloader: shell

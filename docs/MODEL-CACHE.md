@@ -1240,7 +1240,7 @@ the OCI publish Job's staging container, and the fail-closed containers that
 report an invalid source or file set. The paths, volumes and mounts are the same
 in both modes, so a cache either mode wrote is readable by the other.
 
-Four other containers still run `--init-container-image`, so keep that mirror
+These other containers still run `--init-container-image`, so keep that mirror
 whatever `--model-downloader` says:
 
 | Container | Rendered when |
@@ -1260,9 +1260,10 @@ In `shell` mode a cluster needs `curlimages/curl` mirrored, because it is the
 downloader and the prep. In `go` mode those containers are the operator image,
 so the `curlimages/curl` mirror is no longer needed for model staging or
 prefetch Jobs, but the operator image must be pullable in **every namespace**
-that serves or prefetches a Model, not only `llmkube-system`. `runtime-cache-prep`
-and the `MetalNode` verifier still run `--init-container-image`, so keep that
-mirror while a service requests a runtime cache.
+that serves or prefetches a Model, not only `llmkube-system`. The containers in
+the table above still run `--init-container-image`, so keep that mirror
+whatever `--model-downloader` says: a runtime cache, the tensor-fold page-cache
+prep, and `spec.multiNode.memory` all need it.
 
 ### Switching an existing warm cache to `go`
 
@@ -1412,7 +1413,7 @@ The prep changes only the mount root (`/models`), never recursively. What it set
 | `> 0` (default `102`) | `chown 0:<fsGroup> /models && chmod g+rwX /models` | every container in the pod, through the `fsGroup` supplementary group |
 | `<= 0` (the OpenShift preset, `--default-fsgroup=0`) | `chown <uid>:0 /models && chmod 770 /models` | the downloader, as owner, and any container whose group is `0` |
 
-`<uid>` is the uid the model downloader actually runs as: the InferenceService's `spec.podSecurityContext.runAsUser` when it sets one (the downloader inherits it), otherwise `--init-container-user` (chart value `controllerManager.initContainer.user`, default `101`, `curl_user` in the default `curlimages/curl` image). The operator cannot read an image's user without a registry call, so if you mirror a different `--init-container-image`, set `--init-container-user` to the uid that image runs as (`docker run --rm <image> id`). That is the default `shell` mode; with `--model-downloader=go` the downloader is the operator image, so `<uid>` is `65532` unless the service sets `runAsUser`, and neither `--init-container-image` nor `--init-container-user` applies. The flag refuses `0` and negative values. Group `0` is the group OpenShift runs SCC-assigned arbitrary uids under, so a container whose uid comes from the namespace range still reaches the root through the group bits. Mode `770` grants nothing to other users.
+`<uid>` is the uid the model downloader actually runs as: the InferenceService's `spec.podSecurityContext.runAsUser` when it sets one (the downloader inherits it), otherwise `--init-container-user` (chart value `controllerManager.initContainer.user`, default `101`, `curl_user` in the default `curlimages/curl` image). The operator cannot read an image's user without a registry call, so if you mirror a different `--init-container-image`, set `--init-container-user` to the uid that image runs as (`docker run --rm <image> id`). That is the default `shell` mode; with `--model-downloader=go` the downloader is the operator image, so `<uid>` is `65532` unless the service sets `runAsUser`, and for the model downloader neither `--init-container-image` nor `--init-container-user` applies. The flag refuses `0` and negative values. Group `0` is the group OpenShift runs SCC-assigned arbitrary uids under, so a container whose uid comes from the namespace range still reaches the root through the group bits. Mode `770` grants nothing to other users.
 
 #### Upgrade note: caches prepared as `100:100` (#2204)
 
