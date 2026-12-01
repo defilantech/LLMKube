@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,6 +370,12 @@ func TestModelDownloader_GoModeShapeMatchesShell(t *testing.T) {
 				if !reflect.DeepEqual(c.VolumeMounts, sc.VolumeMounts) {
 					t.Errorf("%s mounts differ:\ngo   %#v\nwant %#v", c.Name, c.VolumeMounts, sc.VolumeMounts)
 				}
+				// The transfer diagnosis reads the container's termination
+				// message, and the fetch binary never writes the default one.
+				if c.TerminationMessagePolicy != sc.TerminationMessagePolicy {
+					t.Errorf("%s TerminationMessagePolicy = %q, want the shell's %q",
+						c.Name, c.TerminationMessagePolicy, sc.TerminationMessagePolicy)
+				}
 			}
 		})
 	}
@@ -410,6 +417,11 @@ func checkFetchContainer(t *testing.T, c corev1.Container) {
 	if len(c.Args) != 2 || c.Args[0] != "--plan" {
 		t.Errorf("%s Args = %q, want [--plan <json>]", c.Name, c.Args)
 	}
+	// The transfer diagnosis reads the termination message; /manager fetch never
+	// writes the default one, so the kubelet must fall back to the log.
+	if c.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Errorf("%s TerminationMessagePolicy = %q, want FallbackToLogsOnError", c.Name, c.TerminationMessagePolicy)
+	}
 	// No internal state travels in the environment: a source Secret reaches the
 	// container through EnvFrom for credentials only.
 	for _, env := range c.Env {
@@ -446,6 +458,8 @@ func TestModelDownloader_GoModeContainersAndPlans(t *testing.T) {
 		})
 	}
 	t.Run("a cached multi-file model", checkGoMultiFilePlan)
+	t.Run("a cached single-file model stages at its model path", checkGoSingleFilePlan)
+	t.Run("every rendered plan validates", checkPlansValidate)
 	t.Run("credentials still arrive through EnvFrom", checkGoEnvFrom)
 	t.Run("a custom CA is mounted, not concatenated", checkGoCA)
 	t.Run("a prefetched pod verifies instead of downloading", checkGoPrefetched)
@@ -455,6 +469,173 @@ func TestModelDownloader_GoModeContainersAndPlans(t *testing.T) {
 	t.Run("stale staged files name the Model without a shell", checkGoStale)
 	t.Run("a local source without a cache refuses like the shell", checkGoLocalUncached)
 	t.Run("the draft model gets its own container and a valid plan", checkGoDraft)
+}
+
+// checkGoSingleFilePlan pins the plan of the most common staging path: one
+// file, cached. Its destination is the model path the pod mounts, not a name
+// the plan invents.
+func checkGoSingleFilePlan(t *testing.T) {
+	fx := downloaderFixtures()[0] // single-file-http-cached
+	cfg := fx.render(goOptions(false))
+	plan := planOf(t, containerNamed(t, cfg, "model-downloader"))
+	if plan.DestPath != cfg.modelPath {
+		t.Errorf("DestPath = %q, want the model path %q", plan.DestPath, cfg.modelPath)
+	}
+	if plan.CacheDir != "/models/deadbeefdeadbeef" {
+		t.Errorf("CacheDir = %q", plan.CacheDir)
+	}
+	if plan.Source != "https://example.com/models/model-1.gguf" {
+		t.Errorf("Source = %q", plan.Source)
+	}
+}
+
+// checkPlansValidate runs every rendered plan through the consumer's own
+// validation, which is what catches a plan the engine would refuse, such as an
+// s3 auth carrying a URL that is not an s3:// object.
+func checkPlansValidate(t *testing.T) {
+	for _, fx := range downloaderFixtures() {
+		for _, c := range fx.render(goOptions(false)).initContainers {
+			plan := fetchPlan(c)
+			if plan == nil {
+				continue
+			}
+			if err := plan.Validate(); err != nil {
+				t.Errorf("%s/%s: %v", fx.name, c.Name, err)
+			}
+		}
+	}
+	model := downloaderFixtures()[0].model
+	r := &ModelReconciler{ModelDownloader: ModelDownloaderGo, ModelDownloaderImage: downloaderGoImage,
+		ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared}
+	job, err := r.buildPrefetchJob(context.Background(), model, ModelCachePVCName, "fp")
+	if err != nil {
+		t.Fatalf("buildPrefetchJob: %v", err)
+	}
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		plan := fetchPlan(c)
+		if plan == nil {
+			continue
+		}
+		if err := plan.Validate(); err != nil {
+			t.Errorf("prefetch/%s: %v", c.Name, err)
+		}
+	}
+}
+
+// TestModelDownloader_MixedS3PlanMatchesTheShell pins the per-file URL of a
+// mixed s3 set, and executes the plan. The shell trims the base's trailing
+// slash and lowercases the scheme; S3 treats a doubled slash as a different
+// key, so a URL that differs here is a 404 in Go mode only.
+func TestModelDownloader_MixedS3PlanMatchesTheShell(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Length", "4")
+		_, _ = w.Write([]byte("data"))
+	}))
+	defer origin.Close()
+	t.Setenv("AWS_ENDPOINT_URL", origin.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE0000000")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secretaccesskeyvalue0000000000000")
+
+	// One file from a base with a trailing slash, one with its own source whose
+	// scheme is spelled in upper case. Admission accepts both.
+	model := downloaderModel("s3mixed", "s3://bucket/models/", "a.gguf", "S3://bucket/other/c.gguf")
+	fx := downloaderFixture{name: "s3mixed", model: model, useCache: true}
+	cfg := fx.render(goOptions(false))
+	plan := planOf(t, containerNamed(t, cfg, "model-downloader"))
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("the rendered plan does not validate: %v", err)
+	}
+	for _, f := range plan.Files {
+		if !strings.HasPrefix(f.URL, "s3://") {
+			t.Errorf("%s URL = %q, want a lowercase s3:// object", f.Path, f.URL)
+		}
+		if strings.Contains(strings.TrimPrefix(f.URL, "s3://"), "//") {
+			t.Errorf("%s URL = %q has a doubled slash", f.Path, f.URL)
+		}
+	}
+
+	dir := t.TempDir()
+	executable := rewritePlanRoot(t, containerNamed(t, cfg, "model-downloader").Args[1], "/models", dir)
+	if err := runPlan(context.Background(), executable); err != nil {
+		t.Fatalf("the rendered plan failed: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]bool{"/bucket/models/a.gguf": false, "/bucket/other/c.gguf": false}
+	for _, p := range paths {
+		if _, ok := want[p]; ok {
+			want[p] = true
+		}
+	}
+	for p, seen := range want {
+		if !seen {
+			t.Errorf("the plan never requested %s; requested %v", p, paths)
+		}
+	}
+}
+
+// TestModelDownloader_ServingStorageUsesTheMode pins the wiring at the one
+// place a serving pod gets its storage. A reconciler with the flag set must
+// render Go containers for the target and for the draft, and a shell reconciler
+// must render the shell ones; a serving path that ignores the flag would leave
+// every pod on the shell downloader with nothing else failing.
+func TestModelDownloader_ServingStorageUsesTheMode(t *testing.T) {
+	stage := true
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec:       inferencev1alpha1.InferenceServiceSpec{StageModel: &stage},
+	}
+	model := downloaderModel("served", "https://example.com/models/m.gguf")
+	draft := downloaderModel("draft-model", "https://example.com/models/d.gguf")
+	cache := resolveEffectiveModelCache(isvc, model)
+
+	for _, tc := range []struct {
+		mode string
+		goOn bool
+	}{
+		{ModelDownloaderGo, true},
+		{ModelDownloaderShell, false},
+		{"", false},
+	} {
+		t.Run("mode="+tc.mode, func(t *testing.T) {
+			r := &InferenceServiceReconciler{
+				ModelDownloader: tc.mode, ModelDownloaderImage: downloaderGoImage,
+				InitContainerImage: downloaderShellImage, ModelCacheMode: ModelCacheModeShared,
+			}
+			cfg, modelPath, draftPath, optIn := r.servingStorage(isvc, cache, model, draft,
+				&GenericBackend{}, "", "", false)
+			// Generic does not need a model init container, so a service that sets
+			// stageModel opts in and gets one anyway.
+			if !optIn {
+				t.Fatal("the service did not opt in to operator staging")
+			}
+			if modelPath == "" || draftPath == "" {
+				t.Fatalf("modelPath/draftPath = %q/%q", modelPath, draftPath)
+			}
+			var draftSeen bool
+			for _, c := range cfg.initContainers {
+				if strings.HasPrefix(c.Name, draftResourcePrefix) {
+					draftSeen = true
+				}
+				if tc.goOn {
+					checkFetchContainer(t, c)
+					continue
+				}
+				if c.Image != downloaderShellImage {
+					t.Errorf("%s Image = %q, want the shell image %q", c.Name, c.Image, downloaderShellImage)
+				}
+			}
+			if !draftSeen {
+				t.Errorf("the draft contributed no container: %v", containerNames(cfg.initContainers))
+			}
+		})
+	}
 }
 
 func checkGoMultiFilePlan(t *testing.T) {
@@ -1074,6 +1255,18 @@ func TestModelDownloader_FlagValidationAndTransferDiag(t *testing.T) {
 		}
 	})
 
+	t.Run("a TLS handshake timeout is diagnosed", func(t *testing.T) {
+		// A handshake that never completes keeps net's own text, which is
+		// neither curl's spelling nor the dial timeout's.
+		failure, ok := matchModelTransferFailure("ERROR: net/http: TLS handshake timeout")
+		if !ok {
+			t.Fatal("not classified")
+		}
+		if failure.reason != ReasonModelSourceUnreachable {
+			t.Errorf("reason = %q, want %q", failure.reason, ReasonModelSourceUnreachable)
+		}
+	})
+
 	t.Run("a dial timeout is diagnosed", func(t *testing.T) {
 		_, err := (&net.Dialer{Timeout: time.Nanosecond}).Dial("tcp", "10.255.255.1:81")
 		if err == nil {
@@ -1193,6 +1386,25 @@ var _ = Describe("Go-mode stager serialization (#2619)", func() {
 		got, requeue := prefetch(reconciler(ModelDownloaderShell), second.Name)
 		_, err = jobOf(second)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the shell stager must not start beside a Go stager")
+		Expect(requeue).To(Equal(prefetchStagerWait))
+		waiting := meta.FindStatusCondition(got.Status.Conditions, ConditionPrefetchWaiting)
+		Expect(waiting).NotTo(BeNil())
+		Expect(waiting.Message).To(ContainSubstring(`prefetch job "` + firstJob.Name + `"`))
+	})
+
+	It("blocks a Go stager behind a Go stager on the same cache directory", func() {
+		const source = "https://example.com/models/go-go-shared.gguf"
+		first := newModel("go-go-first", source)
+		second := newModel("go-go-second", source)
+
+		prefetch(reconciler(ModelDownloaderGo), first.Name)
+		firstJob, err := jobOf(first)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prefetchJobIsStager(firstJob)).To(BeTrue(), "the Go Job must read back as a stager")
+
+		got, requeue := prefetch(reconciler(ModelDownloaderGo), second.Name)
+		_, err = jobOf(second)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the second Go stager must not start")
 		Expect(requeue).To(Equal(prefetchStagerWait))
 		waiting := meta.FindStatusCondition(got.Status.Conditions, ConditionPrefetchWaiting)
 		Expect(waiting).NotTo(BeNil())

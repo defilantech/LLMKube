@@ -181,6 +181,11 @@ func (p *Plan) remedy() string {
 // touched. It is deliberately strict about the fields this slice renders: a
 // missing source kind would silently pick a fetch strategy. Each mode has its
 // own required set, so a verify plan does not have to pretend to stage.
+// Validate reports whether the engine would accept this plan. The controller
+// runs every plan it renders through it, so a producer and the consumer cannot
+// disagree about a plan only the engine rejects.
+func (p *Plan) Validate() error { return p.validate() }
+
 func (p *Plan) validate() error {
 	switch p.Mode {
 	case ModeVerifyPVC:

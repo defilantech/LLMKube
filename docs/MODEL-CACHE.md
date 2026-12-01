@@ -1254,6 +1254,13 @@ The chart always renders `--model-downloader-image` from the operator image;
 the flag is required for `go` and rejected without it, so the controller refuses
 to start rather than rendering pods the API server would reject.
 
+In `go` mode the staging container's image is the operator image, so it moves
+with the operator tag. Upgrading the operator therefore changes the pod
+template of every `go`-mode serving Deployment, and each one rolls and reloads
+its weights cold (subject to `rolloutPolicy`). `shell` mode pins the init image
+separately and does not roll on an operator upgrade. Pin
+`--model-downloader-image` to a fixed tag if that rollout is not acceptable.
+
 ### Air-gapped clusters
 
 In `shell` mode a cluster needs `curlimages/curl` mirrored, because it is the

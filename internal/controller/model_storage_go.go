@@ -368,6 +368,11 @@ func goMultiFilePlan(model *inferencev1alpha1.Model, staging *StagingPlan, base,
 		}
 	}
 	bucket, prefix, s3Err := parseS3Source(base)
+	// A mixed set takes the shell's per-file path, which hands every file a URL
+	// and strips the scheme at fetch time. A set whose files all come from the
+	// base takes the shell's single-source path, which joins bucket and prefix
+	// as "${S3_PREFIX}/$rel".
+	mixed := len(staging.Sources) > 0
 	plan.Files = make([]modelfetch.FileSpec, 0, len(staging.Files))
 	for _, name := range staging.Files {
 		spec := modelfetch.FileSpec{Path: name, Auth: modelfetch.AuthPlain}
@@ -380,8 +385,11 @@ func goMultiFilePlan(model *inferencev1alpha1.Model, staging *StagingPlan, base,
 		case isS3Source(effective):
 			spec.Auth = modelfetch.AuthS3
 			switch {
-			case source != "":
-				spec.URL = source
+			case mixed:
+				// TrimRight already removed the base's trailing slash, and
+				// modelfetch validates the scheme exactly, so rebuild it rather
+				// than trusting an explicit source's spelling.
+				spec.URL = "s3://" + effective[len("s3://"):]
 			case s3Err == nil:
 				// The shell builds "${S3_BUCKET}/${S3_PREFIX:+${S3_PREFIX}/}$rel".
 				key := name
@@ -565,8 +573,12 @@ func buildOCIStorageConfigGo(model *inferencev1alpha1.Model, opts storageDownloa
 
 // buildPrefetchedStorageConfigGo renders the verify step for a pod that mounts
 // a cache a prefetch Job already filled.
-func buildPrefetchedStorageConfigGo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, cacheMode string, staged []string, writableCache bool, opts storageDownloaderOptions) modelStorageConfig {
-	cfg := buildPrefetchedStorageConfig(model, isvc, cache, cacheMode, opts.image, staged, writableCache)
+func buildPrefetchedStorageConfigGo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, cacheMode string, staged []string, writableCache bool, opts storageDownloaderOptions) (cfg modelStorageConfig) {
+	cfg = buildPrefetchedStorageConfig(model, isvc, cache, cacheMode, opts.image, staged, writableCache)
+	// The shell builder stamps the containers it renders, and withGoInitContainers
+	// then replaces them, so stamp again or a Go-mode failure has no termination
+	// message for the transfer diagnosis to read.
+	defer func() { applyInitContainerDiagnostics(cfg.initContainers) }()
 	mounts := shellInitMounts(cfg, "model-verify")
 	staging, err := modelStagingPlan(model)
 	if err != nil {
