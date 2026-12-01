@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -214,6 +215,123 @@ func TestModelDownloader_ShellDefaultUnchanged(t *testing.T) {
 				t.Fatalf("buildModelStorageConfig diverged from the dispatch:\ngot  %#v\nwant %#v", got, want)
 			}
 		})
+	}
+}
+
+// shellSnapshot is the part of a rendered storage config that decides what the
+// pod does. TestModelDownloader_ShellRenderMatchesBase pins a digest of it per
+// input, so a change to the shell render fails a test instead of shipping a
+// different pod.
+type shellSnapshot struct {
+	Name       string
+	ModelPath  string
+	StagedDir  string
+	ReadsCache bool
+	Volumes    []corev1.Volume
+	Mounts     []corev1.VolumeMount
+	Inits      []corev1.Container
+	Job        any
+}
+
+func snapshotOf(cfg modelStorageConfig) shellSnapshot {
+	return shellSnapshot{
+		ModelPath:  cfg.modelPath,
+		StagedDir:  cfg.stagedDir,
+		ReadsCache: cfg.readsPrefetchedCache,
+		Volumes:    cfg.volumes,
+		Mounts:     cfg.volumeMounts,
+		Inits:      cfg.initContainers,
+	}
+}
+
+func snapshotDigest(t *testing.T, s shellSnapshot) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// TestModelDownloader_ShellRenderMatchesBase pins one digest per shell input,
+// each recorded from upstream/main before --model-downloader existed. It is the
+// test that bites when shell output moves: the digests cover the volume names,
+// mounts, model paths, and every container field of the fourteen storage
+// fixtures plus the prefetch Job and the three OCI publish Jobs.
+func TestModelDownloader_ShellRenderMatchesBase(t *testing.T) {
+	want := map[string]string{
+		"single-file-http-cached":     "faed40c00b9f6c1939e08db5b74e93dbc9f337633696b5b37c8b63a7a829ddbf",
+		"single-file-http-cached-ca":  "75e6d2ee19dc41fd664167c52ad718b2ac76f7ca3a72a3de9ec6b76e6145d44b",
+		"multi-file-cached":           "52385f78000aaefe68211576617d8245307b5bb458a4bbf819d86b63eec8f41d",
+		"multi-file-mixed-sources":    "99d4ea0ff41572288692ff5b259c16d6cb95a6cbd19bc33a804bd2da6a53ed66",
+		"single-file-emptydir":        "cce9f410e38a2f90fcd1b37e99c398fbabbf5bf19c7189685bc61baddead3549",
+		"multi-file-emptydir":         "7940504b2a9b950fa88a21a298e2f26fe60224d835a1c2f70c2090e5ff9eb369",
+		"pvc-verify":                  "46a342949d666d5fe98ab54169fbac7ef3b26364b38a33706fa7182e3763e765",
+		"oci-image-volume":            "597d7692adb8e33c505062dae7f79fe0ec5c940c891a91bb3a8cd77ca40b5999",
+		"oci-invalid-source":          "90f457e840ecc16303bc51e0b1bad39dc3026312c617745e043b263f6bb44b28",
+		"local-cached":                "a2529e634da035f3519a5d40b552d4d0cba1cb08c9c4704fbb6dda4e6bca04a5",
+		"local-not-allowed":           "13c4be418b907b670d2a6d032a275ec908bb53ea30aa7574e833c3c202e6d084",
+		"invalid-file-set":            "0ee315ef5146dabf8bdad5533bd1038bc471f7caa96325eaa3910852086d8568",
+		"stale-staged-files":          "d47e251d556e8070f491004f3b423d219004bbd2840daf25f461adc58d7d96f8",
+		"prefetched-read-only":        "6fe70a09dc8e818d73a9ab1f255b4fd6a263393f7410c3fc319f78d0bb7ceb37",
+		"prefetch-job":                "0cc182c9539985b7f73780a191079931886f9517325c11f7fde7c029443307ab",
+		"oci-publish-multi":           "4171d4f67dbfa19070f631dccc0481e92994d781e75cf3c8be14792a878158de",
+		"oci-publish-invalid-fileset": "25411b3c1d846d6675cf64d3536c5ae57446187ba4cb83d774954b418d05f181",
+		"oci-publish-local":           "274ff058183b04e52455debd67db98e0d1be08585f41eefbbcec8a3712af8c91",
+	}
+
+	fixtures := downloaderFixtures()
+	got := map[string]shellSnapshot{}
+	for _, fx := range fixtures {
+		got[fx.name] = snapshotOf(fx.render(shellOptions()))
+	}
+
+	r := &ModelReconciler{InitContainerImage: downloaderShellImage, ModelCachePrep: ModelCachePrepAlways,
+		ModelCacheMode: ModelCacheModeShared}
+	job, err := r.buildPrefetchJob(context.Background(), fixtures[0].model.DeepCopy(), ModelCachePVCName, "fp")
+	if err != nil {
+		t.Fatalf("buildPrefetchJob: %v", err)
+	}
+	got["prefetch-job"] = shellSnapshot{Job: job.Spec}
+
+	pr := &ModelReconciler{InitContainerImage: downloaderShellImage,
+		OCIPublisherImage: "registry.example.com/llmkube:publisher",
+		ModelCachePrep:    ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared}
+	for _, o := range []struct {
+		name  string
+		model *inferencev1alpha1.Model
+	}{
+		{"oci-publish-multi", fixtures[2].model},
+		{"oci-publish-invalid-fileset", fixtures[11].model},
+		{"oci-publish-local", fixtures[9].model},
+	} {
+		m := o.model.DeepCopy()
+		m.Spec.PrefetchOCI = &inferencev1alpha1.OCIPrefetchSpec{EphemeralStorage: "2Gi",
+			Image: "registry.example.com/models/test:v1"}
+		pjob, _, err := pr.buildOCIPrefetchJob(context.Background(), m, "fp")
+		if err != nil {
+			t.Fatalf("%s: %v", o.name, err)
+		}
+		got[o.name] = shellSnapshot{Job: pjob.Spec}
+	}
+
+	for name, wantDigest := range want {
+		s, ok := got[name]
+		if !ok {
+			t.Errorf("%s: no render was produced", name)
+			continue
+		}
+		if d := snapshotDigest(t, s); d != wantDigest {
+			b, _ := json.MarshalIndent(s, "", "  ")
+			t.Errorf("%s no longer renders what base rendered (digest %s, want %s):\n%s",
+				name, d, wantDigest, b)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("%s: rendered but has no pinned digest", name)
+		}
 	}
 }
 
@@ -814,6 +932,7 @@ func TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore(t *testing.T) {
 				ModelDownloader: mode, ModelDownloaderImage: downloaderGoImage,
 				InitContainerImage: downloaderShellImage, OCIPublisherImage: "registry.example.com/llmkube:publisher",
 				ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared,
+				CACertConfigMap: "llmkube-ca",
 			}
 			job, _, err := r.buildOCIPrefetchJob(context.Background(), model, "fp")
 			if err != nil {
@@ -844,6 +963,14 @@ func TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore(t *testing.T) {
 					}
 				}
 			}
+			// The storage dispatch stamps every init container it renders, so a
+			// failed fetch still reports its cause instead of a bare exit code.
+			for _, c := range pod.InitContainers {
+				if c.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+					t.Errorf("%s TerminationMessagePolicy = %q, want FallbackToLogsOnError",
+						c.Name, c.TerminationMessagePolicy)
+				}
+			}
 			if mode == ModelDownloaderGo {
 				plan := planOf(t, containerNamedFromJob(t, job, "model-downloader"))
 				if plan.PrefetchStager {
@@ -859,13 +986,14 @@ func TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore(t *testing.T) {
 	// The shell Job's containers are the ones buildEmptyDirStorageConfig renders
 	// for the same inputs: the dispatch added no gate to this path.
 	shell := &ModelReconciler{InitContainerImage: downloaderShellImage, OCIPublisherImage: "pub",
-		ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared}
+		ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared,
+		CACertConfigMap: "llmkube-ca"}
 	job, _, err := shell.buildOCIPrefetchJob(context.Background(), model, "fp")
 	if err != nil {
 		t.Fatalf("buildOCIPrefetchJob: %v", err)
 	}
 	want := buildEmptyDirStorageConfig(model, nil, effectiveModelCache{}, model.Namespace,
-		"", downloaderShellImage, "")
+		"llmkube-ca", downloaderShellImage, "")
 	if len(job.Spec.Template.Spec.InitContainers) != len(want.initContainers) {
 		t.Fatalf("containers = %v, want %d", containerNames(job.Spec.Template.Spec.InitContainers), len(want.initContainers))
 	}
@@ -877,6 +1005,27 @@ func TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore(t *testing.T) {
 		if !reflect.DeepEqual(c.VolumeMounts, want.initContainers[i].VolumeMounts) {
 			t.Errorf("%s mounts = %#v, want %#v", c.Name, c.VolumeMounts, want.initContainers[i].VolumeMounts)
 		}
+	}
+}
+
+// TestModelDownloader_PrefetchWriteTargetKeepsAStagedCacheDir pins that a plan
+// which names no cache directory does not clear one the environment carried. A
+// fail or verify plan is not a writer, and its empty CacheDir must not make an
+// earlier stager look write-free.
+func TestModelDownloader_PrefetchWriteTargetKeepsAStagedCacheDir(t *testing.T) {
+	spec := &corev1.PodSpec{
+		Volumes: []corev1.Volume{{Name: "model-cache", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "weights"},
+		}}},
+		InitContainers: []corev1.Container{{
+			Name: "model-downloader",
+			Env:  []corev1.EnvVar{{Name: "CACHE_DIR", Value: "/models/abc"}},
+			Args: []string{"--plan", renderPlanArg(modelfetch.Plan{Mode: modelfetch.ModeFail, FailMessage: "boom"})},
+		}},
+	}
+	claim, cacheDir := prefetchWriteTarget(spec)
+	if claim != "weights" || cacheDir != "/models/abc" {
+		t.Errorf("claim/cacheDir = %q/%q, want %q/%q", claim, cacheDir, "weights", "/models/abc")
 	}
 }
 
