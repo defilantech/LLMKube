@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -384,7 +386,8 @@ func TestReclaimWaitsWhileAServiceReferencesTheModel(t *testing.T) {
 }
 
 // A Model with the same cache key keeps the directory for as long as it
-// exists, also while it is itself being deleted.
+// exists, also while it is itself being deleted, unless it asked for Delete
+// too (TestReclaimTwoDeleteModelsWithTheSameSource).
 func TestReclaimWaitsWhileAnotherModelSharesTheDirectory(t *testing.T) {
 	sharer := reclaimTestModel("sharer", ReclaimPolicyRetain)
 	sharer.Finalizers = []string{"example.com/hold"}
@@ -672,6 +675,21 @@ func TestReclaimTargets(t *testing.T) {
 		}
 	}
 
+	// A local source: a serving pod copies it into its cache claim under the
+	// key the controller wrote to the status, so the shared cache is a target
+	// like for a download. The controller's own copy is not a claim target
+	// (TestReclaimRemovesTheControllersCopyOfALocalSource).
+	for _, source := range []string{"file:///mnt/models/model.gguf", "/mnt/models/model.gguf"} {
+		local := reclaimTestModel("m", ReclaimPolicyDelete)
+		local.Spec.Source = source
+		local.Status.CacheKey = cachekey.Compute(source)
+		targets := reclaimTargets(local)
+		if len(targets) != 1 || targets[0].claim != ModelCachePVCName ||
+			len(targets[0].paths) != 1 || targets[0].paths[0] != dir(cachekey.Compute(source)) {
+			t.Errorf("local source %q: targets = %+v, want %s on the shared cache", source, targets, dir(cachekey.Compute(source)))
+		}
+	}
+
 	// Only a key of the form the operator writes becomes a path: not a
 	// traversal, and not another directory of the claim either.
 	for _, bad := range []string{"..", "a/b", "-rf", "", "a b", "a'b", "models", "lost+found", "ABCDEF0123456789"} {
@@ -699,8 +717,11 @@ func TestReclaimDoesNotApplyToSourcesOutsideTheCache(t *testing.T) {
 		"hailo": func(m *inferencev1alpha1.Model) { m.Spec.Source = "hailo://qwen2:1.5b" },
 		"pvc":   func(m *inferencev1alpha1.Model) { m.Spec.Source = "pvc://my-models/model.gguf" },
 		"oci":   func(m *inferencev1alpha1.Model) { m.Spec.Source = "oci://registry.example.com/models/m:v1" },
-		"file":  func(m *inferencev1alpha1.Model) { m.Spec.Source = "file:///mnt/models/model.gguf" },
-		"path":  func(m *inferencev1alpha1.Model) { m.Spec.Source = "/mnt/models/model.gguf" },
+		// A metal Model with a local path serves it in place: no copy anywhere.
+		"metal local path": func(m *inferencev1alpha1.Model) {
+			m.Spec.Source = "/mnt/models/model.gguf"
+			m.Spec.Hardware = &inferencev1alpha1.HardwareSpec{Accelerator: acceleratorMetal}
+		},
 	}
 	for name, set := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -744,6 +765,12 @@ func TestBuildReclaimJobPlacementImageAndUser(t *testing.T) {
 	}
 	if got := job.Annotations[annotationReclaimPaths]; got != reclaimTestDir {
 		t.Errorf("annotation %s = %q, want %q", annotationReclaimPaths, got, reclaimTestDir)
+	}
+	if got := job.Spec.Template.Annotations[annotationReclaimPaths]; got != reclaimTestDir {
+		t.Errorf("pod annotation %s = %q, want %q: a prefetch reads it from a pod whose Job is gone", annotationReclaimPaths, got, reclaimTestDir)
+	}
+	if ttl := job.Spec.TTLSecondsAfterFinished; ttl != nil {
+		t.Errorf("ttlSecondsAfterFinished = %d, want unset: the Job goes with the Model that owns it", *ttl)
 	}
 	if spec.SecurityContext == nil || spec.SecurityContext.FSGroup == nil || *spec.SecurityContext.FSGroup != 102 {
 		t.Errorf("the Job's pod does not carry the default fsGroup: %+v", spec.SecurityContext)
@@ -1204,6 +1231,31 @@ func reclaimJobPod(job *batchv1.Job, status corev1.PodStatus) *corev1.Pod {
 	}
 }
 
+// failingReclaimCalls fails the Get, List and Delete calls that fails picks
+// with errReclaimTest, while armed is set.
+func failingReclaimCalls(armed *bool, fails func(verb string, obj any, opts []client.ListOption) bool) interceptor.Funcs {
+	return interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if *armed && fails("get", obj, nil) {
+				return errReclaimTest
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if *armed && fails("list", list, opts) {
+				return errReclaimTest
+			}
+			return c.List(ctx, list, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if *armed && fails("delete", obj, nil) {
+				return errReclaimTest
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}
+}
+
 // A read or a delete that fails says nothing about who uses the directory.
 // The pass returns the error, the Model keeps its finalizer and no file is
 // removed on a guess: no cleanup Job is created, and one that runs is left as
@@ -1219,6 +1271,10 @@ func TestReclaimKeepsTheModelWhenAnAPICallFails(t *testing.T) {
 		fails   func(verb string, obj any, opts []client.ListOption) bool
 		// wantJobs is the number of cleanup Jobs after the failed pass.
 		wantJobs int
+		// local gives the Model a local source with the controller's copy on
+		// disk, which must survive the failed pass; noClaim leaves the shared
+		// claim out.
+		local, noClaim bool
 	}{
 		{name: "listing the InferenceServices", fails: func(_ string, obj any, _ []client.ListOption) bool {
 			_, ok := obj.(*inferencev1alpha1.InferenceServiceList)
@@ -1232,6 +1288,57 @@ func TestReclaimKeepsTheModelWhenAnAPICallFails(t *testing.T) {
 			_, ok := obj.(*corev1.PodList)
 			return ok
 		}},
+		{
+			// The list over every namespace, not the one of the Model's own
+			// namespace that looks for users.
+			name:    "listing the Models that share the controller's copy",
+			local:   true,
+			noClaim: true,
+			fails: func(_ string, obj any, opts []client.ListOption) bool {
+				lo := &client.ListOptions{}
+				lo.ApplyOptions(opts)
+				_, ok := obj.(*inferencev1alpha1.ModelList)
+				return ok && lo.Namespace == ""
+			},
+		},
+		{
+			name:    "listing the services of a Model that shares the controller's copy",
+			local:   true,
+			noClaim: true,
+			extra:   func(*inferencev1alpha1.Model) []client.Object { return []client.Object{reclaimTestDeletingSharer()} },
+			fails: func(_ string, obj any, opts []client.ListOption) bool {
+				lo := &client.ListOptions{}
+				lo.ApplyOptions(opts)
+				_, ok := obj.(*inferencev1alpha1.InferenceServiceList)
+				return ok && lo.Namespace == "another-namespace"
+			},
+		},
+		{
+			name:    "listing the pods of a Model that shares the controller's copy",
+			local:   true,
+			noClaim: true,
+			extra:   func(*inferencev1alpha1.Model) []client.Object { return []client.Object{reclaimTestDeletingSharer()} },
+			fails: func(_ string, obj any, opts []client.ListOption) bool {
+				lo := &client.ListOptions{}
+				lo.ApplyOptions(opts)
+				_, ok := obj.(*corev1.PodList)
+				return ok && lo.Namespace == "another-namespace"
+			},
+		},
+		{
+			name: "listing the prefetch Jobs of a Model deleted with it",
+			extra: func(*inferencev1alpha1.Model) []client.Object {
+				twin := reclaimTestModel("twin", ReclaimPolicyDelete)
+				twin.Finalizers = []string{ModelReclaimFinalizer}
+				now := metav1.Now()
+				twin.DeletionTimestamp = &now
+				return []client.Object{twin}
+			},
+			fails: func(_ string, obj any, opts []client.ListOption) bool {
+				_, ok := obj.(*batchv1.JobList)
+				return ok && listSelects(opts, "twin")
+			},
+		},
 		{name: "reading the claim", fails: func(_ string, obj any, _ []client.ListOption) bool {
 			_, ok := obj.(*corev1.PersistentVolumeClaim)
 			return ok
@@ -1272,32 +1379,23 @@ func TestReclaimKeepsTheModelWhenAnAPICallFails(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			armed := false
-			funcs := interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if armed && tc.fails("get", obj, nil) {
-						return errReclaimTest
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					if armed && tc.fails("list", list, opts) {
-						return errReclaimTest
-					}
-					return c.List(ctx, list, opts...)
-				},
-				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					if armed && tc.fails("delete", obj, nil) {
-						return errReclaimTest
-					}
-					return c.Delete(ctx, obj, opts...)
-				},
-			}
+			funcs := failingReclaimCalls(&armed, tc.fails)
 			model := reclaimTestModel("m", ReclaimPolicyDelete)
-			objs := []client.Object{model, reclaimTestClaim()}
+			if tc.local {
+				model = reclaimTestLocalModel("m", reclaimTestNS)
+			}
+			objs := []client.Object{model}
+			if !tc.noClaim {
+				objs = append(objs, reclaimTestClaim())
+			}
 			if tc.extra != nil {
 				objs = append(objs, tc.extra(model)...)
 			}
 			r, _ := reclaimFixtureWith(t, funcs, objs...)
+			copyDir := ""
+			if tc.local {
+				copyDir = reclaimTestControllerCopy(t, r)
+			}
 			ctx := context.Background()
 			deleteReclaimModel(t, r)
 			if tc.prepare != nil {
@@ -1325,6 +1423,11 @@ func TestReclaimKeepsTheModelWhenAnAPICallFails(t *testing.T) {
 			for i := range jobs {
 				if jobs[i].DeletionTimestamp != nil {
 					t.Errorf("cleanup Job %s is being deleted after a failed pass", jobs[i].Name)
+				}
+			}
+			if copyDir != "" {
+				if _, err := os.Stat(copyDir); err != nil {
+					t.Errorf("the controller's copy was removed on a failed API call: %v", err)
 				}
 			}
 		})
@@ -1530,5 +1633,701 @@ func TestReclaimCreatesNoJobItCannotOwn(t *testing.T) {
 	}
 	if n := len(reclaimJobs(t, r)); n != 0 || !reclaimModelExists(t, r) {
 		t.Errorf("cleanup Jobs = %d, Model exists = %v; want no Job and the Model held", n, reclaimModelExists(t, r))
+	}
+}
+
+const reclaimTestLocalSource = "file:///mnt/models/model.gguf"
+
+// reclaimTestLocalKey is the cache key of reclaimTestLocalSource.
+var reclaimTestLocalKey = cachekey.Compute(reclaimTestLocalSource)
+
+// reclaimTestLocalModel is a Model with reclaimPolicy Delete whose source is a
+// local file, with the status the controller writes after copying it.
+func reclaimTestLocalModel(name, namespace string) *inferencev1alpha1.Model {
+	model := reclaimTestModel(name, ReclaimPolicyDelete)
+	model.Namespace = namespace
+	model.Spec.Source = reclaimTestLocalSource
+	model.Status.CacheKey = reclaimTestLocalKey
+	return model
+}
+
+// reclaimTestDeletingSharer is a Model in another namespace with the same local
+// source that is itself being deleted with reclaimPolicy Delete.
+func reclaimTestDeletingSharer() *inferencev1alpha1.Model {
+	sharer := reclaimTestLocalModel("theirs", "another-namespace")
+	sharer.Finalizers = []string{ModelReclaimFinalizer}
+	now := metav1.Now()
+	sharer.DeletionTimestamp = &now
+	return sharer
+}
+
+// reclaimTestControllerCopy points the reconciler's cache path at a temporary
+// directory and puts the controller's copy of reclaimTestLocalSource there,
+// as copying the source does. It returns the copy's directory.
+func reclaimTestControllerCopy(t *testing.T, r *ModelReconciler) string {
+	t.Helper()
+	r.StoragePath = t.TempDir()
+	dir := filepath.Join(r.StoragePath, reclaimTestLocalKey)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "model.gguf"), []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// The controller copies a local source into its own cache volume, under the
+// default install the chart's shared cache claim. Delete removes that copy as
+// well: with no claim in the namespace it is all there is, and the event says
+// it is gone.
+func TestReclaimRemovesTheControllersCopyOfALocalSource(t *testing.T) {
+	// Another source is another directory, and it stays.
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS))
+	copyDir := reclaimTestControllerCopy(t, r)
+	other := filepath.Join(r.StoragePath, reclaimTestKey)
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deleteReclaimModel(t, r)
+
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) || len(reclaimJobs(t, r)) != 0 {
+		t.Fatalf("model exists=%v, cleanup Jobs=%d; want released with no Job", reclaimModelExists(t, r), len(reclaimJobs(t, r)))
+	}
+	if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
+		t.Errorf("the controller's copy %s is still there (stat error: %v)", copyDir, err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("the directory of another source was removed: %v", err)
+	}
+	evts := drainEvents(recorder)
+	if !eventWith(evts, ReasonModelCacheReclaimed, "the controller's copy "+copyDir) || eventWith(evts, ReasonModelCacheLeftBehind) {
+		t.Errorf("want one event saying the controller's copy is gone; events: %q", evts)
+	}
+	// The removal let go of the copy's lock: a Model created with this source
+	// later can copy it again.
+	lock := r.localCopyLock(reclaimTestLocalKey)
+	if !lock.TryRLock() {
+		t.Fatalf("the reclaim still holds the lock of the copy it removed")
+	}
+	lock.RUnlock()
+}
+
+// Where the controller's copy is: under --model-cache-path, which defaults
+// like the copy itself does, in the directory of the source's key. A source
+// that is not local, and a metal Model, have none.
+func TestReclaimControllerCopyDir(t *testing.T) {
+	local := reclaimTestLocalModel("m", reclaimTestNS)
+	if got, want := (&ModelReconciler{}).controllerCopyDir(local), filepath.Join(DefaultModelCachePath, reclaimTestLocalKey); got != want {
+		t.Errorf("with no cache path set: %q, want %q", got, want)
+	}
+	if got, want := (&ModelReconciler{StoragePath: "/cache"}).controllerCopyDir(local), filepath.Join("/cache", reclaimTestLocalKey); got != want {
+		t.Errorf("with --model-cache-path=/cache: %q, want %q", got, want)
+	}
+	// The status key is not what names the directory.
+	local.Status.CacheKey = reclaimTestKey
+	if got, want := (&ModelReconciler{StoragePath: "/cache"}).controllerCopyDir(local), filepath.Join("/cache", reclaimTestLocalKey); got != want {
+		t.Errorf("with another key in the status: %q, want %q", got, want)
+	}
+	metal := reclaimTestLocalModel("m", reclaimTestNS)
+	metal.Spec.Hardware = &inferencev1alpha1.HardwareSpec{Accelerator: acceleratorMetal}
+	for name, model := range map[string]*inferencev1alpha1.Model{"remote": reclaimTestModel("m", ReclaimPolicyDelete), "metal": metal} {
+		if got := (&ModelReconciler{StoragePath: "/cache"}).controllerCopyDir(model); got != "" {
+			t.Errorf("%s: %q, want no copy", name, got)
+		}
+	}
+}
+
+// A local source the controller never copied (a Model deleted before its first
+// copy) has nothing to remove and nothing to report.
+func TestReclaimOfALocalSourceWithoutACopyReportsNothing(t *testing.T) {
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS))
+	r.StoragePath = t.TempDir()
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("the Model was held with nothing to remove")
+	}
+	if evts := drainEvents(recorder); len(evts) != 0 {
+		t.Errorf("no copy holds nothing to report, got events: %q", evts)
+	}
+}
+
+// With the shared cache claim in the namespace, a local source is in two
+// places: the copy a serving pod made on the claim, which a cleanup Job
+// removes, and the controller's own. The controller's copy goes first, in the
+// pass that creates the Job, and is reported at once; the release then
+// reports the claim's directory.
+func TestReclaimOfALocalSourceRemovesBothCopies(t *testing.T) {
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS), reclaimTestClaim())
+	copyDir := reclaimTestControllerCopy(t, r)
+	deleteReclaimModel(t, r)
+
+	reclaimPass(t, r)
+	jobs := reclaimJobs(t, r)
+	if len(jobs) != 1 {
+		t.Fatalf("cleanup Jobs = %d, want one for the shared cache claim", len(jobs))
+	}
+	claimDir := "/models/" + reclaimTestLocalKey
+	if got := jobs[0].Annotations[annotationReclaimPaths]; got != claimDir {
+		t.Errorf("the cleanup Job removes %q, want %q", got, claimDir)
+	}
+	if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
+		t.Errorf("the controller's copy %s is still there when the cleanup Job is created (stat error: %v)", copyDir, err)
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheReclaimed, "the controller's copy "+copyDir) {
+		t.Errorf("want the removal of the controller's copy reported in the pass that did it; events: %q", evts)
+	}
+
+	// The passes that wait for the Job have no copy left to report.
+	reclaimPass(t, r)
+	if evts := drainEvents(recorder); eventWith(evts, "the controller's copy") {
+		t.Errorf("the controller's copy was reported a second time; events: %q", evts)
+	}
+
+	finishReclaimJob(t, r, &jobs[0], batchv1.JobComplete)
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("the Model was not released after its cleanup Job finished")
+	}
+	evts := drainEvents(recorder)
+	if !eventWith(evts, ReasonModelCacheReclaimed, claimDir+" on claim "+ModelCachePVCName) || eventWith(evts, ReasonModelCacheLeftBehind) {
+		t.Errorf("want one reclaimed event naming the claim's directory; events: %q", evts)
+	}
+}
+
+// In the operator's own namespace the controller's cache volume is the
+// namespace's shared cache claim: the controller's copy is the directory the
+// serving pods read. So it waits like the claim's directory does, with or
+// without a claim to clean, and at the deadline it is left where it is, named
+// in the event with what uses it.
+func TestReclaimKeepsTheControllersCopyWhileAServiceUsesTheModel(t *testing.T) {
+	for name, objs := range map[string][]client.Object{
+		"with the shared claim": {reclaimTestClaim()},
+		"with no claim":         nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := reclaimTestService("svc", "m")
+			r, recorder := reclaimFixture(t, append(objs, reclaimTestLocalModel("m", reclaimTestNS), service)...)
+			copyDir := reclaimTestControllerCopy(t, r)
+			ctx := context.Background()
+			deleteReclaimModel(t, r)
+
+			reclaimPass(t, r)
+			if !reclaimModelExists(t, r) || len(reclaimJobs(t, r)) != 0 {
+				t.Fatalf("model exists=%v, cleanup Jobs=%d; want the Model held with no Job", reclaimModelExists(t, r), len(reclaimJobs(t, r)))
+			}
+			if _, err := os.Stat(filepath.Join(copyDir, "model.gguf")); err != nil {
+				t.Fatalf("the controller's copy was removed under a service that uses the Model: %v", err)
+			}
+			if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheReclaimWaiting, "InferenceService svc") {
+				t.Errorf("no waiting event naming the service; events: %q", evts)
+			}
+
+			// At the deadline the Model goes and the files stay.
+			r.ModelReclaimTimeout = time.Nanosecond
+			reclaimPass(t, r)
+			if reclaimModelExists(t, r) {
+				t.Fatalf("the Model was held past the deadline")
+			}
+			if _, err := os.Stat(filepath.Join(copyDir, "model.gguf")); err != nil {
+				t.Fatalf("the controller's copy was removed at the deadline under a service that uses the Model: %v", err)
+			}
+			evts := drainEvents(recorder)
+			if !eventWith(evts, ReasonModelCacheLeftBehind, "the controller's copy "+copyDir+" (still used by InferenceService svc)") {
+				t.Errorf("want a left-behind event naming the copy and the service; events: %q", evts)
+			}
+			if eventWith(evts, ReasonModelCacheReclaimed) {
+				t.Errorf("nothing was removed; events: %q", evts)
+			}
+
+			// The same Model again, with the service gone: now the copy goes.
+			if err := r.Delete(ctx, service); err != nil {
+				t.Fatal(err)
+			}
+			r.ModelReclaimTimeout = 0
+			if err := r.Create(ctx, reclaimTestLocalModel("m", reclaimTestNS)); err != nil {
+				t.Fatal(err)
+			}
+			deleteReclaimModel(t, r)
+			reclaimPass(t, r)
+			if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
+				t.Errorf("the controller's copy %s is still there with no user left (stat error: %v)", copyDir, err)
+			}
+		})
+	}
+}
+
+// The controller's copy is keyed by the source alone, so a Model in any
+// namespace with the same local source shares it. It is kept while such a
+// Model exists, and the event says which one, without the `cache clear` hint
+// that is about cache claims. A sharer that is itself being deleted with
+// reclaimPolicy Delete keeps nothing, and neither does a metal Model, which
+// serves the path in place.
+func TestReclaimKeepsTheControllersCopyAnotherModelUses(t *testing.T) {
+	sharer := reclaimTestLocalModel("sharer", "another-namespace")
+	sharer.Spec.ReclaimPolicy = ReclaimPolicyRetain
+	metal := reclaimTestLocalModel("metal", "another-namespace")
+	metal.Spec.Hardware = &inferencev1alpha1.HardwareSpec{Accelerator: acceleratorMetal}
+	leaving := reclaimTestLocalModel("leaving", "another-namespace")
+	leaving.Finalizers = []string{ModelReclaimFinalizer}
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS), sharer, metal, leaving)
+	copyDir := reclaimTestControllerCopy(t, r)
+	ctx := context.Background()
+	if err := r.Delete(ctx, leaving); err != nil {
+		t.Fatal(err)
+	}
+	deleteReclaimModel(t, r)
+
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("the Model was held: nothing in its namespace waits on the controller's copy")
+	}
+	if _, err := os.Stat(copyDir); err != nil {
+		t.Fatalf("the controller's copy was removed while Model sharer uses it: %v", err)
+	}
+	evts := drainEvents(recorder)
+	if !eventWith(evts, ReasonModelCacheLeftBehind, "the controller's copy "+copyDir, "Model sharer in namespace another-namespace") {
+		t.Errorf("want a left-behind event naming the copy and the sharer; events: %q", evts)
+	}
+	for _, not := range []string{"Model metal", "Model leaving", "cache clear", ReasonModelCacheReclaimed} {
+		if eventWith(evts, not) {
+			t.Errorf("the event should not carry %q; events: %q", not, evts)
+		}
+	}
+
+	// With the sharer gone, the next Model deleted with Delete removes it.
+	if err := r.Delete(ctx, sharer); err != nil {
+		t.Fatal(err)
+	}
+	last := reclaimTestLocalModel("m", reclaimTestNS)
+	if err := r.Create(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
+		t.Errorf("the controller's copy %s is still there with no live sharer (stat error: %v)", copyDir, err)
+	}
+}
+
+// A copy the controller cannot remove does not hold the Model: it is released
+// and the Warning names the copy and the error. With a directory left on a
+// claim as well, the one event carries both and the `cache clear` hint.
+func TestReclaimReportsAControllersCopyItCannotRemove(t *testing.T) {
+	// A cache path that is a file, not a directory: nothing under it can be
+	// read or removed, whoever runs the test.
+	brokenRoot := func(t *testing.T, r *ModelReconciler) string {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "not-a-directory")
+		if err := os.WriteFile(root, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r.StoragePath = root
+		return filepath.Join(root, reclaimTestLocalKey)
+	}
+
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS))
+	copyDir := brokenRoot(t, r)
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("a copy that cannot be removed held the Model")
+	}
+	evts := drainEvents(recorder)
+	if !eventWith(evts, ReasonModelCacheLeftBehind, "the controller's copy "+copyDir, "the controller could not remove it") {
+		t.Errorf("want a left-behind event naming the copy and the failure; events: %q", evts)
+	}
+	if eventWith(evts, "cache clear") || eventWith(evts, ReasonModelCacheReclaimed) {
+		t.Errorf("only the controller's copy was left, on no claim; events: %q", evts)
+	}
+
+	// A service keeps the claim's directory until the deadline as well.
+	r, recorder = reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS), reclaimTestClaim(), reclaimTestService("svc", "m"))
+	r.ModelReclaimTimeout = time.Nanosecond
+	copyDir = brokenRoot(t, r)
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	if reclaimModelExists(t, r) {
+		t.Fatalf("the Model was held past the deadline")
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheLeftBehind, "InferenceService svc", "cache clear --orphaned",
+		"Also left: the controller's copy "+copyDir) {
+		t.Errorf("want one left-behind event with the claim's directory, the hint and the controller's copy; events: %q", evts)
+	}
+}
+
+// Two Models with the same source and reclaimPolicy Delete, deleted together,
+// do not wait on each other until the deadline: neither is a user of the
+// directory, so the first reclaim to run removes it. What the other Model
+// still waits on is counted, though: a service or a pod of either reads the
+// one directory.
+func TestReclaimTwoDeleteModelsWithTheSameSource(t *testing.T) {
+	twin := reclaimTestModel("twin", ReclaimPolicyDelete)
+	twin.Finalizers = []string{ModelReclaimFinalizer}
+	twinPod := reclaimTestPod("twin-svc-abcde", ModelCachePVCName, corev1.PodRunning)
+	twinPod.Labels["inference.llmkube.dev/model"] = "twin"
+	twinService := reclaimTestService("twin-svc", "twin")
+	r, recorder := reclaimFixture(t, reclaimTestModel("m", ReclaimPolicyDelete), twin, twinPod, twinService, reclaimTestClaim())
+	ctx := context.Background()
+	deleteReclaimModel(t, r)
+
+	// The twin is live: it is a user like any sharing Model.
+	reclaimPass(t, r)
+	if evts := drainEvents(recorder); len(reclaimJobs(t, r)) != 0 || !eventWith(evts, ReasonModelCacheReclaimWaiting, "still used by Model twin") {
+		t.Fatalf("a live Model with the same source did not keep the directory; events: %q", evts)
+	}
+
+	// Deleted too, the twin itself no longer counts, but its service and its
+	// pod do, named with the Model they belong to.
+	if err := r.Delete(ctx, twin); err != nil {
+		t.Fatal(err)
+	}
+	reclaimPass(t, r)
+	evts := drainEvents(recorder)
+	if len(reclaimJobs(t, r)) != 0 {
+		t.Fatalf("the directory was removed under the other Model's service and pod")
+	}
+	if !eventWith(evts, ReasonModelCacheReclaimWaiting, "InferenceService twin-svc of Model twin", "Pod twin-svc-abcde of Model twin") {
+		t.Errorf("the waiting event should name the twin's service and pod; events: %q", evts)
+	}
+	if eventWith(evts, "by Model twin") || eventWith(evts, ", Model twin") {
+		t.Errorf("a Model being deleted with Delete was counted as a user; events: %q", evts)
+	}
+
+	// With those gone, this Model's reclaim runs while the twin still exists.
+	if err := r.Delete(ctx, twinService); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, twinPod); err != nil {
+		t.Fatal(err)
+	}
+	reclaimPass(t, r)
+	if len(reclaimJobs(t, r)) != 1 {
+		t.Fatalf("cleanup Jobs = %d, want one: two Models deleted with Delete must not wait on each other", len(reclaimJobs(t, r)))
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(twin), twin); err != nil {
+		t.Fatalf("the test's twin Model should still be held by its finalizer: %v", err)
+	}
+
+	// The twin's own pass is the same from its side: it does not wait on
+	// "m", and its cleanup Job removes the same directory under its own name.
+	if handled, _, err := r.reconcileReclaim(ctx, twin); !handled || err != nil {
+		t.Fatalf("the twin's pass: handled=%v err=%v", handled, err)
+	}
+	jobs := reclaimJobs(t, r)
+	if len(jobs) != 2 || jobs[0].Name == jobs[1].Name {
+		t.Fatalf("cleanup Jobs = %d, want one of each Model", len(jobs))
+	}
+	for i := range jobs {
+		if got := jobs[i].Annotations[annotationReclaimPaths]; got != reclaimTestDir {
+			t.Errorf("cleanup Job %s removes %q, want %q", jobs[i].Name, got, reclaimTestDir)
+		}
+	}
+	if evts := drainEvents(recorder); eventWith(evts, "Model m") {
+		t.Errorf("the twin waits on the Model it is deleted with; events: %q", evts)
+	}
+}
+
+// The other Model's prefetch may not have a pod yet. Its own reclaim stops
+// it, but this Model's reclaim can run first, and a cleanup Job must not
+// start under a downloader: the prefetch Job is a user until it has stopped.
+func TestReclaimWaitsForThePrefetchOfAModelDeletedWithIt(t *testing.T) {
+	twin := reclaimTestModel("twin", ReclaimPolicyDelete)
+	twin.Finalizers = []string{ModelReclaimFinalizer}
+	prefetch := reclaimTestPrefetchJob(twin, "twin-prefetch", true)
+	r, recorder := reclaimFixture(t, reclaimTestModel("m", ReclaimPolicyDelete), twin, prefetch, reclaimTestClaim())
+	ctx := context.Background()
+	if err := r.Delete(ctx, twin); err != nil {
+		t.Fatal(err)
+	}
+	deleteReclaimModel(t, r)
+
+	reclaimPass(t, r)
+	if len(reclaimJobs(t, r)) != 0 {
+		t.Fatalf("a cleanup Job was created while the other Model's prefetch Job has not stopped")
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheReclaimWaiting, "prefetch Job twin-prefetch of Model twin") {
+		t.Errorf("the waiting event should name the other Model's prefetch Job; events: %q", evts)
+	}
+	// This Model does not stop a Job that is not its own.
+	if err := r.Get(ctx, client.ObjectKeyFromObject(prefetch), prefetch); err != nil || prefetch.DeletionTimestamp != nil {
+		t.Errorf("the other Model's prefetch Job was touched: err=%v deletionTimestamp=%v", err, prefetch.DeletionTimestamp)
+	}
+
+	prefetch.Finalizers = nil
+	if err := r.Update(ctx, prefetch); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, prefetch); err != nil {
+		t.Fatal(err)
+	}
+	reclaimPass(t, r)
+	if len(reclaimJobs(t, r)) != 1 {
+		t.Errorf("no cleanup Job after the other Model's prefetch Job is gone")
+	}
+}
+
+// A Model being deleted with Delete that no longer carries the finalizer has
+// had its reclaim: another finalizer, or a foreground deletion waiting for
+// the cleanup Job, holds it. It is not reconciled any further, or its next
+// pass would copy or prefetch the files back with no event.
+func TestReconcileLeavesAReleasedDeleteModelAlone(t *testing.T) {
+	model := reclaimTestModel("m", ReclaimPolicyDelete)
+	model.Spec.Prefetch = true
+	model.Status = inferencev1alpha1.ModelStatus{}
+	model.Finalizers = []string{"foregroundDeletion"}
+	r, recorder := reclaimFixture(t, model, reclaimTestClaim())
+	ctx := context.Background()
+	if err := r.Delete(ctx, model); err != nil {
+		t.Fatal(err)
+	}
+	if handled, _, gone := reclaimPass(t, r); !handled || gone {
+		t.Fatalf("handled=%v gone=%v, want the reclaim step to end the reconcile of a released Model", handled, gone)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "m", Namespace: reclaimTestNS}}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := r.List(ctx, jobs, client.InNamespace(reclaimTestNS)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Errorf("a released Model got %d Job(s): its files were on their way back", len(jobs.Items))
+	}
+	held := &inferencev1alpha1.Model{}
+	if err := r.Get(ctx, types.NamespacedName{Name: "m", Namespace: reclaimTestNS}, held); err != nil {
+		t.Fatal(err)
+	}
+	if held.Status.Phase != "" || len(held.Finalizers) != 1 {
+		t.Errorf("a released Model was reconciled: phase %q, finalizers %v", held.Status.Phase, held.Finalizers)
+	}
+	if evts := drainEvents(recorder); len(evts) != 0 {
+		t.Errorf("a released Model has nothing to report, got events: %q", evts)
+	}
+}
+
+// Where the controller's cache volume is a namespace's shared cache claim,
+// the controller's copy is the directory the serving pods of that namespace
+// read. A Model there that is being deleted with Delete keeps nothing itself,
+// but while its service or its pod is still there, a Model in another
+// namespace with the same source must not remove the directory under them.
+func TestReclaimKeepsTheControllersCopyUnderAnotherNamespacesService(t *testing.T) {
+	const operatorNS = "llmkube-system"
+	for _, user := range []string{"service", "pod"} {
+		t.Run(user, func(t *testing.T) {
+			theirs := reclaimTestLocalModel("theirs", operatorNS)
+			theirs.Finalizers = []string{ModelReclaimFinalizer}
+			var using client.Object
+			want := "InferenceService their-svc in namespace " + operatorNS + " (of Model theirs)"
+			if user == "service" {
+				svc := reclaimTestService("their-svc", "theirs")
+				svc.Namespace = operatorNS
+				using = svc
+			} else {
+				pod := reclaimTestPod("their-svc-abcde", ModelCachePVCName, corev1.PodRunning)
+				pod.Namespace = operatorNS
+				pod.Labels["inference.llmkube.dev/model"] = "theirs"
+				using = pod
+				want = "Pod their-svc-abcde in namespace " + operatorNS + " (of Model theirs)"
+			}
+			// Their finished pod, their cleanup pod, a pod of another Model next
+			// to them, and a service and a pod for the same Model name in a third
+			// namespace use nothing.
+			finished := reclaimTestPod("their-old-pod", ModelCachePVCName, corev1.PodSucceeded)
+			finished.Namespace = operatorNS
+			finished.Labels["inference.llmkube.dev/model"] = "theirs"
+			cleanup := reclaimTestPod("their-reclaim-pod", ModelCachePVCName, corev1.PodRunning)
+			cleanup.Namespace = operatorNS
+			cleanup.Labels["inference.llmkube.dev/model"] = "theirs"
+			cleanup.Labels["app.kubernetes.io/component"] = reclaimComponent
+			unrelated := reclaimTestPod("unrelated-pod", ModelCachePVCName, corev1.PodRunning)
+			unrelated.Namespace = operatorNS
+			unrelated.Labels["inference.llmkube.dev/model"] = "some-other-model"
+			elsewhereSvc := reclaimTestService("elsewhere-svc", "theirs")
+			elsewhereSvc.Namespace = "third"
+			elsewherePod := reclaimTestPod("elsewhere-pod", ModelCachePVCName, corev1.PodRunning)
+			elsewherePod.Namespace = "third"
+			elsewherePod.Labels["inference.llmkube.dev/model"] = "theirs"
+
+			r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS), theirs, using, finished, cleanup, unrelated, elsewhereSvc, elsewherePod)
+			copyDir := reclaimTestControllerCopy(t, r)
+			ctx := context.Background()
+			if err := r.Delete(ctx, theirs); err != nil {
+				t.Fatal(err)
+			}
+			deleteReclaimModel(t, r)
+
+			reclaimPass(t, r)
+			if reclaimModelExists(t, r) {
+				t.Fatalf("the Model was held: nothing in its own namespace uses its files")
+			}
+			if _, err := os.Stat(filepath.Join(copyDir, "model.gguf")); err != nil {
+				t.Fatalf("the controller's copy was removed under the %s of a Model in another namespace: %v", user, err)
+			}
+			evts := drainEvents(recorder)
+			if !eventWith(evts, ReasonModelCacheLeftBehind, "the controller's copy "+copyDir, want) {
+				t.Errorf("want a left-behind event naming %q; events: %q", want, evts)
+			}
+			for _, not := range []string{"their-old-pod", "their-reclaim-pod", "unrelated-pod", "elsewhere", "Model theirs in namespace"} {
+				if eventWith(evts, not) {
+					t.Errorf("the event should not carry %q; events: %q", not, evts)
+				}
+			}
+
+			// With that user gone, the next Model deleted with Delete removes it.
+			if err := r.Delete(ctx, using); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Create(ctx, reclaimTestLocalModel("m", reclaimTestNS)); err != nil {
+				t.Fatal(err)
+			}
+			deleteReclaimModel(t, r)
+			reclaimPass(t, r)
+			if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
+				t.Errorf("the controller's copy %s is still there with no user left (stat error: %v)", copyDir, err)
+			}
+		})
+	}
+}
+
+// The copy of a local source and its removal exclude each other. While a
+// reconcile reads or writes the copy for another Model with the same source,
+// the reclaim leaves it and says so. While the reclaim holds the directory,
+// the reconcile of a Model with that source waits, and then copies the source
+// again instead of going Ready on a file that is being removed.
+func TestReclaimAndTheLocalCopyExcludeEachOther(t *testing.T) {
+	r, recorder := reclaimFixture(t, reclaimTestLocalModel("m", reclaimTestNS))
+	copyDir := reclaimTestControllerCopy(t, r)
+	lock := r.localCopyLock(reclaimTestLocalKey)
+	lock.RLock()
+	deleteReclaimModel(t, r)
+	reclaimPass(t, r)
+	lock.RUnlock()
+	if reclaimModelExists(t, r) {
+		t.Fatalf("a copy in use held the Model")
+	}
+	if _, err := os.Stat(filepath.Join(copyDir, "model.gguf")); err != nil {
+		t.Fatalf("the controller's copy was removed while a reconcile was using it: %v", err)
+	}
+	if evts := drainEvents(recorder); !eventWith(evts, ReasonModelCacheLeftBehind, "the controller's copy "+copyDir, "the controller is using it for another Model") {
+		t.Errorf("want a left-behind event saying the copy was in use; events: %q", evts)
+	}
+	// The lock is free again afterwards: the reclaim released it.
+	if !lock.TryLock() {
+		t.Fatalf("the reclaim did not release the copy's lock")
+	}
+	lock.Unlock()
+
+	// The other direction, through Reconcile, with a real file to copy.
+	hostDir := t.TempDir()
+	hostFile := filepath.Join(hostDir, "model.gguf")
+	if err := os.WriteFile(hostFile, []byte("weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	live := reclaimTestModel("live", ReclaimPolicyRetain)
+	live.Spec.Source = hostFile
+	live.Status = inferencev1alpha1.ModelStatus{}
+	r, _ = reclaimFixture(t, live)
+	r.StoragePath = t.TempDir()
+	r.AllowedHostPathRoots = []string{hostDir}
+	liveDir := filepath.Join(r.StoragePath, cachekey.Compute(hostFile))
+	lock = r.localCopyLock(cachekey.Compute(hostFile))
+	lock.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "live", Namespace: reclaimTestNS}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		lock.Unlock()
+		t.Fatalf("Reconcile of a local source finished while its copy's directory was held for removal (err=%v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, err := os.Stat(liveDir); !os.IsNotExist(err) {
+		t.Errorf("the copy was started while its directory was held for removal (stat error: %v)", err)
+	}
+	lock.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Reconcile did not finish after the directory was released")
+	}
+	entries, err := os.ReadDir(liveDir)
+	if err != nil || len(entries) == 0 {
+		t.Errorf("the source was not copied once the directory was released: entries=%d err=%v", len(entries), err)
+	}
+}
+
+// A cleanup pod whose Job is gone (a Job deleted mid-run) still removes the
+// directory: a prefetch into it waits for the pod, as it waits for a prefetch
+// pod that outlived its Job. A cleanup pod that has finished, one on another
+// claim and one that removes another directory block nothing.
+func TestActiveStagerWaitsForAReclaimPodWithoutItsJob(t *testing.T) {
+	model := reclaimTestModel("m", ReclaimPolicyDelete)
+	r, _ := reclaimFixture(t, model, reclaimTestClaim())
+	ctx := context.Background()
+	otherDir := "/models/" + cachekey.Compute("https://example.com/other.gguf")
+	orphan := func(name, claim, dir string, phase corev1.PodPhase) *corev1.Pod {
+		job := r.buildReclaimJob(model, reclaimTarget{claim: claim, paths: []string{dir}}, time.Minute)
+		pod := &corev1.Pod{ObjectMeta: job.Spec.Template.ObjectMeta, Spec: job.Spec.Template.Spec, Status: corev1.PodStatus{Phase: phase}}
+		pod.Name, pod.Namespace = name, reclaimTestNS
+		pod.Labels["batch.kubernetes.io/job-name"] = job.Name
+		return pod
+	}
+	for _, pod := range []*corev1.Pod{
+		orphan("finished", ModelCachePVCName, reclaimTestDir, corev1.PodSucceeded),
+		orphan("failed", ModelCachePVCName, reclaimTestDir, corev1.PodFailed),
+		orphan("another-claim", "another-claim", reclaimTestDir, corev1.PodRunning),
+		orphan("another-directory", ModelCachePVCName, otherDir, corev1.PodRunning),
+	} {
+		if err := r.Create(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := &corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "model-downloader", Env: []corev1.EnvVar{{Name: "CACHE_DIR", Value: reclaimTestDir}}}},
+		Volumes: []corev1.Volume{{Name: "model-cache", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ModelCachePVCName},
+		}}},
+	}
+	if blocker, err := r.activeStager(ctx, reclaimTestNS, spec); err != nil || blocker != "" {
+		t.Fatalf("blocker = %q, err = %v; want none from pods that do not remove this directory now", blocker, err)
+	}
+
+	running := orphan("still-removing", ModelCachePVCName, reclaimTestDir, corev1.PodRunning)
+	if err := r.Create(ctx, running); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := r.activeStager(ctx, reclaimTestNS, spec)
+	if err != nil || !strings.Contains(blocker, `reclaim pod "still-removing"`) || !strings.Contains(blocker, reclaimJobName(model, ModelCachePVCName)) {
+		t.Errorf("blocker = %q, err = %v; want the cleanup pod and its Job named", blocker, err)
+	}
+}
+
+// As for the cleanup Jobs: when the cleanup pods cannot be listed, the check
+// for a writer fails.
+func TestActiveStagerFailsWhenReclaimPodsCannotBeListed(t *testing.T) {
+	funcs := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*corev1.PodList); ok && listSelects(opts, reclaimComponent) {
+			return errReclaimTest
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	r, _ := reclaimFixtureWith(t, funcs, reclaimTestClaim())
+	spec := &corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "model-downloader", Env: []corev1.EnvVar{{Name: "CACHE_DIR", Value: reclaimTestDir}}}},
+		Volumes: []corev1.Volume{{Name: "model-cache", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ModelCachePVCName},
+		}}},
+	}
+	blocker, err := r.activeStager(context.Background(), reclaimTestNS, spec)
+	if !errors.Is(err, errReclaimTest) || !strings.Contains(err.Error(), "listing reclaim pods") || blocker != "" {
+		t.Errorf("blocker = %q, err = %v; want the list error", blocker, err)
 	}
 }

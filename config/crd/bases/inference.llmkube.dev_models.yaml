@@ -1713,12 +1713,19 @@ spec:
                     while an InferenceService in the namespace still references this
                     Model, while a pod of this Model still mounts the claim, or while
                     another Model has the same cache key: two Models with the same source
-                    share one directory. The controller then waits, and
+                    share one directory. A Model that is itself being deleted with
+                    Delete does not count, so two such Models do not wait on each other.
+                    The controller then waits, and
                     after the operator's --model-reclaim-timeout it lets the Model go and
                     records a Warning event naming what was left behind.
 
-                  Delete removes nothing for a Model with no cache directory on a claim:
-                  a metal or hailo:// Model, a pvc://, oci:// or local source, a Hugging
+                  For a local source (file:// or an absolute path) the controller also
+                  removes the copy it keeps on its own cache volume, unless another
+                  Model, in any namespace, has the same source and is not itself being
+                  deleted with Delete.
+
+                  Delete removes nothing for a Model with no cache directory of its own:
+                  a metal or hailo:// Model, a pvc:// or oci:// source, a Hugging
                   Face repository ID without spec.files, which the runtime downloads
                   itself.
                 enum:

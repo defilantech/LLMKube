@@ -21,8 +21,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -67,6 +70,10 @@ const (
 	// with cache directories still on a claim.
 	ReasonModelCacheLeftBehind = "ModelCacheLeftBehind"
 
+	// labelComponent is the label that tells the operator's Jobs and pods
+	// apart: a prefetch, a cleanup.
+	labelComponent = "app.kubernetes.io/component"
+
 	reclaimComponent     = "model-reclaim"
 	reclaimContainer     = "reclaim"
 	reclaimMountPath     = "/models"
@@ -74,11 +81,10 @@ const (
 	reclaimPollInterval  = 10 * time.Second
 	reclaimConflictRetry = time.Second
 	reclaimEventAction   = "Reclaim"
-	reclaimJobTTLSeconds = 24 * 60 * 60
 
 	// annotationReclaimPaths lists, comma-separated, the cache directories a
-	// cleanup Job removes, so a prefetch that would write one of them waits
-	// for the Job (activeStager).
+	// cleanup Job and its pod remove, so a prefetch that would write one of
+	// them waits for both (activeStager).
 	annotationReclaimPaths = "inference.llmkube.dev/reclaim-paths"
 )
 
@@ -97,15 +103,27 @@ func (r *ModelReconciler) reclaimTimeout() time.Duration {
 	return r.ModelReclaimTimeout
 }
 
-// reclaimApplies reports whether the Model's files live in a cache directory
-// on a claim, the one place a cleanup Job can reach. A metal or hailo:// Model
-// keeps its files on the host, a pvc:// or oci:// source is never copied into
-// the cache, and a local source is copied into the controller pod's own
-// storage.
+// reclaimApplies reports whether the Model's files can be in a cache directory
+// on a claim, the place a cleanup Job can reach. A metal or hailo:// Model
+// keeps its files on the host, and a pvc:// or oci:// source is never copied
+// into the cache. A local source is cached in two places: a serving pod copies
+// it into its cache claim like a download, which a cleanup Job removes, and
+// the controller keeps a copy of its own (controllerCopyDir), which the
+// controller removes itself. Where the controller's cache volume is the
+// namespace's own shared cache claim, the two are one directory.
 func reclaimApplies(model *inferencev1alpha1.Model) bool {
 	source := model.Spec.Source
 	return !isMetalModel(model) && !strings.HasPrefix(source, "hailo://") &&
-		!isPVCSource(source) && !isOCISource(source) && !isLocalSource(source)
+		!isPVCSource(source) && !isOCISource(source)
+}
+
+// deletedWithReclaim reports whether the Model is being deleted and asked for
+// its files to be removed. Such a Model is not itself a reason to keep a
+// directory it shares: see reclaimUsers. It writes nothing to the directory
+// any more either: with the finalizer its reclaim stops its prefetch, and
+// without it the Model is not reconciled (reconcileReclaim).
+func deletedWithReclaim(model *inferencev1alpha1.Model) bool {
+	return model.DeletionTimestamp != nil && model.Spec.ReclaimPolicy == ReclaimPolicyDelete
 }
 
 // reclaimTargets lists the claims that can hold the Model's cache directory:
@@ -226,60 +244,238 @@ func (r *ModelReconciler) uncached() client.Reader {
 // reclaimUsers names what still uses the Model's cache directory: the
 // InferenceServices in the namespace that reference the Model, the other
 // Models whose cache key maps to the same directory, and the pods of this
-// Model that have a target claim mounted. A sharing Model counts for as long
-// as it exists, also while it is being deleted. A pod counts until it has
-// stopped: the pods of a service deleted with the Model still read the files,
-// or download them, while they terminate.
+// Model that have a target claim mounted. A pod counts until it has stopped:
+// the pods of a service deleted with the Model still read the files, or
+// download them, while they terminate.
+//
+// A sharing Model that is itself being deleted with reclaimPolicy Delete is
+// not a user: two such Models would otherwise wait on each other until the
+// deadline and both leave the files. What that Model's own reclaim waits on
+// still counts here, though: its services and pods read the same directory,
+// so whichever of the two reclaims runs first removes it only once neither
+// has a user left.
 func (r *ModelReconciler) reclaimUsers(ctx context.Context, model *inferencev1alpha1.Model, targets []reclaimTarget) ([]string, error) {
 	reader := r.uncached()
 	keys := reclaimKeys(targets)
 	var users []string
+	models := &inferencev1alpha1.ModelList{}
+	if err := reader.List(ctx, models, client.InNamespace(model.Namespace)); err != nil {
+		return nil, err
+	}
+	// The Models whose services and pods use the directory: this one, and the
+	// sharing ones being reclaimed with it.
+	group := []string{model.Name}
+	for i := range models.Items {
+		other := &models.Items[i]
+		if other.Name == model.Name || !sharesCacheKey(other, keys) {
+			continue
+		}
+		if deletedWithReclaim(other) {
+			group = append(group, other.Name)
+			continue
+		}
+		users = append(users, "Model "+other.Name)
+	}
+	sort.Strings(group[1:])
+	// of names the Model a user belongs to when it is not this one.
+	of := func(name string) string {
+		if name == model.Name {
+			return ""
+		}
+		return " of Model " + name
+	}
 	services := &inferencev1alpha1.InferenceServiceList{}
 	if err := reader.List(ctx, services, client.InNamespace(model.Namespace)); err != nil {
 		return nil, err
 	}
 	for i := range services.Items {
-		if referencesModel(&services.Items[i], model.Name) {
-			users = append(users, "InferenceService "+services.Items[i].Name)
-		}
-	}
-	models := &inferencev1alpha1.ModelList{}
-	if err := reader.List(ctx, models, client.InNamespace(model.Namespace)); err != nil {
-		return nil, err
-	}
-	for i := range models.Items {
-		other := &models.Items[i]
-		if other.Name == model.Name {
-			continue
-		}
-		if sharesCacheKey(other, keys) {
-			users = append(users, "Model "+other.Name)
+		for _, name := range group {
+			if referencesModel(&services.Items[i], name) {
+				users = append(users, "InferenceService "+services.Items[i].Name+of(name))
+				break
+			}
 		}
 	}
 	claims := map[string]bool{}
 	for _, t := range targets {
 		claims[t.claim] = true
 	}
-	pods := &corev1.PodList{}
-	if err := reader.List(ctx, pods, client.InNamespace(model.Namespace),
-		client.MatchingLabels{"inference.llmkube.dev/model": model.Name}); err != nil {
-		return nil, err
-	}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
-			pod.Labels["app.kubernetes.io/component"] == reclaimComponent {
-			continue
+	for _, name := range group {
+		pods := &corev1.PodList{}
+		if err := reader.List(ctx, pods, client.InNamespace(model.Namespace),
+			client.MatchingLabels{"inference.llmkube.dev/model": name}); err != nil {
+			return nil, err
 		}
-		for _, v := range pod.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil && claims[v.PersistentVolumeClaim.ClaimName] {
-				users = append(users, "Pod "+pod.Name)
-				break
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+				pod.Labels[labelComponent] == reclaimComponent {
+				continue
+			}
+			for _, v := range pod.Spec.Volumes {
+				if v.PersistentVolumeClaim != nil && claims[v.PersistentVolumeClaim.ClaimName] {
+					users = append(users, "Pod "+pod.Name+of(name))
+					break
+				}
+			}
+		}
+	}
+	// A prefetch of one of the other Models that has no pod yet: that Model's
+	// own reclaim stops it, but this one may run first. This Model's own
+	// prefetch Jobs are stopped before this is called.
+	for _, name := range group[1:] {
+		jobs := &batchv1.JobList{}
+		if err := reader.List(ctx, jobs, client.InNamespace(model.Namespace), client.MatchingLabels{
+			labelComponent:                "model-prefetch",
+			"inference.llmkube.dev/model": name,
+		}); err != nil {
+			return nil, err
+		}
+		for i := range jobs.Items {
+			if prefetchJobActive(&jobs.Items[i]) {
+				users = append(users, "prefetch Job "+jobs.Items[i].Name+of(name))
 			}
 		}
 	}
 	sort.Strings(users)
 	return users, nil
+}
+
+// controllerCopyDir is the directory the controller copied the Model's local
+// source into, <--model-cache-path>/<key>, or "" for a Model that has none.
+// It is on the controller pod's own cache volume: the chart's shared cache
+// claim in the operator's namespace, or an emptyDir under
+// modelCache.mode=perService. No Job in another namespace can mount it, and
+// the files are the controller's, so the controller removes them itself. The
+// key is computed here from the source, never read from the status: it is
+// always the 16 hex characters of cachekey.Compute, one directory under the
+// cache path.
+func (r *ModelReconciler) controllerCopyDir(model *inferencev1alpha1.Model) string {
+	if isMetalModel(model) || !isLocalSource(model.Spec.Source) {
+		return ""
+	}
+	root := r.StoragePath
+	if root == "" {
+		root = DefaultModelCachePath
+	}
+	return filepath.Join(root, computeCacheKey(model.Spec.Source))
+}
+
+// controllerCopy is controllerCopyDir when the directory is there, else "":
+// a copy that was never made, or is already removed, is nothing to act on.
+func (r *ModelReconciler) controllerCopy(model *inferencev1alpha1.Model) string {
+	dir := r.controllerCopyDir(model)
+	if dir == "" {
+		return ""
+	}
+	if _, statErr := os.Lstat(dir); os.IsNotExist(statErr) {
+		return ""
+	}
+	return dir
+}
+
+// describeCopy names the controller's copy for an event, or is "" without one.
+func describeCopy(dir, why string) string {
+	if dir == "" {
+		return ""
+	}
+	return fmt.Sprintf("the controller's copy %s (%s)", dir, why)
+}
+
+// localCopyLock is the lock of the controller's copy of the local source with
+// this cache key, created on first use.
+func (r *ModelReconciler) localCopyLock(key string) *sync.RWMutex {
+	lock, _ := r.localCopyLocks.LoadOrStore(key, &sync.RWMutex{})
+	return lock.(*sync.RWMutex)
+}
+
+// controllerCopySharers names what else uses the controller's copy in dir:
+// the other Models, in any namespace, with the same local source, since the
+// copy is keyed by the source alone. As in reclaimUsers, one that is being
+// deleted with reclaimPolicy Delete does not count itself, but the services
+// and pods that still use it do: where the controller's cache volume is that
+// namespace's shared cache claim, they read this directory.
+func (r *ModelReconciler) controllerCopySharers(ctx context.Context, model *inferencev1alpha1.Model, dir string) ([]string, error) {
+	reader := r.uncached()
+	models := &inferencev1alpha1.ModelList{}
+	if err := reader.List(ctx, models); err != nil {
+		return nil, err
+	}
+	var sharers []string
+	for i := range models.Items {
+		other := &models.Items[i]
+		if (other.Namespace == model.Namespace && other.Name == model.Name) || r.controllerCopyDir(other) != dir {
+			continue
+		}
+		where := fmt.Sprintf(" in namespace %s", other.Namespace)
+		if !deletedWithReclaim(other) {
+			sharers = append(sharers, "Model "+other.Name+where)
+			continue
+		}
+		of := where + " (of Model " + other.Name + ")"
+		services := &inferencev1alpha1.InferenceServiceList{}
+		if err := reader.List(ctx, services, client.InNamespace(other.Namespace)); err != nil {
+			return nil, err
+		}
+		for j := range services.Items {
+			if referencesModel(&services.Items[j], other.Name) {
+				sharers = append(sharers, "InferenceService "+services.Items[j].Name+of)
+			}
+		}
+		pods := &corev1.PodList{}
+		if err := reader.List(ctx, pods, client.InNamespace(other.Namespace),
+			client.MatchingLabels{"inference.llmkube.dev/model": other.Name}); err != nil {
+			return nil, err
+		}
+		for j := range pods.Items {
+			pod := &pods.Items[j]
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+				pod.Labels[labelComponent] == reclaimComponent {
+				continue
+			}
+			sharers = append(sharers, "Pod "+pod.Name+of)
+		}
+	}
+	sort.Strings(sharers)
+	return sharers, nil
+}
+
+// reclaimControllerCopy removes the controller's own copy of a local source,
+// dir, and records that at once: the Model may be held for its cleanup Jobs
+// for several passes yet, and a later pass no longer finds a copy to report.
+// A copy that stays is returned as left, with the reason, for the event of
+// the release: something else uses it (controllerCopySharers), another
+// Model's reconcile is reading or writing it right now, or the removal
+// failed. The caller has made sure nothing in the Model's own namespace uses
+// the Model's files.
+func (r *ModelReconciler) reclaimControllerCopy(ctx context.Context, model *inferencev1alpha1.Model, dir string) (left string, err error) {
+	if dir == "" {
+		return "", nil
+	}
+	// Exclusive against the reconcile of a Model with the same source: one
+	// created a moment ago is either in the list below, or finds the
+	// directory gone and copies the source again.
+	lock := r.localCopyLock(filepath.Base(dir))
+	if !lock.TryLock() {
+		return describeCopy(dir, "the controller is using it for another Model with the same source"), nil
+	}
+	defer lock.Unlock()
+	sharers, err := r.controllerCopySharers(ctx, model, dir)
+	if err != nil {
+		return "", err
+	}
+	if len(sharers) > 0 {
+		return describeCopy(dir, "still used by "+strings.Join(sharers, ", ")), nil
+	}
+	if rmErr := os.RemoveAll(dir); rmErr != nil {
+		return describeCopy(dir, "the controller could not remove it: "+rmErr.Error()), nil
+	}
+	gone := "The cached files are gone: the controller's copy " + dir
+	logf.FromContext(ctx).Info(gone, "model", model.Name)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, ReasonModelCacheReclaimed, reclaimEventAction, "%s", gone)
+	}
+	return "", nil
 }
 
 // existingTargets drops the targets whose claim does not exist or is being
@@ -327,10 +523,14 @@ func (r *ModelReconciler) stopReclaimJobs(ctx context.Context, model *inferencev
 // as well would have the two passes write the status against each other (a
 // conflict error in the log for every Model created with Delete, seen on
 // hardware). On a Model being deleted that carries the finalizer it runs the
-// reclaim and returns handled=true. Otherwise handled=false: a Model whose
-// finalizer already matches its policy, and a deleted Model without the
-// finalizer, are left to the rest of the reconcile, as before the field
-// existed.
+// reclaim and returns handled=true. A Model being deleted with Delete that
+// does not carry the finalizer is handled too, with nothing done: its reclaim
+// is over and something else holds it (another finalizer, a foreground
+// deletion waiting for the cleanup Jobs), or it got the policy after its
+// deletion began and can no longer take a finalizer. Reconciling it further
+// would copy or prefetch the files back. Otherwise handled=false: a Model
+// whose finalizer already matches its policy, and a deleted Model with Retain,
+// are left to the rest of the reconcile, as before the field existed.
 func (r *ModelReconciler) reconcileReclaim(ctx context.Context, model *inferencev1alpha1.Model) (bool, ctrl.Result, error) {
 	want := model.Spec.ReclaimPolicy == ReclaimPolicyDelete
 	has := controllerutil.ContainsFinalizer(model, ModelReclaimFinalizer)
@@ -342,7 +542,7 @@ func (r *ModelReconciler) reconcileReclaim(ctx context.Context, model *inference
 		return true, result, err
 	}
 	if !has {
-		return false, ctrl.Result{}, nil
+		return want, ctrl.Result{}, nil
 	}
 	if !want {
 		// The policy went back to Retain after the deletion started.
@@ -376,16 +576,18 @@ func (r *ModelReconciler) setReclaimFinalizer(ctx context.Context, model *infere
 }
 
 // reclaimModelCache runs one pass of the reclaim of a Model being deleted.
-// The Model's own prefetch Jobs are stopped; the directory is kept while
-// anything uses it; then a cleanup Job per claim removes it. Past the deadline
-// the Model is released whatever is left, with an event naming it, so a Model
-// is never stuck deleting.
+// The Model's own prefetch Jobs are stopped; the files are kept while
+// anything uses them; then the controller removes its own copy of a local
+// source and a cleanup Job per claim removes the cache directory. Past the
+// deadline the Model is released whatever is left, with an event naming it,
+// so a Model is never stuck deleting.
 func (r *ModelReconciler) reclaimModelCache(ctx context.Context, model *inferencev1alpha1.Model) (ctrl.Result, error) {
 	targets, err := r.existingTargets(ctx, model, reclaimTargets(model))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(targets) == 0 {
+	copyDir := r.controllerCopy(model)
+	if len(targets) == 0 && copyDir == "" {
 		return r.setReclaimFinalizer(ctx, model, false)
 	}
 	remaining := time.Until(model.DeletionTimestamp.Add(r.reclaimTimeout()))
@@ -414,7 +616,7 @@ func (r *ModelReconciler) reclaimModelCache(ctx context.Context, model *inferenc
 		}
 		why := "still used by " + strings.Join(users, ", ")
 		if expired {
-			return r.releaseModel(ctx, model, nil, describeTargets(targets, why))
+			return r.releaseModel(ctx, model, nil, describeTargets(targets, why), describeCopy(copyDir, why))
 		}
 		return r.reclaimWait(model, remaining, "the cache directory is "+why), nil
 	}
@@ -422,9 +624,18 @@ func (r *ModelReconciler) reclaimModelCache(ctx context.Context, model *inferenc
 	if len(writers) > 0 {
 		why := "prefetch Job " + strings.Join(writers, ", ") + " has not stopped"
 		if expired {
-			return r.releaseModel(ctx, model, nil, describeTargets(targets, why))
+			return r.releaseModel(ctx, model, nil, describeTargets(targets, why), describeCopy(copyDir, why))
 		}
 		return r.reclaimWait(model, remaining, why), nil
+	}
+
+	// Nothing in the namespace uses the files. The controller's copy goes
+	// first: where it is the claim's own directory, the cleanup Job then
+	// finds it gone, where a Job that ran first could fail on files the
+	// controller's uid wrote.
+	copyLeft, err := r.reclaimControllerCopy(ctx, model, copyDir)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	var removed, left, pending []string
@@ -445,7 +656,7 @@ func (r *ModelReconciler) reclaimModelCache(ctx context.Context, model *inferenc
 	if len(pending) > 0 {
 		return r.reclaimWait(model, remaining, strings.Join(pending, "; ")), nil
 	}
-	return r.releaseModel(ctx, model, removed, left)
+	return r.releaseModel(ctx, model, removed, left, copyLeft)
 }
 
 // reclaimWait records why the reclaim has not finished and asks for the next
@@ -463,13 +674,24 @@ func (r *ModelReconciler) reclaimWait(model *inferencev1alpha1.Model, remaining 
 }
 
 // releaseModel records what the reclaim did and removes the finalizer.
-func (r *ModelReconciler) releaseModel(ctx context.Context, model *inferencev1alpha1.Model, removed, left []string) (ctrl.Result, error) {
+// removed and left are the cache claims' directories, copyLeft the
+// controller's copy of a local source when that stays.
+func (r *ModelReconciler) releaseModel(ctx context.Context, model *inferencev1alpha1.Model, removed, left []string, copyLeft string) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
-	if len(left) > 0 {
-		msg := fmt.Sprintf("Released with cached files left behind: %s. Once nothing uses them, "+
-			"`llmkube cache clear --orphaned -n %s` removes them from the shared and per-service cache claims; "+
-			"on a claim named with modelCache.claimName, remove the directory by hand.",
-			strings.Join(left, "; "), model.Namespace)
+	if len(left) > 0 || copyLeft != "" {
+		msg := "Released with cached files left behind: "
+		if len(left) > 0 {
+			msg += fmt.Sprintf("%s. Once nothing uses them, "+
+				"`llmkube cache clear --orphaned -n %s` removes them from the shared and per-service cache claims; "+
+				"on a claim named with modelCache.claimName, remove the directory by hand.",
+				strings.Join(left, "; "), model.Namespace)
+		}
+		if copyLeft != "" {
+			if len(left) > 0 {
+				msg += " Also left: "
+			}
+			msg += copyLeft + "."
+		}
 		logger.Info(msg, "model", model.Name)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, ReasonModelCacheLeftBehind, reclaimEventAction, "%s", msg)
@@ -491,7 +713,7 @@ func (r *ModelReconciler) releaseModel(ctx context.Context, model *inferencev1al
 func (r *ModelReconciler) stopOwnPrefetchJobs(ctx context.Context, model *inferencev1alpha1.Model) ([]string, error) {
 	jobs := &batchv1.JobList{}
 	if err := r.List(ctx, jobs, client.InNamespace(model.Namespace), client.MatchingLabels{
-		"app.kubernetes.io/component": "model-prefetch",
+		labelComponent:                "model-prefetch",
 		"inference.llmkube.dev/model": model.Name,
 	}); err != nil {
 		return nil, err
@@ -653,10 +875,13 @@ func (r *ModelReconciler) buildReclaimJob(model *inferencev1alpha1.Model, t recl
 	if deadline < 1 {
 		deadline = 1
 	}
-	backoff, ttl := int32(0), int32(reclaimJobTTLSeconds)
+	backoff := int32(0)
+	// The paths go on the pod as well: a pod can outlive its Job, and a
+	// prefetch has to see what that pod removes (activeStager).
+	paths := map[string]string{annotationReclaimPaths: strings.Join(t.paths, ",")}
 	labels := map[string]string{
 		"app.kubernetes.io/name":       "llmkube",
-		"app.kubernetes.io/component":  reclaimComponent,
+		labelComponent:                 reclaimComponent,
 		"app.kubernetes.io/managed-by": "llmkube-controller",
 		"inference.llmkube.dev/model":  model.Name,
 	}
@@ -665,18 +890,22 @@ func (r *ModelReconciler) buildReclaimJob(model *inferencev1alpha1.Model, t recl
 			Name:        reclaimJobName(model, t.claim),
 			Namespace:   model.Namespace,
 			Labels:      labels,
-			Annotations: map[string]string{annotationReclaimPaths: strings.Join(t.paths, ",")},
+			Annotations: paths,
 		},
 		Spec: batchv1.JobSpec{
 			// One attempt: a removal that failed on permissions fails again.
-			BackoffLimit:            &backoff,
-			ActiveDeadlineSeconds:   &deadline,
-			TTLSecondsAfterFinished: &ttl,
+			// No TTL: the Model owns the Job, so the Job goes when the Model
+			// is released.
+			BackoffLimit:          &backoff,
+			ActiveDeadlineSeconds: &deadline,
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
-					"app.kubernetes.io/component": reclaimComponent,
-					"inference.llmkube.dev/model": model.Name,
-				}},
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						labelComponent:                reclaimComponent,
+						"inference.llmkube.dev/model": model.Name,
+					},
+					Annotations: paths,
+				},
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: boolPtr(false),
@@ -705,4 +934,15 @@ func (r *ModelReconciler) buildReclaimJob(model *inferencev1alpha1.Model, t recl
 			},
 		},
 	}
+}
+
+// reclaimRemoves reports whether a cleanup Job or pod with these annotations
+// removes cacheDir.
+func reclaimRemoves(annotations map[string]string, cacheDir string) bool {
+	for _, path := range strings.Split(annotations[annotationReclaimPaths], ",") {
+		if path == cacheDir {
+			return true
+		}
+	}
+	return false
 }

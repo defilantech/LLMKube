@@ -222,6 +222,12 @@ type ModelReconciler struct {
 	// cannot both find no stager and both create one (#2250).
 	stagerStartMu sync.Mutex
 
+	// localCopyLocks holds one sync.RWMutex per cache key of a local source
+	// (localCopyLock). A reconcile that reads or writes the controller's copy
+	// of the source holds it shared; the reclaim that removes the copy
+	// (spec.reclaimPolicy, #2454) takes it exclusively.
+	localCopyLocks sync.Map
+
 	// ReconcileDecorator wraps the reconciler at the point SetupWithManager
 	// hands it to the controller builder, so the wrapper is what the
 	// controller calls. cmd/main.go sets it to the reconcile deadline; nil
@@ -320,6 +326,14 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	cacheKey := computeCacheKey(model.Spec.Source)
+	// The rest of this pass reads or writes the controller's copy of the
+	// local source. A reclaim of another Model with the same source does not
+	// remove the directory meanwhile, and this pass does not start while one
+	// removes it (#2454).
+	copyLock := r.localCopyLock(cacheKey)
+	copyLock.RLock()
+	defer copyLock.RUnlock()
+
 	modelDir := filepath.Join(r.StoragePath, cacheKey)
 	// downloadPath is the path used during/after download. After GGUF metadata
 	// parsing, the file is migrated to canonicalModelPath(modelDir, model).
