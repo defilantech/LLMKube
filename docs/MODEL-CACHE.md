@@ -1254,15 +1254,15 @@ The chart always renders `--model-downloader-image` from the operator image;
 the flag is required for `go` and rejected without it, so the controller refuses
 to start rather than rendering pods the API server would reject.
 
-In `go` mode the staging container's image is the operator image, so it moves
-with the operator tag. Upgrading the operator therefore changes the pod
-template of every `go`-mode serving Deployment, and each one rolls and reloads
-its weights cold (subject to `rolloutPolicy`). `shell` mode pins the init image
-separately and does not roll on an operator upgrade. To pin the staging image,
-pin `controllerManager.image`, which the chart renders into
-`--model-downloader-image`; the pinned image must not be older than the
-controller, because `/manager fetch` decodes a plan with a lenient JSON
-unmarshal and would silently ignore a field a newer controller adds.
+In `go` mode the staging container runs the operator image, and the chart
+renders `--model-downloader-image` from that same image, so an operator upgrade
+changes the pod template of every `go`-mode serving Deployment and rolls it,
+reloading its weights cold (subject to `rolloutPolicy`). `shell` mode pins the
+init image separately and does not roll on an operator upgrade. A cluster that
+cannot take that rollout stays on `shell`. The chart has no value for
+`--model-downloader-image`; an independent pin would need one, defaulting to the
+operator image, and that pinned image must not be older than the controller or
+its fetch binary would silently ignore plan fields it does not know.
 
 ### Air-gapped clusters
 
