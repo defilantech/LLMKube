@@ -264,7 +264,16 @@ func (r *ModelReconciler) buildOCIPrefetchJob(ctx context.Context, model *infere
 	if image == "" {
 		image = defaultPrefetchImage
 	}
-	storage := buildEmptyDirStorageConfig(model, nil, effectiveModelCache{}, model.Namespace, r.CACertConfigMap, image, hfEndpointFromSecret(ctx, r.Client, model))
+	// This Job stages a Model into an emptyDir before publishing it, so under
+	// --model-downloader=go it stages with /manager fetch like any prefetch
+	// Job: that is what leaves an air-gapped cluster with no curl mirror to
+	// consume. It goes through the emptyDir dispatch rather than
+	// buildStorageConfig, which would apply the host-path and file-set gates to
+	// a path that rendered without them, and it is not a cache stager: the
+	// target is a scratch volume, not a shared claim.
+	opts := r.storageDownloaderOptions(false)
+	storage := buildEmptyDirStorageConfigFor(model, nil, effectiveModelCache{}, model.Namespace,
+		r.CACertConfigMap, image, hfEndpointFromSecret(ctx, r.Client, model), opts)
 	for i := range storage.volumes {
 		if storage.volumes[i].Name == "model-storage" && storage.volumes[i].EmptyDir != nil {
 			storage.volumes[i].EmptyDir.SizeLimit = &budget
@@ -298,11 +307,14 @@ func (r *ModelReconciler) buildOCIPrefetchJob(ctx context.Context, model *infere
 		return nil, nil, err
 	}
 	uid := resolveInitContainerUser(r.InitContainerUser)
+	stagingUID, stagingRestricted := uid, restrictedPrefetchSecurityContext
+	if opts.isGo() {
+		stagingUID, stagingRestricted = DefaultGoDownloaderUser, restrictedPrefetchSecurityContextGo
+	}
 	for i := range storage.initContainers {
-		storage.initContainers[i].SecurityContext = restrictedPrefetchSecurityContext(uid)
+		storage.initContainers[i].SecurityContext = stagingRestricted(stagingUID)
 		storage.initContainers[i].Resources = *storageResources.DeepCopy()
 	}
-	applyInitContainerDiagnostics(storage.initContainers)
 	publisher := corev1.Container{
 		Name: ociPublisherContainer, Image: r.OCIPublisherImage,
 		Resources:                storageResources,

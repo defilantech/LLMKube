@@ -261,6 +261,13 @@ var modelTransferSignatures = []modelTransferSignature{
 			"failed to connect to",
 			"connection refused",
 			"connection timed out",
+			// The Go downloader's dial deadline. Its TLS and DNS failures
+			// already arrive in curl's spelling (modelfetch.TransferError
+			// appends "certificate verify failed" and "could not resolve
+			// host"), but a timed-out connect keeps net's own text, and so
+			// does a handshake that never completes.
+			"i/o timeout",
+			"tls handshake timeout",
 		},
 	},
 	{
@@ -288,7 +295,10 @@ var modelTransferSignatures = []modelTransferSignature{
 			"to the downloader's uid, for example with `llmkube cache prep`. If the prep is already on and the " +
 			"operator default fsGroup is disabled (--default-fsgroup=0, the OpenShift preset), the prep chowns the " +
 			"root to --init-container-user (chart value controllerManager.initContainer.user, default 101) unless " +
-			"spec.podSecurityContext.runAsUser is set: set that flag to the uid --init-container-image runs as",
+			"spec.podSecurityContext.runAsUser is set: set that flag to the uid --init-container-image runs as. " +
+			"With --model-downloader=go the downloader is the operator image, which runs as uid 65532 unless " +
+			"spec.podSecurityContext.runAsUser is set, and neither --init-container-image nor --init-container-user " +
+			"applies to it",
 		matches: []string{"permission denied"},
 	},
 }

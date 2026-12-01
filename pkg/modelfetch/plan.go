@@ -177,6 +177,11 @@ func (p *Plan) remedy() string {
 	return RemedyPrefetch
 }
 
+// Validate reports whether the engine would accept this plan. The controller
+// runs every plan it renders through it, so a producer and the consumer cannot
+// disagree about a plan only the engine rejects.
+func (p *Plan) Validate() error { return p.validate() }
+
 // validate rejects a plan that cannot stage anything, before any file is
 // touched. It is deliberately strict about the fields this slice renders: a
 // missing source kind would silently pick a fetch strategy. Each mode has its

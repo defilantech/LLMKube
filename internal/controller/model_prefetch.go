@@ -1189,6 +1189,12 @@ func prefetchWriteTarget(spec *corev1.PodSpec) (claim, cacheDir string) {
 				cacheDir = env.Value
 			}
 		}
+		// A Go-mode downloader names its cache directory in the plan, not in
+		// the environment. A plan that names none (an emptyDir target) leaves
+		// whatever the environment said alone.
+		if plan := fetchPlan(c); plan != nil && plan.CacheDir != "" {
+			cacheDir = plan.CacheDir
+		}
 	}
 	return claim, cacheDir
 }
@@ -1440,19 +1446,26 @@ func (r *ModelReconciler) buildPrefetchJob(ctx context.Context, model *inference
 	// No InferenceService stands behind this Job, so the storage is built for
 	// the claim alone: the resolved value carries it, and the init container's
 	// security context takes a nil service (no pod-level context to borrow).
-	storage := buildModelStorageConfig(model, nil, cache, model.Namespace, true, ModelCacheModeShared,
-		r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpointFromSecret(ctx, r.Client, model))
+	opts := r.storageDownloaderOptions(true)
+	storage := buildStorageConfig(model, nil, cache, model.Namespace, true, ModelCacheModeShared,
+		r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpointFromSecret(ctx, r.Client, model), opts)
 	if len(storage.initContainers) == 0 {
 		return nil, fmt.Errorf("prefetch: source %q produced no downloader containers", model.Spec.Source)
 	}
+	// Do not overlap a terminating writer with its replacement on storage where
+	// the downloader cannot rely on flock. In shell mode the stager is the env
+	// switch on the template; in Go mode it is the plan's, and the env scan below
+	// finds nothing.
 	var replacementPolicy *batchv1.PodReplacementPolicy
+	if opts.isGo() {
+		policy := batchv1.Failed
+		replacementPolicy = &policy
+	}
 	for i := range storage.initContainers {
 		for j := range storage.initContainers[i].Env {
 			env := &storage.initContainers[i].Env[j]
 			if env.Name == "LLMKUBE_PREFETCH_STAGER" {
 				env.Value = "true"
-				// Do not overlap a terminating writer with its replacement
-				// on storage where the downloader cannot rely on flock.
 				policy := batchv1.Failed
 				replacementPolicy = &policy
 			}
@@ -1477,16 +1490,33 @@ func (r *ModelReconciler) buildPrefetchJob(ctx context.Context, model *inference
 			podSecurity = &corev1.PodSecurityContext{}
 		}
 		podSecurity.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+		// Go mode's downloader is the operator image's own user, so the
+		// restricted context names that uid instead of the init image's.
 		uid := resolveInitContainerUser(r.InitContainerUser)
-		for i := range initContainers {
-			initContainers[i].SecurityContext = restrictedPrefetchSecurityContext(uid)
+		restricted := restrictedPrefetchSecurityContext
+		if opts.isGo() {
+			uid = DefaultGoDownloaderUser
+			restricted = restrictedPrefetchSecurityContextGo
 		}
-		doneSecurity = restrictedPrefetchSecurityContext(uid)
+		for i := range initContainers {
+			initContainers[i].SecurityContext = restricted(uid)
+		}
+		doneSecurity = restricted(uid)
 	}
 
 	image := r.InitContainerImage
 	if image == "" {
 		image = defaultPrefetchImage
+	}
+	done := corev1.Container{
+		Name:            "prefetch-done",
+		Image:           image,
+		Command:         []string{"sh", "-c", "echo prefetch complete"},
+		SecurityContext: doneSecurity,
+	}
+	if opts.isGo() {
+		done = goDoneContainer(opts.image)
+		done.SecurityContext = doneSecurity
 	}
 
 	return &batchv1.Job{
@@ -1524,13 +1554,8 @@ func (r *ModelReconciler) buildPrefetchJob(ctx context.Context, model *inference
 					NodeSelector:   model.Spec.PrefetchNodeSelector,
 					Affinity:       model.Spec.PrefetchAffinity,
 					InitContainers: initContainers,
-					Containers: []corev1.Container{{
-						Name:            "prefetch-done",
-						Image:           image,
-						Command:         []string{"sh", "-c", "echo prefetch complete"},
-						SecurityContext: doneSecurity,
-					}},
-					Volumes: storage.volumes,
+					Containers:     []corev1.Container{done},
+					Volumes:        storage.volumes,
 				},
 			},
 		},

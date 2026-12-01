@@ -494,6 +494,11 @@
           "type": "string",
           "enum": ["controller", "pod"],
           "default": "controller"
+        },
+        "downloader": {
+          "type": "string",
+          "enum": ["shell", "go"],
+          "default": "shell"
         }
       }
     },

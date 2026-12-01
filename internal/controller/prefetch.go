@@ -212,13 +212,17 @@ func deletePrefetchJob(ctx context.Context, c client.Client, job *batchv1.Job) e
 // buildPrefetchJob sets in the pod template, not spec.podReplacementPolicy:
 // the API server drops that field when the JobPodReplacementPolicy feature
 // gate is off, and a stager read back without it must still be deleted in
-// the foreground (#2252).
+// the foreground (#2252). The switch is the shell's env var or, in Go mode,
+// the plan's prefetchStager.
 func prefetchJobIsStager(job *batchv1.Job) bool {
 	for _, c := range job.Spec.Template.Spec.InitContainers {
 		for _, env := range c.Env {
 			if env.Name == "LLMKUBE_PREFETCH_STAGER" && env.Value == "true" {
 				return true
 			}
+		}
+		if plan := fetchPlan(c); plan != nil && plan.PrefetchStager {
+			return true
 		}
 	}
 	return false
