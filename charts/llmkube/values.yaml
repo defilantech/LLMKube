@@ -605,7 +605,8 @@ modelSource:
   # Where the containers that stage, verify and cache-prep a model come from
   # (#2619). "shell" (the default) runs the generated curl script on
   # controllerManager.initContainer.image. "go" runs /manager fetch on the
-  # operator's own image (rendered from --model-downloader-image below), so
+  # operator's own image (the chart renders --model-downloader-image from the
+  # operator image), so
   # model staging and prefetch Jobs need no curlimages/curl mirror, but the
   # operator image must be pullable in every namespace that serves or
   # prefetches a Model. The containers that are not model staging

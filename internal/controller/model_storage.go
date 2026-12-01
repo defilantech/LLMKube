@@ -1859,7 +1859,7 @@ const (
 
 // buildModelStorageConfig renders a storage config for the generated shell
 // downloader. It takes no downloader mode: buildStorageConfig calls it for shell
-// mode, and callers and tests use it directly, so a shell pod cannot depend on
+// mode, and the storage tests call it directly, so a shell pod cannot depend on
 // the flag.
 //
 //nolint:unparam // initContainerUser stays in the signature: this is the shell entry point callers and tests pass every flag to, not a wrapper this change may reshape.

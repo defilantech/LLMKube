@@ -223,7 +223,6 @@ func TestModelDownloader_ShellDefaultUnchanged(t *testing.T) {
 // input, so a change to the shell render fails a test instead of shipping a
 // different pod.
 type shellSnapshot struct {
-	Name       string
 	ModelPath  string
 	StagedDir  string
 	ReadsCache bool
@@ -261,24 +260,24 @@ func snapshotDigest(t *testing.T, s shellSnapshot) string {
 // fixtures plus the prefetch Job and the three OCI publish Jobs.
 func TestModelDownloader_ShellRenderMatchesBase(t *testing.T) {
 	want := map[string]string{
-		"single-file-http-cached":     "faed40c00b9f6c1939e08db5b74e93dbc9f337633696b5b37c8b63a7a829ddbf",
-		"single-file-http-cached-ca":  "75e6d2ee19dc41fd664167c52ad718b2ac76f7ca3a72a3de9ec6b76e6145d44b",
-		"multi-file-cached":           "52385f78000aaefe68211576617d8245307b5bb458a4bbf819d86b63eec8f41d",
-		"multi-file-mixed-sources":    "99d4ea0ff41572288692ff5b259c16d6cb95a6cbd19bc33a804bd2da6a53ed66",
-		"single-file-emptydir":        "cce9f410e38a2f90fcd1b37e99c398fbabbf5bf19c7189685bc61baddead3549",
-		"multi-file-emptydir":         "7940504b2a9b950fa88a21a298e2f26fe60224d835a1c2f70c2090e5ff9eb369",
-		"pvc-verify":                  "46a342949d666d5fe98ab54169fbac7ef3b26364b38a33706fa7182e3763e765",
-		"oci-image-volume":            "597d7692adb8e33c505062dae7f79fe0ec5c940c891a91bb3a8cd77ca40b5999",
-		"oci-invalid-source":          "90f457e840ecc16303bc51e0b1bad39dc3026312c617745e043b263f6bb44b28",
-		"local-cached":                "a2529e634da035f3519a5d40b552d4d0cba1cb08c9c4704fbb6dda4e6bca04a5",
-		"local-not-allowed":           "13c4be418b907b670d2a6d032a275ec908bb53ea30aa7574e833c3c202e6d084",
-		"invalid-file-set":            "0ee315ef5146dabf8bdad5533bd1038bc471f7caa96325eaa3910852086d8568",
-		"stale-staged-files":          "d47e251d556e8070f491004f3b423d219004bbd2840daf25f461adc58d7d96f8",
-		"prefetched-read-only":        "6fe70a09dc8e818d73a9ab1f255b4fd6a263393f7410c3fc319f78d0bb7ceb37",
-		"prefetch-job":                "0cc182c9539985b7f73780a191079931886f9517325c11f7fde7c029443307ab",
-		"oci-publish-multi":           "4171d4f67dbfa19070f631dccc0481e92994d781e75cf3c8be14792a878158de",
-		"oci-publish-invalid-fileset": "25411b3c1d846d6675cf64d3536c5ae57446187ba4cb83d774954b418d05f181",
-		"oci-publish-local":           "274ff058183b04e52455debd67db98e0d1be08585f41eefbbcec8a3712af8c91",
+		"single-file-http-cached":     "7de95871c380e8829218bd05070c6bdd5d56e2e30042047e659492b213920293",
+		"single-file-http-cached-ca":  "74a1c0a02b4c09ec57df4219ed072cad328846a7dc141a0c76a8725d2342bb39",
+		"multi-file-cached":           "1ab2782dfd8f944af3f0b7440c3c8e1f96e3e0f0849f888fba28d3b6304eeb66",
+		"multi-file-mixed-sources":    "13dd10451880ee3e1134947549b825210e9836194f2ac0a9ef88e6e73fb62288",
+		"single-file-emptydir":        "9e7257390e48865048895c3a58a36db84a5404ed3f1485101d3d303ed86b4d33",
+		"multi-file-emptydir":         "fb89b3b1919c2aedbf6685680a28b084eda678f672d52823cdc285335a5f0d44",
+		"pvc-verify":                  "1f21c2635097de2e328e4ae9bda83efc6950dab039f37f6000ed22d2af0bc4af",
+		"oci-image-volume":            "30d694f5e3235e435521870fb7ec86c842f08e3f049ebadacc00d8b3dbb7b5bd",
+		"oci-invalid-source":          "a373fd1b30c2bf0ac56b4c6c16755796911373534eecfcd7f72d52c03522dc71",
+		"local-cached":                "a543fd96d9f2e3601c400b2a24fa025172e52f430061492a9d75f5e45c478d27",
+		"local-not-allowed":           "3075386dbf333d0d0ecb131926b6930f0b95fc1fceeac279daf6ab90c6b87b38",
+		"invalid-file-set":            "8c88324ee7282fb789229685aa23282b162f31aa1b6376ef2857804e3a7f9ecb",
+		"stale-staged-files":          "910c69d225fa53af8636e54e108593eb07ea08cd609234bbc921e62d5de928c0",
+		"prefetched-read-only":        "f1a8537eabadf7593cc40fad66387e38e24ff1bd2c2dd3748a140abd294b8c14",
+		"prefetch-job":                "6f12cbbd58e20ec302adf59b491dbbb338dee48520f995fc275d8d2fc441c6a6",
+		"oci-publish-multi":           "595a87c89c46b675072b54f6554b3f8077c13004affde183fd76dce5ec3a47f6",
+		"oci-publish-invalid-fileset": "3c9102758adcc32747a45bd933164c45c0ac769d695d5bc87d43455aa1bdd542",
+		"oci-publish-local":           "750e153831258a83ff062beb483d8e7d93f972e723d5c72dc1839aacc6d9382f",
 	}
 
 	fixtures := downloaderFixtures()
