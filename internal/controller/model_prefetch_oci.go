@@ -267,10 +267,12 @@ func (r *ModelReconciler) buildOCIPrefetchJob(ctx context.Context, model *infere
 	// This Job stages a Model into an emptyDir before publishing it, so under
 	// --model-downloader=go it stages with /manager fetch like any prefetch
 	// Job: that is what leaves an air-gapped cluster with no curl mirror to
-	// consume.
-	storage := buildStorageConfig(model, nil, effectiveModelCache{}, model.Namespace, false, ModelCacheModeShared,
-		r.CACertConfigMap, image, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser),
-		r.AllowedHostPathRoots, hfEndpointFromSecret(ctx, r.Client, model), r.storageDownloaderOptions(true))
+	// consume. It goes through the emptyDir dispatch rather than
+	// buildStorageConfig, which would apply the host-path and file-set gates to
+	// a path that rendered without them, and it is not a cache stager: the
+	// target is a scratch volume, not a shared claim.
+	storage := buildEmptyDirStorageConfigFor(model, nil, effectiveModelCache{}, model.Namespace,
+		r.CACertConfigMap, image, hfEndpointFromSecret(ctx, r.Client, model), r.storageDownloaderOptions(false))
 	for i := range storage.volumes {
 		if storage.volumes[i].Name == "model-storage" && storage.volumes[i].EmptyDir != nil {
 			storage.volumes[i].EmptyDir.SizeLimit = &budget
@@ -305,7 +307,7 @@ func (r *ModelReconciler) buildOCIPrefetchJob(ctx context.Context, model *infere
 	}
 	uid := resolveInitContainerUser(r.InitContainerUser)
 	stagingUID, stagingRestricted := uid, restrictedPrefetchSecurityContext
-	if r.storageDownloaderOptions(true).isGo() {
+	if r.storageDownloaderOptions(false).isGo() {
 		stagingUID, stagingRestricted = DefaultGoDownloaderUser, restrictedPrefetchSecurityContextGo
 	}
 	for i := range storage.initContainers {

@@ -795,6 +795,91 @@ func TestModelDownloader_OCIPrefetchUsesGoDownloader(t *testing.T) {
 	}
 }
 
+// TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore pins that the OCI
+// publish Job builds its scratch store the way it did before the flag: an
+// emptyDir named model-storage, which the publisher mounts, not the
+// /model-source fail-closed store the source gates would produce.
+func TestModelDownloader_OCIPrefetchKeepsTheEmptyDirStore(t *testing.T) {
+	// An explicit file URL beside a pvc:// source fails validateExplicitFileSources,
+	// so a Job routed through buildStorageConfig would swap the volume name and
+	// leave the publisher mounting a volume that does not exist.
+	model := downloaderModel("oci-store", "pvc://weights/cache/model.gguf", "https://example.com/x.bin")
+	model.Spec.PrefetchOCI = &inferencev1alpha1.OCIPrefetchSpec{
+		EphemeralStorage: "2Gi",
+		Image:            "registry.example.com/models/test:v1",
+	}
+	for _, mode := range []string{ModelDownloaderShell, ModelDownloaderGo} {
+		t.Run(mode, func(t *testing.T) {
+			r := &ModelReconciler{
+				ModelDownloader: mode, ModelDownloaderImage: downloaderGoImage,
+				InitContainerImage: downloaderShellImage, OCIPublisherImage: "registry.example.com/llmkube:publisher",
+				ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared,
+			}
+			job, _, err := r.buildOCIPrefetchJob(context.Background(), model, "fp")
+			if err != nil {
+				t.Fatalf("buildOCIPrefetchJob: %v", err)
+			}
+			pod := job.Spec.Template.Spec
+			var sized bool
+			volumes := map[string]struct{}{}
+			for _, v := range pod.Volumes {
+				volumes[v.Name] = struct{}{}
+				if v.Name == "model-storage" && v.EmptyDir != nil && v.EmptyDir.SizeLimit != nil &&
+					v.EmptyDir.SizeLimit.String() == "2Gi" {
+					sized = true
+				}
+			}
+			if _, ok := volumes["model-source"]; ok {
+				t.Error("the publish Job got the fail-closed /model-source store")
+			}
+			if !sized {
+				t.Errorf("the model-storage emptyDir lost its publication budget: %#v", pod.Volumes)
+			}
+			// Every mount must name a volume the pod declares, or the API server
+			// rejects the Job.
+			for _, c := range append(append([]corev1.Container{}, pod.Containers...), pod.InitContainers...) {
+				for _, m := range c.VolumeMounts {
+					if _, ok := volumes[m.Name]; !ok {
+						t.Errorf("%s mounts undeclared volume %q", c.Name, m.Name)
+					}
+				}
+			}
+			if mode == ModelDownloaderGo {
+				plan := planOf(t, containerNamedFromJob(t, job, "model-downloader"))
+				if plan.PrefetchStager {
+					t.Error("a publish Job writes a scratch emptyDir, not a shared claim; it must not read as a stager")
+				}
+				if plan.UseCache {
+					t.Error("the publish store is an emptyDir; the plan must not claim a cache")
+				}
+			}
+		})
+	}
+
+	// The shell Job's containers are the ones buildEmptyDirStorageConfig renders
+	// for the same inputs: the dispatch added no gate to this path.
+	shell := &ModelReconciler{InitContainerImage: downloaderShellImage, OCIPublisherImage: "pub",
+		ModelCachePrep: ModelCachePrepAlways, ModelCacheMode: ModelCacheModeShared}
+	job, _, err := shell.buildOCIPrefetchJob(context.Background(), model, "fp")
+	if err != nil {
+		t.Fatalf("buildOCIPrefetchJob: %v", err)
+	}
+	want := buildEmptyDirStorageConfig(model, nil, effectiveModelCache{}, model.Namespace,
+		"", downloaderShellImage, "")
+	if len(job.Spec.Template.Spec.InitContainers) != len(want.initContainers) {
+		t.Fatalf("containers = %v, want %d", containerNames(job.Spec.Template.Spec.InitContainers), len(want.initContainers))
+	}
+	for i, c := range job.Spec.Template.Spec.InitContainers {
+		if c.Name != want.initContainers[i].Name || c.Image != want.initContainers[i].Image {
+			t.Errorf("container %d = %s/%s, want %s/%s", i, c.Name, c.Image,
+				want.initContainers[i].Name, want.initContainers[i].Image)
+		}
+		if !reflect.DeepEqual(c.VolumeMounts, want.initContainers[i].VolumeMounts) {
+			t.Errorf("%s mounts = %#v, want %#v", c.Name, c.VolumeMounts, want.initContainers[i].VolumeMounts)
+		}
+	}
+}
+
 // TestModelDownloader_FlagValidationAndTransferDiag pins the startup validation
 // and that the transfer diagnosis still classifies what the fetch engine
 // reports, including the one spelling only it produces.

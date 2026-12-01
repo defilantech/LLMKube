@@ -1190,8 +1190,9 @@ func prefetchWriteTarget(spec *corev1.PodSpec) (claim, cacheDir string) {
 			}
 		}
 		// A Go-mode downloader names its cache directory in the plan, not in
-		// the environment.
-		if plan := fetchPlan(c); plan != nil {
+		// the environment. A plan that names none (an emptyDir target) leaves
+		// whatever the environment said alone.
+		if plan := fetchPlan(c); plan != nil && plan.CacheDir != "" {
 			cacheDir = plan.CacheDir
 		}
 	}

@@ -1236,10 +1236,19 @@ containers that fetch a model actually run:
 In `go` mode these containers all run the operator image instead of
 `--init-container-image`: `model-downloader`, `model-cache-prep` (still uid `0`
 with only `CHOWN`+`FOWNER`), `model-verify`, the prefetch Job's `prefetch-done`,
-and the fail-closed containers that report an invalid source or file set. The
-paths, volumes and mounts are the same in both modes, so a cache either mode
-wrote is readable by the other. Two things stay on `--init-container-image`:
-`runtime-cache-prep` and the `MetalNode` dial-back verifier.
+the OCI publish Job's staging container, and the fail-closed containers that
+report an invalid source or file set. The paths, volumes and mounts are the same
+in both modes, so a cache either mode wrote is readable by the other.
+
+Four other containers still run `--init-container-image`, so keep that mirror
+whatever `--model-downloader` says:
+
+| Container | Rendered when |
+|-----------|---------------|
+| `runtime-cache-prep` | the service requests a runtime cache (`spec.modelCache.runtimeCache`) |
+| `tensorfold-memory-prep` | `spec.runtime: tensorfold` with `spec.tensorFoldConfig.dropPageCacheBeforeBoot` |
+| `multinode-memory-prep`, `multinode-memory-guard` | `spec.multiNode.memory` sets `dropPageCacheBeforeBoot`, `sysctls`, or a flush/suspend floor |
+| the `MetalNode` dial-back verifier | a `MetalNode` is verified |
 
 The chart always renders `--model-downloader-image` from the operator image;
 the flag is required for `go` and rejected without it, so the controller refuses

@@ -516,6 +516,20 @@ func buildCachedStorageConfigGo(model *inferencev1alpha1.Model, isvc *inferencev
 	return withGoInitContainers(cfg, containers...)
 }
 
+// buildEmptyDirStorageConfigFor dispatches a non-cache storage config on the
+// operator's downloader mode, without the source gates buildStorageConfig runs.
+// The OCI publish Job builds its scratch store this way: the emptyDir builder
+// never emits a HostPath volume, so the host-path allowlist has nothing to
+// guard on that path, and routing it through the full dispatch would turn a
+// base-rendered Job into a fail-closed config the publisher's model-storage
+// mount no longer matches.
+func buildEmptyDirStorageConfigFor(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, caCertConfigMap string, initContainerImage string, hfEndpoint string, opts storageDownloaderOptions) modelStorageConfig {
+	if opts.isGo() {
+		return buildEmptyDirStorageConfigGo(model, isvc, cache, namespace, caCertConfigMap, hfEndpoint, opts)
+	}
+	return buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
+}
+
 // buildEmptyDirStorageConfigGo renders a non-cache storage config whose
 // downloader runs /manager fetch.
 func buildEmptyDirStorageConfigGo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, caCertConfigMap string, hfEndpoint string, opts storageDownloaderOptions) modelStorageConfig {
