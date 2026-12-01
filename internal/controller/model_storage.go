@@ -1857,12 +1857,46 @@ const (
 		"The controller expands globs from the source repository listing; run kubectl describe model %s to see the cause."
 )
 
-// buildModelStorageConfig is the shell-mode entry point every existing caller
-// and test uses. The Go-mode dispatch is buildStorageConfig.
+// buildModelStorageConfig renders a storage config for the generated shell
+// downloader. It takes no downloader mode: buildStorageConfig calls it for shell
+// mode, and callers and tests use it directly, so a shell pod cannot depend on
+// the flag.
 //
 //nolint:unparam // initContainerUser stays in the signature: this is the shell entry point callers and tests pass every flag to, not a wrapper this change may reshape.
-func buildModelStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string) modelStorageConfig {
-	return buildStorageConfig(model, isvc, cache, namespace, useCache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, allowedHostPathRoots, hfEndpoint, storageDownloaderOptions{mode: ModelDownloaderShell})
+func buildModelStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string) (cfg modelStorageConfig) {
+	// Stamp crash diagnostics on whatever the branches below return. Done
+	// once here rather than at each construction site so a future storage
+	// path cannot be added without it (#1437).
+	defer func() { applyInitContainerDiagnostics(cfg.initContainers) }()
+	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r), belt-and-suspenders to
+	// the upfront check in the InferenceService reconcile: a local source
+	// outside the allowed roots must never yield a HostPathVolumeSource, even
+	// if a future caller forgets the reconcile-time validation. Fail loudly
+	// with an init container that exits instead of silently serving nothing.
+	if err := validateLocalSourceAllowed(model.Spec.Source, allowedHostPathRoots); err != nil {
+		return disallowedLocalSourceStorageConfig(initContainerImage)
+	}
+	// Source validation belongs at the download boundary: runtime arg builders
+	// also resolve staged paths without needing the original download source.
+	if hasMultiFileStaging(model) {
+		if err := validateExplicitFileSources(model); err != nil {
+			return invalidFileSetStorageConfig(initContainerImage)
+		}
+	}
+	if isPVCSource(model.Spec.Source) {
+		return buildPVCStorageConfig(model, isvc, initContainerImage)
+	}
+	// OCI sources are pre-staged and read-only too, but delivered by a
+	// Kubernetes ImageVolume rather than a user PVC (#1379). Dispatched here,
+	// before the cache paths, so an oci:// model never gets a downloader init
+	// container or a cache PVC.
+	if isOCISource(model.Spec.Source) {
+		return buildOCIStorageConfig(model, initContainerImage)
+	}
+	if useCache {
+		return buildCachedStorageConfig(model, isvc, cache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, hfEndpoint)
+	}
+	return buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
 }
 
 // disallowedLocalSourceStorageConfig returns a storage config whose init

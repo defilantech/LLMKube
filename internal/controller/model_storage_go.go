@@ -104,18 +104,22 @@ func (r *ModelReconciler) storageDownloaderOptions(prefetchStager bool) storageD
 	return storageDownloaderOptions{mode: r.ModelDownloader, image: r.ModelDownloaderImage, prefetchStager: prefetchStager}
 }
 
-// buildStorageConfig is the one storage entry point: it validates the source
-// and dispatches to the shell builders or, under --model-downloader=go, to the
-// builders whose init containers run /manager fetch.
+// buildStorageConfig is the one storage entry point. Shell mode is
+// buildModelStorageConfig, which takes no mode parameter at all, so
+// --model-downloader cannot move a shell pod.
 //
 // In Go mode the plan is the only channel for internal state. No CACHE_DIR,
 // MODEL_* or LLMKUBE_* variable is emitted, so a Model's sourceSecretRef (which
 // still arrives through EnvFrom, for credentials) cannot spoof the cache
 // directory or the prefetch-stager flag.
 func buildStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string, opts storageDownloaderOptions) (cfg modelStorageConfig) {
+	if !opts.isGo() {
+		return buildModelStorageConfig(model, isvc, cache, namespace, useCache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, allowedHostPathRoots, hfEndpoint)
+	}
 	// Stamp crash diagnostics on whatever the branches below return. Done
 	// once here rather than at each construction site so a future storage
-	// path cannot be added without it (#1437).
+	// path cannot be added without it (#1437). The shell path stamps in
+	// buildModelStorageConfig for the same reason.
 	defer func() { applyInitContainerDiagnostics(cfg.initContainers) }()
 	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r), belt-and-suspenders to
 	// the upfront check in the InferenceService reconcile: a local source
@@ -123,47 +127,29 @@ func buildStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.
 	// if a future caller forgets the reconcile-time validation. Fail loudly
 	// with an init container that exits instead of silently serving nothing.
 	if err := validateLocalSourceAllowed(model.Spec.Source, allowedHostPathRoots); err != nil {
-		if opts.isGo() {
-			return disallowedLocalSourceStorageConfigGo(opts)
-		}
-		return disallowedLocalSourceStorageConfig(initContainerImage)
+		return disallowedLocalSourceStorageConfigGo(opts)
 	}
 	// Source validation belongs at the download boundary: runtime arg builders
 	// also resolve staged paths without needing the original download source.
 	if hasMultiFileStaging(model) {
 		if err := validateExplicitFileSources(model); err != nil {
-			if opts.isGo() {
-				return invalidFileSetStorageConfigGo(opts)
-			}
-			return invalidFileSetStorageConfig(initContainerImage)
+			return invalidFileSetStorageConfigGo(opts)
 		}
 	}
 	if isPVCSource(model.Spec.Source) {
-		if opts.isGo() {
-			return buildPVCStorageConfigGo(model, isvc, opts)
-		}
-		return buildPVCStorageConfig(model, isvc, initContainerImage)
+		return buildPVCStorageConfigGo(model, isvc, opts)
 	}
 	// OCI sources are pre-staged and read-only too, but delivered by a
 	// Kubernetes ImageVolume rather than a user PVC (#1379). Dispatched here,
 	// before the cache paths, so an oci:// model never gets a downloader init
 	// container or a cache PVC.
 	if isOCISource(model.Spec.Source) {
-		if opts.isGo() {
-			return buildOCIStorageConfigGo(model, opts)
-		}
-		return buildOCIStorageConfig(model, initContainerImage)
+		return buildOCIStorageConfigGo(model, opts)
 	}
 	if useCache {
-		if opts.isGo() {
-			return buildCachedStorageConfigGo(model, isvc, cache, cacheMode, caCertConfigMap, defaultFSGroup, prep, hfEndpoint, opts)
-		}
-		return buildCachedStorageConfig(model, isvc, cache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, hfEndpoint)
+		return buildCachedStorageConfigGo(model, isvc, cache, cacheMode, caCertConfigMap, defaultFSGroup, prep, hfEndpoint, opts)
 	}
-	if opts.isGo() {
-		return buildEmptyDirStorageConfigGo(model, isvc, cache, namespace, caCertConfigMap, hfEndpoint, opts)
-	}
-	return buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
+	return buildEmptyDirStorageConfigGo(model, isvc, cache, namespace, caCertConfigMap, hfEndpoint, opts)
 }
 
 // goDownloaderSecurityContext is the security context every Go-mode downloader
@@ -524,10 +510,14 @@ func buildCachedStorageConfigGo(model *inferencev1alpha1.Model, isvc *inferencev
 // base-rendered Job into a fail-closed config the publisher's model-storage
 // mount no longer matches.
 func buildEmptyDirStorageConfigFor(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, caCertConfigMap string, initContainerImage string, hfEndpoint string, opts storageDownloaderOptions) modelStorageConfig {
+	var cfg modelStorageConfig
 	if opts.isGo() {
-		return buildEmptyDirStorageConfigGo(model, isvc, cache, namespace, caCertConfigMap, hfEndpoint, opts)
+		cfg = buildEmptyDirStorageConfigGo(model, isvc, cache, namespace, caCertConfigMap, hfEndpoint, opts)
+	} else {
+		cfg = buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
 	}
-	return buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
+	applyInitContainerDiagnostics(cfg.initContainers)
+	return cfg
 }
 
 // buildEmptyDirStorageConfigGo renders a non-cache storage config whose
