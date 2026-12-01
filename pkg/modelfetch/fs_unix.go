@@ -32,6 +32,25 @@ func isFUSEDir(string) (bool, bool) { return false, true }
 // accessWritable reports whether dir admits a new file for this uid.
 func accessWritable(dir string) error { return syscall.Access(dir, accessWrite) }
 
+// accessReadable reports whether path admits a read for this uid, the test the
+// generated shell makes with [ -r ]. It checks the real uid, so it is exact
+// because every rendered pod runs with real and effective ids equal.
+func accessReadable(path string) error { return syscall.Access(path, accessRead) }
+
+// accessExecutable reports whether path admits a search for this uid, the test
+// the generated shell makes with [ -x ].
+func accessExecutable(path string) error { return syscall.Access(path, accessExec) }
+
+// ownerIDs reports the owner and group a stat carries, or -1 when the platform
+// does not expose them.
+func ownerIDs(fi os.FileInfo) (int, int) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return -1, -1
+	}
+	return int(st.Uid), int(st.Gid)
+}
+
 // flockTry takes the exclusive lock without blocking, reporting whether it got
 // it. A contended lock is not an error.
 func flockTry(f *os.File) (bool, error) {

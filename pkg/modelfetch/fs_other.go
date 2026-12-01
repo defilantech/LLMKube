@@ -34,6 +34,16 @@ func isFUSEDir(string) (bool, bool) { return false, true }
 // accessWritable reports that writability is left to the open that follows.
 func accessWritable(string) error { return nil }
 
+// accessReadable reports that readability is left to the open that follows.
+func accessReadable(string) error { return nil }
+
+// accessExecutable reports that search permission is left to the open that
+// follows.
+func accessExecutable(string) error { return nil }
+
+// ownerIDs reports no owner, because this platform cannot name one.
+func ownerIDs(os.FileInfo) (int, int) { return -1, -1 }
+
 // errNoFlock is the refusal a platform without flock reports.
 var errNoFlock = errors.New("file locking is unsupported on this platform")
 

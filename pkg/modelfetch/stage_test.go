@@ -240,8 +240,11 @@ func TestStage_PlanValidation(t *testing.T) {
 		want string
 	}{
 		{"unknown mode",
-			Plan{Mode: "verify-pvc", SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest},
+			Plan{Mode: "verify-oci", SourceKind: SourceKindHTTP, Source: "http://x/m", DestPath: dest},
 			"unsupported plan mode"},
+		{"verify-pvc without a digest",
+			Plan{Mode: ModeVerifyPVC, DestPath: dest},
+			"this downloader was built with SHA256 gates but MODEL_SHA256 is unset"},
 		{"missing source kind", Plan{Source: "http://x/m", DestPath: dest}, "has no sourceKind"},
 		{"unknown source kind", Plan{SourceKind: "ftp", Source: "http://x/m", DestPath: dest}, "unknown plan sourceKind"},
 		{"missing dest", Plan{SourceKind: SourceKindHTTP, Source: "http://x/m"}, "has no destPath"},
@@ -604,6 +607,44 @@ func TestStage_ResumeOutcomes(t *testing.T) {
 		}
 	})
 
+}
+
+// A single-file S3 transfer failure names the plan's source, not the request
+// URL, so the endpoint from AWS_ENDPOINT_URL never reaches the termination
+// message.
+func TestStage_TransferFailureNamesTheSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE0000000")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secretaccesskeyvalue0000000000000")
+
+	dir := t.TempDir()
+	plan := Plan{
+		Mode: ModeStage, UseCache: true, CacheDir: dir,
+		Source: "s3://bucket/model.gguf", SourceKind: SourceKindS3,
+		DestPath: filepath.Join(dir, "model.gguf"),
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err = Run(context.Background(), []string{"--plan", string(data)},
+		WithWriters(&stdout, &stderr), WithCacheFS(&fakeFS{known: true}))
+	if err == nil {
+		t.Fatal("a 500 response must fail the transfer")
+	}
+	msg := err.Error() + stderr.String()
+	if strings.Contains(msg, srv.URL) {
+		t.Errorf("the endpoint leaked into the failure: %q", msg)
+	}
+	if !strings.Contains(msg, "s3://bucket/model.gguf") {
+		t.Errorf("the failure does not name the plan source: %q", msg)
+	}
 }
 
 func TestStage_PartialSizeGuard(t *testing.T) {

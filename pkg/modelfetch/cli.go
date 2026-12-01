@@ -77,17 +77,36 @@ func Run(ctx context.Context, args []string, opts ...Option) error {
 		getenv:   o.getenv,
 		progress: progressInterval(o.getenv),
 	}
-	if err := f.buildClient(); err != nil {
+	err = f.run(ctx)
+	if err != nil && !errors.Is(err, errReported) {
 		f.stderr.line("ERROR: %v", err)
+	}
+	return err
+}
+
+// run dispatches one validated plan on its mode. Only staging builds an HTTP
+// client, and only staging touches the cache: a verify plan reads a mount the
+// operator already produced, and the helper modes do one thing and exit.
+func (f *fetcher) run(ctx context.Context) error {
+	switch f.plan.Mode {
+	case ModeVerifyPVC:
+		return f.verifyPVC()
+	case ModeVerifyPrefetch:
+		return f.verifyPrefetch()
+	case ModeCachePrep:
+		return f.cachePrep()
+	case ModeDone:
+		return f.done()
+	case ModeFail:
+		return f.fail()
+	}
+	if len(f.plan.Files) > 0 {
+		return f.stageMultiFile(ctx)
+	}
+	if err := f.buildClient(); err != nil {
 		return err
 	}
-	if err := f.stage(ctx); err != nil {
-		if !errors.Is(err, errReported) {
-			f.stderr.line("ERROR: %v", err)
-		}
-		return err
-	}
-	return nil
+	return f.stage(ctx)
 }
 
 // parsePlan reads the plan from --plan's inline JSON or from --plan-file.

@@ -213,7 +213,7 @@ func (f *fetcher) stageS3(ctx context.Context, fuseReader bool) error {
 	}
 	f.info("Downloading model from S3...")
 	stop := startProgress(f.stdout, partial, 0, f.progress)
-	err := f.get(ctx, partial, 0, true, "")
+	err := f.get(ctx, f.client, f.target, f.token, partial, 0, true, "")
 	stop()
 	if err != nil {
 		return err
@@ -236,7 +236,7 @@ func (f *fetcher) stageIfNotPresent(ctx context.Context, fuseReader bool) error 
 		return f.refuseStaging()
 	}
 	f.info("Downloading model...")
-	probe := f.probe(ctx, "")
+	probe := f.probe(ctx, f.client, f.target, f.token, "")
 	if err := f.fetchResumable(ctx, probe); err != nil {
 		return err
 	}
@@ -252,7 +252,7 @@ func (f *fetcher) stageOnChange(ctx context.Context, fuseReader bool) error {
 		f.sweepPartials(filepath.Dir(p.DestPath), "")
 	}
 	f.info("Revalidating model against upstream (RefreshPolicy=OnChange)...")
-	probe := f.probe(ctx, onChangeProbeFallback)
+	probe := f.probe(ctx, f.client, f.target, f.token, onChangeProbeFallback)
 	total := ValidatorSize(probe.Validator)
 	if fileExists(p.DestPath) && sizeOf(p.DestPath) == total && total > 0 && f.cached() {
 		f.info("Model revalidated (unchanged, skipped download)")
@@ -314,25 +314,50 @@ func (f *fetcher) keepCached(transferErr error) error {
 // fetchResumable resumes into the content-keyed partial the probe implies,
 // sweeps the abandoned partials in the destination's directory, and publishes.
 func (f *fetcher) fetchResumable(ctx context.Context, probe ProbeResult) error {
-	partial := f.partialPath(probe.Validator)
+	partial, err := f.assemble(ctx, f.client, f.target, f.token, f.plan.DestPath, probe, false, "", nil, false)
+	if err != nil {
+		return err
+	}
+	return f.publish(partial, f.plan.DestPath)
+}
+
+// assemble writes the origin's bytes into dest's content-keyed partial,
+// resuming what is already there, and fails a partial the origin's advertised
+// length does not describe. labeled adds the pooled progress label; own
+// restricts the abandoned-partial sweep to dest's own stale partials, which is
+// what lets concurrent workers share one directory.
+func (f *fetcher) assemble(
+	ctx context.Context, client *http.Client, target, token, dest string, probe ProbeResult,
+	labeled bool, rel string, inFlight func() int, own bool,
+) (string, error) {
+	partial := dest + "." + ValidatorKey(probe.Validator) + ".tmp"
 	if !AcceptsByteRanges(probe.AcceptRanges) {
 		_ = os.Remove(partial)
 	}
-	f.sweepPartials(filepath.Dir(f.plan.DestPath), filepath.Base(partial))
+	if own {
+		f.sweepPartialsOwn(filepath.Dir(dest), filepath.Base(dest), filepath.Base(partial))
+	} else {
+		f.sweepPartials(filepath.Dir(dest), filepath.Base(partial))
+	}
 	total := ValidatorSize(probe.Validator)
-	stop := startProgress(f.stdout, partial, total, f.progress)
-	err := f.get(ctx, partial, sizeOf(partial), false, probe.Validator)
+	var stop func()
+	if labeled {
+		stop = startProgressLabeled(f.stdout, partial, total, f.progress, rel, inFlight)
+	} else {
+		stop = startProgress(f.stdout, partial, total, f.progress)
+	}
+	err := f.get(ctx, client, target, token, partial, sizeOf(partial), false, probe.Validator)
 	stop()
 	if errors.Is(err, errAlreadyComplete) {
 		err = nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := f.sizeGuard(partial, total); err != nil {
-		return err
+		return "", err
 	}
-	return f.publish(partial, f.plan.DestPath)
+	return partial, nil
 }
 
 // get streams target into partial. A resumed request appends at offset. A 416
@@ -341,18 +366,21 @@ func (f *fetcher) fetchResumable(ctx context.Context, probe ProbeResult) error {
 // server that answers a range request with the whole object restarts the file
 // and succeeds, where curl exits 33 and leaves the partial; that divergence is
 // deliberate and pinned by the parity suite.
-func (f *fetcher) get(ctx context.Context, partial string, offset int64, truncate bool, validator string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.target, nil)
+func (f *fetcher) get(
+	ctx context.Context, client *http.Client, target, token, partial string,
+	offset int64, truncate bool, validator string,
+) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return TransferError(err)
 	}
-	if f.token != "" {
-		req.Header.Set("Authorization", "Bearer "+f.token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	resp, err := f.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return TransferError(err)
 	}
@@ -378,9 +406,9 @@ func (f *fetcher) get(ctx context.Context, partial string, offset int64, truncat
 				partial, offset, total)
 		}
 		return fmt.Errorf("%s: %s; discarded the partial, which the origin would not resume",
-			f.plan.Source, resp.Status)
+			f.failureName(target), resp.Status)
 	default:
-		return fmt.Errorf("%s: %s", f.plan.Source, resp.Status)
+		return fmt.Errorf("%s: %s", f.failureName(target), resp.Status)
 	}
 
 	flags := os.O_WRONLY | os.O_CREATE
@@ -529,17 +557,25 @@ func (f *fetcher) cachedMessage() string {
 
 // probe asks the origin for its validator. A failed probe is not fatal: it
 // yields fallback, and the transfer then starts from byte 0.
-func (f *fetcher) probe(ctx context.Context, fallback string) ProbeResult {
-	res, err := ProbeValidator(ctx, f.client, f.target, f.token)
+func (f *fetcher) probe(
+	ctx context.Context, client *http.Client, target, token, fallback string,
+) ProbeResult {
+	res, err := ProbeValidator(ctx, client, target, token)
 	if err != nil {
 		return ProbeResult{Validator: fallback, Size: ValidatorSize(fallback)}
 	}
 	return res
 }
 
-// partialPath is the content-keyed partial name a validator implies.
-func (f *fetcher) partialPath(validator string) string {
-	return f.plan.DestPath + "." + ValidatorKey(validator) + ".tmp"
+// failureName is what an HTTP status failure names: a single-file plan's
+// source, so the signed request URL and its endpoint stay out of the
+// termination message, and the per-file target otherwise. A transport failure
+// still carries the request URL; the shell's curl prints only its own error.
+func (f *fetcher) failureName(target string) string {
+	if len(f.plan.Files) == 0 && f.plan.Source != "" {
+		return f.plan.Source
+	}
+	return target
 }
 
 // sweepPartials removes the *.tmp files in dir except keep, the directory-wide
@@ -603,17 +639,29 @@ func TransferError(err error) error {
 	return err
 }
 
-// buildClient prepares the HTTP client, the URL to fetch and the bearer token
-// for this plan's source kind.
-func (f *fetcher) buildClient() error {
+// baseTransport is the transport every request of this plan dials through: the
+// default transport plus the plan's custom CA bundle. Both the single-file
+// client and every file of a multi-file run share one.
+func (f *fetcher) baseTransport() (*http.Transport, error) {
 	p := f.plan
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if p.CADirectory != "" {
 		pool, err := LoadCADirectory(p.CADirectory)
 		if err != nil {
-			return fmt.Errorf("could not load the CA certificates in %s: %w", p.CADirectory, err)
+			return nil, fmt.Errorf("could not load the CA certificates in %s: %w", p.CADirectory, err)
 		}
 		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	return transport, nil
+}
+
+// buildClient prepares the HTTP client, the URL to fetch and the bearer token
+// for this plan's source kind.
+func (f *fetcher) buildClient() error {
+	p := f.plan
+	transport, err := f.baseTransport()
+	if err != nil {
+		return err
 	}
 	base := &http.Client{Transport: transport}
 	switch p.SourceKind {

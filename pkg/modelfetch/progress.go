@@ -52,6 +52,17 @@ func (l *lineWriter) line(format string, args ...any) {
 	_, _ = fmt.Fprintf(l.w, format+"\n", args...)
 }
 
+// write puts bytes that are already newline-terminated on the stream, so a
+// worker's buffered diagnostics stay whole lines when they are replayed.
+func (l *lineWriter) write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, _ = l.w.Write(p)
+}
+
 // formatProgressLine renders one heartbeat. Its text is the contract that
 // pkg/downloadprogress parses and pkg/cli's deploy watcher displays, so it must
 // not change without them.
@@ -82,6 +93,26 @@ func progressInterval(getenv func(string) string) time.Duration {
 // before returning, so a transfer that finishes in milliseconds costs
 // milliseconds rather than a full interval.
 func startProgress(w *lineWriter, path string, total int64, interval time.Duration) func() {
+	return startProgressEvery(w, path, interval, func(have int64) string {
+		return formatProgressLine(have, total)
+	})
+}
+
+// startProgressLabeled is startProgress for a pooled worker: each line names the
+// file it belongs to and the workers in flight when it printed, the shape
+// pkg/downloadprogress parses for concurrent staging.
+func startProgressLabeled(
+	w *lineWriter, path string, total int64, interval time.Duration, rel string, inFlight func() int,
+) func() {
+	return startProgressEvery(w, path, interval, func(have int64) string {
+		return formatLabeledProgressLine(have, total, rel, inFlight())
+	})
+}
+
+// startProgressEvery runs the sampler, rendering each heartbeat with render.
+func startProgressEvery(
+	w *lineWriter, path string, interval time.Duration, render func(have int64) string,
+) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	every := int(interval / progressPoll)
@@ -106,7 +137,7 @@ func startProgress(w *lineWriter, path string, total int64, interval time.Durati
 				if fi, err := os.Stat(path); err == nil {
 					have = fi.Size()
 				}
-				w.line("%s", formatProgressLine(have, total))
+				w.line("%s", render(have))
 			}
 		}
 	}()
@@ -114,4 +145,17 @@ func startProgress(w *lineWriter, path string, total int64, interval time.Durati
 		close(stop)
 		<-done
 	}
+}
+
+// formatLabeledProgressLine renders one pooled heartbeat. Its text is the
+// contract that pkg/downloadprogress parses, so it must stay in the
+// "Downloaded ... of <rel> (<pct>%) (concurrency: <n>)" shape: the file name
+// comes before the percentage.
+func formatLabeledProgressLine(have, total int64, rel string, inFlight int) string {
+	if total > 0 {
+		return fmt.Sprintf("Downloaded %d MiB of %d MiB of %s (%d%%) (concurrency: %d)",
+			have/mebibyte, total/mebibyte, rel, have*100/total, inFlight)
+	}
+	return fmt.Sprintf("Downloaded %d MiB of %s (concurrency: %d)",
+		have/mebibyte, rel, inFlight)
 }
