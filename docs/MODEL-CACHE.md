@@ -1258,8 +1258,11 @@ In `go` mode the staging container's image is the operator image, so it moves
 with the operator tag. Upgrading the operator therefore changes the pod
 template of every `go`-mode serving Deployment, and each one rolls and reloads
 its weights cold (subject to `rolloutPolicy`). `shell` mode pins the init image
-separately and does not roll on an operator upgrade. Pin
-`--model-downloader-image` to a fixed tag if that rollout is not acceptable.
+separately and does not roll on an operator upgrade. To pin the staging image,
+pin `controllerManager.image`, which the chart renders into
+`--model-downloader-image`; the pinned image must not be older than the
+controller, because `/manager fetch` decodes a plan with a lenient JSON
+unmarshal and would silently ignore a field a newer controller adds.
 
 ### Air-gapped clusters
 

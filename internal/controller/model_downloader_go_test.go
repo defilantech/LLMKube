@@ -552,6 +552,9 @@ func TestModelDownloader_MixedS3PlanMatchesTheShell(t *testing.T) {
 		t.Fatalf("the rendered plan does not validate: %v", err)
 	}
 	for _, f := range plan.Files {
+		if f.Auth != modelfetch.AuthS3 {
+			t.Errorf("%s Auth = %q, want %q", f.Path, f.Auth, modelfetch.AuthS3)
+		}
 		if !strings.HasPrefix(f.URL, "s3://") {
 			t.Errorf("%s URL = %q, want a lowercase s3:// object", f.Path, f.URL)
 		}
@@ -636,6 +639,33 @@ func TestModelDownloader_ServingStorageUsesTheMode(t *testing.T) {
 			}
 		})
 	}
+
+	// The prefetched consumer is a second place a serving pod gets its storage,
+	// and it takes a different call. A go-mode service in front of a prefetched
+	// claim must verify with the operator image too, or the one pod that cannot
+	// pull the curl mirror is the one an air-gapped cluster opted in to avoid.
+	t.Run("a prefetched consumer verifies with the mode", func(t *testing.T) {
+		prefetched := isvc.DeepCopy()
+		prefetched.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{ClaimName: "weights", Prefetch: true}
+		m := downloaderModel("prefetched-served", "https://example.com/models/pm.gguf")
+		m.Status.Prefetch = []inferencev1alpha1.PrefetchStatus{{
+			ClaimName:          "weights",
+			Phase:              inferencev1alpha1.PrefetchPhaseSucceeded,
+			ObservedGeneration: m.Generation,
+			CacheKey:           "deadbeefdeadbeef",
+			Files:              []string{"pm.gguf"},
+			JobName:            "prefetched-served",
+		}}
+		cache := resolveEffectiveModelCache(prefetched, m)
+		r := &InferenceServiceReconciler{ModelDownloader: ModelDownloaderGo,
+			ModelDownloaderImage: downloaderGoImage, InitContainerImage: downloaderShellImage,
+			ModelCacheMode: ModelCacheModeShared, ModelCachePath: "/models"}
+		cfg, modelPath, _, _ := r.servingStorage(prefetched, cache, m, nil, &GenericBackend{}, "", "", false)
+		if modelPath == "" {
+			t.Fatal("the prefetched consumer got no model path")
+		}
+		checkFetchContainer(t, containerNamed(t, cfg, "model-verify"))
+	})
 }
 
 func checkGoMultiFilePlan(t *testing.T) {
@@ -700,6 +730,63 @@ func checkGoCA(t *testing.T) {
 	if !found {
 		t.Errorf("the Go downloader does not mount the CA ConfigMap: %#v", d.VolumeMounts)
 	}
+
+	// A multi-file set is a separate plan, so it has to carry the directory
+	// too; a private CA behind a file list would otherwise fail TLS in Go mode
+	// only.
+	m := downloaderModel("multi-ca", "https://example.com/repo/", "config.json", "m.safetensors")
+	multi := downloaderFixture{name: "multi-ca", model: m, useCache: true, caCert: "llmkube-ca"}
+	md := containerNamed(t, multi.render(goOptions(false)), "model-downloader")
+	if plan := planOf(t, md); plan.CADirectory != "/custom-certs" {
+		t.Errorf("multi-file CADirectory = %q", plan.CADirectory)
+	}
+	var multiMounted bool
+	for _, m := range md.VolumeMounts {
+		if m.Name == "custom-ca-cert" && m.MountPath == "/custom-certs" && m.ReadOnly {
+			multiMounted = true
+		}
+	}
+	if !multiMounted {
+		t.Errorf("the multi-file Go downloader does not mount the CA ConfigMap: %#v", md.VolumeMounts)
+	}
+}
+
+// TestModelDownloader_HFPlansCarryTheToken pins the two places the controller
+// chooses HF handling: the plan's source kind, which picks the fetch strategy,
+// and each file's auth. A private repo whose plan says plain sends no bearer
+// token and gets a 401 that the shell, which exports HF_TOKEN, never sees.
+func TestModelDownloader_HFPlansCarryTheToken(t *testing.T) {
+	t.Run("single file", func(t *testing.T) {
+		m := downloaderModel("hf-single", "hf://org/repo")
+		fx := downloaderFixture{name: "hf-single", model: m, useCache: true}
+		plan := planOf(t, containerNamed(t, fx.render(goOptions(false)), "model-downloader"))
+		if plan.SourceKind != modelfetch.SourceKindHF {
+			t.Errorf("SourceKind = %q, want %q", plan.SourceKind, modelfetch.SourceKindHF)
+		}
+		if plan.Source != "hf://org/repo" {
+			t.Errorf("Source = %q", plan.Source)
+		}
+	})
+
+	t.Run("a file list", func(t *testing.T) {
+		m := downloaderModel("hf-multi", "hf://org/repo", "config.json", "model.safetensors")
+		fx := downloaderFixture{name: "hf-multi", model: m, useCache: true}
+		plan := planOf(t, containerNamed(t, fx.render(goOptions(false)), "model-downloader"))
+		if len(plan.Files) != 2 {
+			t.Fatalf("Files = %#v", plan.Files)
+		}
+		// In a file list the token travels per file: the engine normalizes an
+		// hf:// base unconditionally and attaches HF_TOKEN from each file's
+		// auth, so the plan's source kind is not the token channel here.
+		for _, f := range plan.Files {
+			if f.Auth != modelfetch.AuthHF {
+				t.Errorf("%s Auth = %q, want %q", f.Path, f.Auth, modelfetch.AuthHF)
+			}
+		}
+		if err := plan.Validate(); err != nil {
+			t.Errorf("the HF plan does not validate: %v", err)
+		}
+	})
 }
 
 func checkGoPrefetched(t *testing.T) {
@@ -911,18 +998,18 @@ func TestModelDownloader_GoModeEndToEndPlanExecution(t *testing.T) {
 	if err := runPlan(context.Background(), plan); err != nil {
 		t.Fatalf("the rendered plan failed: %v", err)
 	}
+	staged := strings.ReplaceAll(cfg.stagedDir, "/models", dir)
 	for _, name := range []string{"config.json", "model.safetensors"} {
-		path := filepath.Join(dir, "deadbeefdeadbeef", name)
-		got, err := os.ReadFile(path)
+		got, err := os.ReadFile(filepath.Join(staged, name))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if len(got) == 0 {
-			t.Errorf("%s is empty", name)
+		if !bytes.Equal(got, body) {
+			t.Errorf("%s holds %d bytes, want the %d the origin served", name, len(got), len(body))
 		}
 	}
 	// The pinned file's stamp is what a warm hit reads, so it must land beside it.
-	if _, err := os.Stat(filepath.Join(dir, "deadbeefdeadbeef", "model.safetensors.sha256")); err != nil {
+	if _, err := os.Stat(filepath.Join(staged, "model.safetensors.sha256")); err != nil {
 		t.Errorf("no stamp beside the pinned file: %v", err)
 	}
 
