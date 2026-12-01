@@ -1862,7 +1862,7 @@ const (
 // mode, and the storage tests call it directly, so a shell pod cannot depend on
 // the flag.
 //
-//nolint:unparam // initContainerUser stays in the signature: this is the shell entry point callers and tests pass every flag to, not a wrapper this change may reshape.
+//nolint:unparam // initContainerUser stays in the signature: this is the shell entry point the storage tests pass every flag to, not a wrapper this change may reshape.
 func buildModelStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string) (cfg modelStorageConfig) {
 	// Stamp crash diagnostics on whatever the branches below return. Done
 	// once here rather than at each construction site so a future storage

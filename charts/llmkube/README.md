@@ -439,9 +439,9 @@ to `go` and they run `/manager fetch` on the operator's own image instead, which
 removes the `curlimages/curl` dependency from model staging and prefetch Jobs on
 an air-gapped cluster, at the price of the operator image being pullable in every
 namespace that serves or prefetches a Model. Containers that are not model
-staging (`runtime-cache-prep`, the tensor-fold and multi-node memory prep, and
-the `MetalNode` verifier) still run the init image, so keep that mirror in the
-chart either way. A cache the `shell` downloader
+staging (`runtime-cache-prep`, the tensor-fold and multi-node memory prep and
+guard, and the `MetalNode` verifier) still run the init image, so keep that
+mirror in the chart either way. A cache the `shell` downloader
 already filled (uid `101`) can need `chmod -R g+w /models`, or re-staging, before
 `go` mode (uid `65532`) can write into it. See the
 [model cache guide](https://llmkube.com/docs/guides/model-cache#model-downloader-mode).
