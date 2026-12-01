@@ -247,7 +247,7 @@ VERSION=0.10.16   # the operator release you will install
 # Pull images
 docker pull ghcr.io/defilantech/llmkube-controller:${VERSION}
 docker pull ghcr.io/defilantech/llmkube-router-proxy:${VERSION}   # only needed for ModelRouter
-docker pull docker.io/curlimages/curl:8.18.0                       # model downloader and cache-prep init containers
+docker pull docker.io/curlimages/curl:8.18.0                       # model downloader and cache-prep init containers (shell downloader mode)
 docker pull ghcr.io/ggml-org/llama.cpp:server-cuda-b11854
 docker pull ghcr.io/ggml-org/llama.cpp:server-b11854
 
@@ -261,7 +261,13 @@ docker save ghcr.io/ggml-org/llama.cpp:server-b11854 > llama-server-cpu.tar
 
 The `curlimages/curl` tag is the chart default
 (`controllerManager.initContainer.tag`); check `helm show values
-llmkube/llmkube` for the release you install.
+llmkube/llmkube` for the release you install. It is needed for the default
+`modelSource.downloader: shell`. With `modelSource.downloader: go` the model
+staging, cache-prep and verify containers are the operator image instead, so
+this mirror is only needed while a service requests a runtime cache (whose
+`runtime-cache-prep` still runs the init image); the operator image then has to
+be pullable in every namespace that serves or prefetches a Model, not only in
+`llmkube-system`.
 
 `server-cuda-b11854` is the tag the operator substitutes for NVIDIA GPU Models
 when the InferenceService sets no `image`, so a YAML-driven GPU deploy fails to

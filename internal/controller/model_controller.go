@@ -176,6 +176,14 @@ type ModelReconciler struct {
 	// namespace, labeled and placed like its prefetch Job, instead of from the
 	// controller, which then needs no egress to the model host (#2451).
 	FileListingImage string
+	// ModelDownloader is the InferenceService reconciler's --model-downloader:
+	// ModelDownloaderShell (the default) stages the prefetch Job with the
+	// generated curl script on InitContainerImage, ModelDownloaderGo with
+	// /manager fetch on ModelDownloaderImage. An empty value is shell.
+	ModelDownloader string
+	// ModelDownloaderImage is that flag's image, the operator image Go mode
+	// runs (/manager fetch). Ignored in shell mode.
+	ModelDownloaderImage string
 	// ModelCachePath is the InferenceService reconciler's cache path flag;
 	// empty means caching is disabled and no service can consume a
 	// prefetch. StoragePath is the same flag but defaults itself, so it

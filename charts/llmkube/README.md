@@ -433,6 +433,16 @@ and placement, lists it instead, so the NetworkPolicy that lets prefetch pods
 reach the host covers the listing. See the
 [model cache guide](https://llmkube.com/docs/guides/model-cache#listing-from-a-pod-instead-of-the-controller).
 
+`modelSource.downloader` defaults to `shell`: the containers that fetch a Model
+run the generated curl script on `controllerManager.initContainer.image`. Set it
+to `go` and they run `/manager fetch` on the operator's own image instead, which
+removes the `curlimages/curl` dependency from model staging and prefetch Jobs on
+an air-gapped cluster, at the price of the operator image being pullable in every
+namespace that serves or prefetches a Model. A cache the `shell` downloader
+already filled (uid `101`) can need `chmod -R g+w /models`, or re-staging, before
+`go` mode (uid `65532`) can write into it. See the
+[model cache guide](https://llmkube.com/docs/guides/model-cache#model-downloader-mode).
+
 ## Examples
 
 ### Basic Installation

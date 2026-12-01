@@ -1,0 +1,46 @@
+suite: where the model downloader comes from (#2619)
+templates:
+  - deployment.yaml
+tests:
+  - it: runs the generated shell downloader by default and names the operator image for Go mode
+    set:
+      controllerManager.image.repository: registry.example.com/llmkube
+      controllerManager.image.tag: test-downloader
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader=shell
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader-image=registry.example.com/llmkube:test-downloader
+
+  - it: runs /manager fetch when asked
+    set:
+      modelSource.downloader: go
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader=go
+
+  # `helm upgrade --reuse-values` from an older release has no value: the
+  # flag is left out so the binary's default applies, not rendered empty.
+  - it: leaves the flag out when the value is unset
+    set:
+      modelSource.downloader: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader=
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader=shell
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-downloader=go
+
+  - it: rejects an unknown mode at install time
+    set:
+      modelSource.downloader: Shell
+    asserts:
+      - failedTemplate:
+          errorPattern: "/modelSource/downloader'"

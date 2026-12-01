@@ -1367,7 +1367,7 @@ func invalidFileSetInitContainer(initImage string) corev1.Container {
 	return corev1.Container{
 		Name:    "model-downloader",
 		Image:   initImage,
-		Command: []string{"sh", "-c", `echo "ERROR: InvalidFileSet - model spec.files/spec.mmproj configuration is invalid. Check file paths, directory escapes, and glob patterns."; exit 1`},
+		Command: []string{"sh", "-c", `echo "` + msgInvalidFileSet + `"; exit 1`},
 	}
 }
 
@@ -1386,7 +1386,7 @@ func staleStagedFilesInitContainer(initImage, modelName string) corev1.Container
 		Name:  "model-downloader",
 		Image: initImage,
 		Command: []string{"sh", "-c",
-			`printf 'ERROR: StagedFilesNotCurrent - Model %s has no spec.files glob expansion recorded for its current generation. The controller expands globs from the source repository listing; run kubectl describe model %s to see the cause.\n' "$MODEL_NAME" "$MODEL_NAME"; exit 1`},
+			`printf '` + msgStagedFilesNotCurrent + `\n' "$MODEL_NAME" "$MODEL_NAME"; exit 1`},
 		Env: []corev1.EnvVar{{Name: "MODEL_NAME", Value: modelName}},
 	}
 }
@@ -1844,40 +1844,25 @@ func applyInitContainerDiagnostics(containers []corev1.Container) {
 	}
 }
 
-func buildModelStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string) (cfg modelStorageConfig) {
-	// Stamp crash diagnostics on whatever the branches below return. Done
-	// once here rather than at each construction site so a future storage
-	// path cannot be added without it (#1437).
-	defer func() { applyInitContainerDiagnostics(cfg.initContainers) }()
-	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r), belt-and-suspenders to
-	// the upfront check in the InferenceService reconcile: a local source
-	// outside the allowed roots must never yield a HostPathVolumeSource, even
-	// if a future caller forgets the reconcile-time validation. Fail loudly
-	// with an init container that exits instead of silently serving nothing.
-	if err := validateLocalSourceAllowed(model.Spec.Source, allowedHostPathRoots); err != nil {
-		return disallowedLocalSourceStorageConfig(initContainerImage)
-	}
-	// Source validation belongs at the download boundary: runtime arg builders
-	// also resolve staged paths without needing the original download source.
-	if hasMultiFileStaging(model) {
-		if err := validateExplicitFileSources(model); err != nil {
-			return invalidFileSetStorageConfig(initContainerImage)
-		}
-	}
-	if isPVCSource(model.Spec.Source) {
-		return buildPVCStorageConfig(model, isvc, initContainerImage)
-	}
-	// OCI sources are pre-staged and read-only too, but delivered by a
-	// Kubernetes ImageVolume rather than a user PVC (#1379). Dispatched here,
-	// before the cache paths, so an oci:// model never gets a downloader init
-	// container or a cache PVC.
-	if isOCISource(model.Spec.Source) {
-		return buildOCIStorageConfig(model, initContainerImage)
-	}
-	if useCache {
-		return buildCachedStorageConfig(model, isvc, cache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, hfEndpoint)
-	}
-	return buildEmptyDirStorageConfig(model, isvc, cache, namespace, caCertConfigMap, initContainerImage, hfEndpoint)
+// The fail-closed messages a downloader container prints and exits on. Go mode
+// carries the same text in its plan, so every copy lives here: a caller
+// building a shell command quotes it, and so does the ModeFail plan.
+const (
+	msgSourceNotAllowed = "ERROR: SourceNotAllowed - the model's local/hostPath source is not within the operator's --allowed-host-path-roots (GHSA-jw3m-8q7m-f35r)."
+	msgInvalidOCISource = "ERROR: InvalidOCISource - the model source is not a valid oci://registry/repo reference."
+	msgInvalidFileSet   = "ERROR: InvalidFileSet - model spec.files/spec.mmproj configuration is invalid. Check file paths, directory escapes, and glob patterns."
+	// msgStagedFilesNotCurrent takes the Model name twice: the shell passes it as
+	// MODEL_NAME, never interpolated into the script, and Go mode formats it.
+	msgStagedFilesNotCurrent = "ERROR: StagedFilesNotCurrent - Model %s has no spec.files glob expansion recorded for its current generation. " +
+		"The controller expands globs from the source repository listing; run kubectl describe model %s to see the cause."
+)
+
+// buildModelStorageConfig is the shell-mode entry point every existing caller
+// and test uses. The Go-mode dispatch is buildStorageConfig.
+//
+//nolint:unparam // initContainerUser stays in the signature: this is the shell entry point callers and tests pass every flag to, not a wrapper this change may reshape.
+func buildModelStorageConfig(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, namespace string, useCache bool, cacheMode string, caCertConfigMap string, initContainerImage string, defaultFSGroup int64, prep string, initContainerUser int64, allowedHostPathRoots []string, hfEndpoint string) modelStorageConfig {
+	return buildStorageConfig(model, isvc, cache, namespace, useCache, cacheMode, caCertConfigMap, initContainerImage, defaultFSGroup, prep, initContainerUser, allowedHostPathRoots, hfEndpoint, storageDownloaderOptions{mode: ModelDownloaderShell})
 }
 
 // disallowedLocalSourceStorageConfig returns a storage config whose init
@@ -1893,7 +1878,7 @@ func disallowedLocalSourceStorageConfig(initImage string) modelStorageConfig {
 				Name:  "model-downloader",
 				Image: initImage,
 				Command: []string{"sh", "-c",
-					`echo "ERROR: SourceNotAllowed - the model's local/hostPath source is not within the operator's --allowed-host-path-roots (GHSA-jw3m-8q7m-f35r)."; exit 1`},
+					`echo "` + msgSourceNotAllowed + `"; exit 1`},
 			},
 		},
 		volumes: []corev1.Volume{
@@ -1988,22 +1973,12 @@ func buildPVCVerifyCommand() string {
 // (ociSourceSupported); a node whose runtime cannot serve the volume fails the
 // pod, which surfaces through the InferenceService status.
 func buildOCIStorageConfig(model *inferencev1alpha1.Model, initContainerImage string) modelStorageConfig {
-	ref, err := parseOCISource(model.Spec.Source)
-	if err != nil {
-		return invalidOCISourceStorageConfig(initContainerImage)
-	}
-
-	// The primary file path inside the mounted tree. Multi-file staging names
-	// it through spec.files / spec.mmproj (the artifact already carries every
-	// file, so nothing is fetched per file); a single-file model falls back to
-	// the canonical basename.
-	primary, err := ociPrimaryFile(model)
-	if err != nil {
-		return invalidFileSetStorageConfig(initContainerImage)
+	ref, primary, failure := ociArtifact(model)
+	if failure != "" {
+		return ociFailureStorageConfig(failure, initContainerImage)
 	}
 
 	modelPath := fmt.Sprintf("/model-source/%s", primary)
-
 	return modelStorageConfig{
 		modelPath: modelPath,
 		volumes: []corev1.Volume{
@@ -2046,18 +2021,39 @@ func ociPrimaryFile(model *inferencev1alpha1.Model) (string, error) {
 	return canonicalModelBasename(model), nil
 }
 
-// invalidOCISourceStorageConfig returns a storage config whose init container
-// exits with a static InvalidOCISource message. parseOCISource is enforced by
-// the Model reconciler, so reaching here means a malformed reference slipped
-// through (a stale spec); failing loudly beats mounting an empty volume and
-// serving nothing.
+// ociArtifact resolves an oci:// source into the image reference to mount and
+// the path of the primary file inside the mounted tree, or the fail-closed
+// message when the source cannot be served. Both failure conditions live here so
+// the shell and Go storage builders cannot disagree about which one fires.
 //
-// The message is deliberately static rather than interpolating the parse
-// error: the error carries user-controlled source text, and this command is
-// rendered into a shell, so interpolating it would be a command-injection
-// surface. The reconciler already records the specific error in the Model's
-// condition.
-func invalidOCISourceStorageConfig(initImage string) modelStorageConfig {
+// The primary path comes from multi-file staging's spec.files / spec.mmproj
+// (the artifact already carries every file, so nothing is fetched per file); a
+// single-file model falls back to the canonical basename. A glob in spec.files
+// cannot be expanded against an OCI artifact, which provides no file listing, so
+// ociPrimaryFile reports the file set and the pod fails loudly instead of
+// serving a wrong path.
+func ociArtifact(model *inferencev1alpha1.Model) (ref, primary, failure string) {
+	ref, err := parseOCISource(model.Spec.Source)
+	if err != nil {
+		return "", "", msgInvalidOCISource
+	}
+	primary, err = ociPrimaryFile(model)
+	if err != nil {
+		return "", "", msgInvalidFileSet
+	}
+	return ref, primary, ""
+}
+
+// ociFailureStorageConfig returns a storage config whose init container exits
+// with message. parseOCISource is enforced by the Model reconciler, so reaching
+// here means a malformed reference or file set slipped through (a stale spec);
+// failing loudly beats mounting an empty volume and serving nothing.
+//
+// The message is deliberately static rather than interpolating the parse error:
+// the error carries user-controlled source text, and this command is rendered
+// into a shell, so interpolating it would be a command-injection surface. The
+// reconciler already records the specific error in the Model's condition.
+func ociFailureStorageConfig(message, initImage string) modelStorageConfig {
 	return modelStorageConfig{
 		modelPath: "/model-source/model.gguf",
 		initContainers: []corev1.Container{
@@ -2065,7 +2061,7 @@ func invalidOCISourceStorageConfig(initImage string) modelStorageConfig {
 				Name:  "model-downloader",
 				Image: initImage,
 				Command: []string{"sh", "-c",
-					`echo "ERROR: InvalidOCISource - the model source is not a valid oci://registry/repo reference."; exit 1`},
+					`echo "` + message + `"; exit 1`},
 			},
 		},
 		volumes: []corev1.Volume{
@@ -2076,9 +2072,7 @@ func invalidOCISourceStorageConfig(initImage string) modelStorageConfig {
 }
 
 // invalidFileSetStorageConfig returns a storage config whose init container
-// exits with the InvalidFileSet message. Used by the OCI path when multi-file
-// staging is requested but the file set cannot be resolved (a glob cannot be
-// expanded against an OCI artifact, which provides no file listing).
+// exits with the InvalidFileSet message.
 func invalidFileSetStorageConfig(initImage string) modelStorageConfig {
 	return modelStorageConfig{
 		modelPath: "/model-source/model.gguf",

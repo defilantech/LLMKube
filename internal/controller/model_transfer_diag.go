@@ -261,6 +261,11 @@ var modelTransferSignatures = []modelTransferSignature{
 			"failed to connect to",
 			"connection refused",
 			"connection timed out",
+			// The Go downloader's dial deadline. Its TLS and DNS failures
+			// already arrive in curl's spelling (modelfetch.TransferError
+			// appends "certificate verify failed" and "could not resolve
+			// host"), but a timed-out connect keeps net's own text.
+			"i/o timeout",
 		},
 	},
 	{

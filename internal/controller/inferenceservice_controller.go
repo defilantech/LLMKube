@@ -67,6 +67,16 @@ type InferenceServiceReconciler struct {
 	ModelCacheMode     string
 	CACertConfigMap    string
 	InitContainerImage string
+	// ModelDownloader selects where the containers that stage, verify and
+	// prepare a model come from (--model-downloader): ModelDownloaderShell
+	// (the default, the generated curl script on InitContainerImage) or
+	// ModelDownloaderGo (/manager fetch on ModelDownloaderImage). An empty
+	// value is shell, so a reconciler built by hand renders what it always did.
+	ModelDownloader string
+	// ModelDownloaderImage is the operator image Go mode runs (/manager fetch).
+	// Required when ModelDownloader is Go and ignored otherwise; see
+	// ModelDownloaderImageFor.
+	ModelDownloaderImage string
 	// ModelCachePrep is the operator-wide policy for the model-cache-prep init
 	// container (#2057): ModelCachePrepAlways (the default) injects it into
 	// every cache-backed pod, ModelCachePrepNever omits it for storage that

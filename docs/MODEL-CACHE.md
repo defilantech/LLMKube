@@ -1223,6 +1223,61 @@ For air-gapped environments:
    llmkube deploy llama-3.1-8b --gpu
    ```
 
+## Model downloader mode
+
+`--model-downloader` (chart value `modelSource.downloader`) selects what the
+containers that fetch a model actually run:
+
+| Value | What runs |
+|-------|-----------|
+| `shell` (default) | The operator-generated `sh -c` curl script on `--init-container-image`. Unchanged. |
+| `go` | `/manager fetch` on `--model-downloader-image` (the operator's own image), one plan per invocation. |
+
+In `go` mode these containers all run the operator image instead of
+`--init-container-image`: `model-downloader`, `model-cache-prep` (still uid `0`
+with only `CHOWN`+`FOWNER`), `model-verify`, the prefetch Job's `prefetch-done`,
+and the fail-closed containers that report an invalid source or file set. The
+paths, volumes and mounts are the same in both modes, so a cache either mode
+wrote is readable by the other. Two things stay on `--init-container-image`:
+`runtime-cache-prep` and the `MetalNode` dial-back verifier.
+
+The chart always renders `--model-downloader-image` from the operator image;
+the flag is required for `go` and rejected without it, so the controller refuses
+to start rather than rendering pods the API server would reject.
+
+### Air-gapped clusters
+
+In `shell` mode a cluster needs `curlimages/curl` mirrored, because it is the
+downloader and the prep. In `go` mode those containers are the operator image,
+so the `curlimages/curl` mirror is no longer needed for model staging or
+prefetch Jobs, but the operator image must be pullable in **every namespace**
+that serves or prefetches a Model, not only `llmkube-system`. `runtime-cache-prep`
+and the `MetalNode` verifier still run `--init-container-image`, so keep that
+mirror while a service requests a runtime cache.
+
+### Switching an existing warm cache to `go`
+
+Go mode runs as the operator image's user, uid `65532`. A cache the shell
+downloader filled was written by `--init-container-user` (`101` in the default
+`curlimages/curl` image) with the directories at mode `0755`, which uid `65532`
+can read for a warm hit but cannot lock or write into when it has to refresh or
+stage a new shard. Either grant group write once:
+
+```bash
+kubectl -n <namespace> exec <a pod mounting the claim> -- chmod -R g+w /models
+```
+
+or delete that model's cache directory and let `go` mode stage it again. Cache
+directories `go` mode creates itself are mode `0775`, so the problem is limited
+to what the shell downloader already wrote.
+
+### Pod Security `restricted`
+
+The operator image declares a numeric `USER`, so under `--model-cache-prep=never`
+a `go`-mode pod needs none of the `--init-container-user` reasoning above: the
+prefetch Job's containers run as `65532` with `runAsNonRoot`, a read-only root
+filesystem, `allowPrivilegeEscalation: false` and `ALL` capabilities dropped.
+
 ## Troubleshooting
 
 ### Model Not Using Cache
@@ -1348,7 +1403,7 @@ The prep changes only the mount root (`/models`), never recursively. What it set
 | `> 0` (default `102`) | `chown 0:<fsGroup> /models && chmod g+rwX /models` | every container in the pod, through the `fsGroup` supplementary group |
 | `<= 0` (the OpenShift preset, `--default-fsgroup=0`) | `chown <uid>:0 /models && chmod 770 /models` | the downloader, as owner, and any container whose group is `0` |
 
-`<uid>` is the uid the model downloader actually runs as: the InferenceService's `spec.podSecurityContext.runAsUser` when it sets one (the downloader inherits it), otherwise `--init-container-user` (chart value `controllerManager.initContainer.user`, default `101`, `curl_user` in the default `curlimages/curl` image). The operator cannot read an image's user without a registry call, so if you mirror a different `--init-container-image`, set `--init-container-user` to the uid that image runs as (`docker run --rm <image> id`). The flag refuses `0` and negative values. Group `0` is the group OpenShift runs SCC-assigned arbitrary uids under, so a container whose uid comes from the namespace range still reaches the root through the group bits. Mode `770` grants nothing to other users.
+`<uid>` is the uid the model downloader actually runs as: the InferenceService's `spec.podSecurityContext.runAsUser` when it sets one (the downloader inherits it), otherwise `--init-container-user` (chart value `controllerManager.initContainer.user`, default `101`, `curl_user` in the default `curlimages/curl` image). The operator cannot read an image's user without a registry call, so if you mirror a different `--init-container-image`, set `--init-container-user` to the uid that image runs as (`docker run --rm <image> id`). That is the default `shell` mode; with `--model-downloader=go` the downloader is the operator image, so `<uid>` is `65532` unless the service sets `runAsUser`, and neither `--init-container-image` nor `--init-container-user` applies. The flag refuses `0` and negative values. Group `0` is the group OpenShift runs SCC-assigned arbitrary uids under, so a container whose uid comes from the namespace range still reaches the root through the group bits. Mode `770` grants nothing to other users.
 
 #### Upgrade note: caches prepared as `100:100` (#2204)
 
@@ -1369,7 +1424,7 @@ Before this change the `fsGroup <= 0` branch ran `chown 100:100 /models && chmod
 
 Use `never` only when you know the cache's ownership is right without the prep: a CSI driver with `fsGroupPolicy: File` and a pod that sets `fsGroup` (kubelet applies only the pod's fsGroup), or a claim you pre-provisioned with the downloader's ownership. A supplied `spec.podSecurityContext` replaces the operator's default, so `fsGroup` must be restated there. The one thing the operator still adds to it is the prefetch Job's group, in the `supplementalGroups` of a pod that reads a prefetched cache (see the prefetch section). Then the cache-backed pods contain no root container at all, which is what a `restricted` namespace needs, and the prefetch Job additionally carries `runAsNonRoot` with a numeric uid, `allowPrivilegeEscalation: false`, `ALL` dropped, and a pod-level `seccompProfile: RuntimeDefault`.
 
-Changing the value rolls every cache-backed serving pod once, because the pod template changes. A prefetch Job whose pod has already started finishes under the setting it started with. One that has not started a pod yet keeps the template it was created with, so under `restricted` its pods are refused until the Job is deleted and rebuilt (or its `ttlSecondsAfterFinished` expires). Under `never` the prefetch Job's containers run as `--init-container-user` (default 101, the default `curlimages/curl` user), so set that flag to your image's uid when you change `--init-container-image`; otherwise the prefetch writes as a different user from the serving downloader.
+Changing the value rolls every cache-backed serving pod once, because the pod template changes. A prefetch Job whose pod has already started finishes under the setting it started with. One that has not started a pod yet keeps the template it was created with, so under `restricted` its pods are refused until the Job is deleted and rebuilt (or its `ttlSecondsAfterFinished` expires). Under `never` the shell-mode prefetch Job's containers run as `--init-container-user` (default 101, the default `curlimages/curl` user), so set that flag to your image's uid when you change `--init-container-image`; otherwise the prefetch writes as a different user from the serving downloader. With `--model-downloader=go` the Job's containers run as the operator image's user, `65532`, whatever those two flags say.
 
 `auto` (resolve the storage class and skip the prep only when the driver applies `fsGroup` itself) is a planned follow-up; the flag and the chart schema reject it today.
 
@@ -1392,7 +1447,7 @@ spec:
 
 `fsGroup` has to be in the snippet because the operator's default `fsGroup` is not merged into a user-supplied context: without it kubelet applies no group to the cache volume and a `fsGroupPolicy: File` driver, which is why `never` was chosen, changes nothing. `OnRootMismatch` is the operator's own default for the same reason (see `fsGroupChangePolicy` below).
 
-A numeric `runAsUser` is required, not optional: the default init image (`curlimages/curl`) declares the *named* user `curl_user`, and the kubelet refuses `runAsNonRoot` on an image whose user it cannot resolve numerically (`container has runAsNonRoot and image has non-numeric user (curl_user)`).
+A numeric `runAsUser` is required, not optional, in `shell` mode: the default init image (`curlimages/curl`) declares the *named* user `curl_user`, and the kubelet refuses `runAsNonRoot` on an image whose user it cannot resolve numerically (`container has runAsNonRoot and image has non-numeric user (curl_user)`). The `go` downloader is the operator image, which declares a numeric `USER`, so `--model-downloader=go` does not need it.
 
 Inference pods deliberately do not get `runAsNonRoot` by default, because runtime images that run as root (vLLM, for example) would break. Without `never`, the alternatives are an `emptyDir` model store (no shared persistent cache) or a `baseline` namespace policy.
 
@@ -1414,7 +1469,7 @@ With `OnRootMismatch`, kubelet skips the walk when the volume root already has t
 
 A user-supplied `spec.podSecurityContext` replaces the operator default entirely, so it does not get this setting. If you supply your own context on a large cache, add `fsGroupChangePolicy: OnRootMismatch` next to your `fsGroup`. A pod the runtime cache is applied to is the exception: the claim is mounted writable there, so the operator sets `OnRootMismatch` itself when your context has an `fsGroup` and no policy of its own. A runtime cache that is declined leaves the prefetched claim read-only and sets no policy. When the default fsGroup is disabled (`--default-fsgroup=0`, the OpenShift preset), the operator sets neither field.
 
-One consequence of skipping the walk: kubelet no longer re-grants group write on every file at each start, so files keep the modes their writer gave them. That is fine for the operator's own paths, because every downloader runs as the same init-image user and the serving containers mount the cache read-only at `/models`. If you switch `--init-container-image` to an image with a different UID on a cache that is already populated, a resumed download into a directory the old UID created can fail with `permission denied`; delete that model's cache directory (or fix its ownership once) and let it download again.
+One consequence of skipping the walk: kubelet no longer re-grants group write on every file at each start, so files keep the modes their writer gave them. That is fine for the operator's own paths while every downloader runs as the same init-image user and the serving containers mount the cache read-only at `/models`. If you switch `--init-container-image` to an image with a different UID on a cache that is already populated, a resumed download into a directory the old UID created can fail with `permission denied`; delete that model's cache directory (or fix its ownership once) and let it download again. Switching `--model-downloader` from `shell` to `go` changes the downloader's uid the same way (`101` to `65532`); see [Switching an existing warm cache to `go`](#switching-an-existing-warm-cache-to-go).
 
 ### Shared-cache group-write multi-tenancy
 

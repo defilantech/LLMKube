@@ -181,6 +181,7 @@ func main() {
 	var initContainerImage string
 	var ociPublisherImage string
 	var fileListing, fileListingImage string
+	var modelDownloader, modelDownloaderImageFlag string
 	var defaultFSGroup int64
 	var initContainerUser int64
 	var driRenderGID int64
@@ -265,6 +266,13 @@ func main() {
 			"so only prefetch pods need egress to the model host).")
 	flag.StringVar(&fileListingImage, "file-listing-image", "",
 		"Operator image containing /manager list-repo-files; required for --file-listing=pod.")
+	flag.StringVar(&modelDownloader, "model-downloader", controller.ModelDownloaderShell,
+		"Where the containers that stage, verify and cache-prep a model come from: \"shell\" (the default) runs the "+
+			"generated curl script on --init-container-image, \"go\" runs /manager fetch on --model-downloader-image. "+
+			"Go mode needs that image mirrored into every namespace that serves or prefetches a Model, and a cache "+
+			"written by the shell downloader (uid 101) may need chmod -R g+w /models before it can write.")
+	flag.StringVar(&modelDownloaderImageFlag, "model-downloader-image", "",
+		"Operator image containing /manager fetch; required for --model-downloader=go.")
 	flag.StringVar(&initContainerImage, "init-container-image", "docker.io/curlimages/curl:8.18.0",
 		"Container image for the model downloader init container.")
 	flag.Int64Var(&initContainerUser, "init-container-user", controller.DefaultInitContainerUser,
@@ -464,6 +472,14 @@ func main() {
 	fileListingPodImage, err := controller.FileListingImageFor(fileListing, fileListingImage)
 	if err != nil {
 		setupLog.Error(err, "invalid --file-listing")
+		os.Exit(1)
+	}
+	// Validate --model-downloader up front: a go operator with no image would
+	// render pods the API server rejects, and a typo would silently keep the
+	// shell path while its operator believed otherwise.
+	modelDownloaderImage, err := controller.ModelDownloaderImageFor(modelDownloader, modelDownloaderImageFlag)
+	if err != nil {
+		setupLog.Error(err, "invalid --model-downloader")
 		os.Exit(1)
 	}
 
@@ -729,6 +745,8 @@ func main() {
 		OCIPublisherImage:    ociPublisherImage,
 		FileListingImage:     fileListingPodImage,
 		InitContainerImage:   initContainerImage,
+		ModelDownloader:      modelDownloader,
+		ModelDownloaderImage: modelDownloaderImage,
 		CACertConfigMap:      caCertConfigMap,
 		Recorder:             mgr.GetEventRecorder("model-controller"),
 		DefaultFSGroup:       defaultFSGroup,
@@ -759,6 +777,8 @@ func main() {
 		ModelCachePrep:        modelCachePrep,
 		CACertConfigMap:       caCertConfigMap,
 		InitContainerImage:    initContainerImage,
+		ModelDownloader:       modelDownloader,
+		ModelDownloaderImage:  modelDownloaderImage,
 		InitContainerUser:     initContainerUser,
 		DefaultFSGroup:        defaultFSGroup,
 		DRIRenderGID:          driRenderGID,

@@ -460,9 +460,9 @@ func (r *InferenceServiceReconciler) servingStorage(
 		if g.entry != nil {
 			staged = g.entry.Files
 		}
-		storageConfig = buildPrefetchedStorageConfig(model, isvc, cache, r.ModelCacheMode, r.InitContainerImage, staged, runtimeCacheApplied)
+		storageConfig = buildPrefetchedStorageConfigFor(model, isvc, cache, r.ModelCacheMode, r.InitContainerImage, staged, runtimeCacheApplied, r.storageDownloaderOptions(false))
 	} else {
-		storageConfig = buildModelStorageConfig(model, isvc, cache, isvc.Namespace, useCache, r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpoint)
+		storageConfig = buildStorageConfig(model, isvc, cache, isvc.Namespace, useCache, r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpoint, r.storageDownloaderOptions(false))
 	}
 	modelPath = servedModelPath(isvc, model, storageConfig)
 
@@ -473,8 +473,8 @@ func (r *InferenceServiceReconciler) servingStorage(
 	// its back just because a draft model is referenced.
 	if draftModel != nil {
 		draftUseCache := modelWantsCacheVolume(draftModel, cache, r.ModelCachePath)
-		draftStorage := buildModelStorageConfig(draftModel, isvc, cache, isvc.Namespace, draftUseCache,
-			r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, draftHFEndpoint)
+		draftStorage := buildStorageConfig(draftModel, isvc, cache, isvc.Namespace, draftUseCache,
+			r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, draftHFEndpoint, r.storageDownloaderOptions(false))
 		// The path comes from the merge's rewritten draft config, not from
 		// draftStorage: the merge may have remounted the draft's volume to
 		// clear a collision with the target's, and -md must follow it.
