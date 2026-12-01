@@ -148,6 +148,87 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `prompt_per_second` is prompt token throughput.
 - `predicted_per_second` is generation throughput.
 
+## Serving on an Intel NPU
+
+Core Ultra processors carry an NPU, which the `intel_vpu` kernel driver exposes
+as `/dev/accel/accel*`. It suits small encoder workloads such as embeddings,
+rerank and speech-to-text. Set `accelerator: npu` on the Model and serve it
+with `runtime: generic` and an image that targets the NPU, such as OpenVINO
+Model Server.
+
+### Prerequisites
+
+- `intel_vpu` loaded on the node, so `/dev/accel/accel0` exists.
+- Intel's [NPU device plugin](https://github.com/intel/intel-device-plugins-for-kubernetes/tree/main/cmd/npu_plugin),
+  installed with its NFD overlay or through the Intel Device Plugin Operator
+  (`NpuDevicePlugin`). It advertises `npu.intel.com/accel` and mounts the
+  device into any container that requests it.
+
+Check that a node advertises it:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,NPU:.status.allocatable."npu\.intel\.com/accel"
+```
+
+### What `accelerator: npu` does
+
+- `status.acceleratorReady` is true only when a node advertises
+  `npu.intel.com/accel`.
+- The pod requests one `npu.intel.com/accel`, so the plugin mounts
+  `/dev/accel` and the pod needs no `hostPath` volume and no `privileged`
+  security context.
+- Nothing from the GPU path applies: no GPU count, no GPU taint toleration, no
+  render group from `--dri-render-gid`, and the pod does not count against a
+  `GPUQuota`.
+- `hardware.gpu.resourceName` overrides `npu.intel.com/accel` in both the
+  readiness check and the pod request, for another vendor's NPU plugin.
+- It currently pairs with the `generic` runtime. Other runtimes are not
+  rejected, but they select their own GPU or CPU images.
+
+### Example: OpenVINO Model Server embeddings
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: embed
+spec:
+  source: hf://OpenVINO/Qwen3-Embedding-0.6B-int8-ov
+  format: custom
+  hardware:
+    accelerator: npu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: embed
+spec:
+  modelRef: embed
+  runtime: generic
+  skipModelInit: true
+  mode: embedding
+  image: openvino/model_server:2026.4.1-gpu
+  args: [--source_model, OpenVINO/Qwen3-Embedding-0.6B-int8-ov, --task, embeddings,
+         --target_device, NPU, --pooling, LAST, --max_length, "4096", --truncate, "true",
+         --model_repository_path, /models, --cache_dir, /models/ov-cache, --rest_port, "8080"]
+```
+
+The scheduler places the pod on a node that advertises `npu.intel.com/accel`,
+so a `nodeSelector` is only needed to pick one NPU node out of several.
+
+If the server runs as a non-root user and the node's `/dev/accel/accel0` is
+group-owned (for example `render`, mode `0660`), add that group's GID through
+`spec.podSecurityContext.supplementalGroups`.
+
+### One pod per NPU by default
+
+The plugin's `-shared-dev-num` flag defaults to `1`, so a node with one NPU
+advertises one `npu.intel.com/accel`. A second NPU pod on that node stays
+Pending with `Insufficient npu.intel.com/accel` until the first one goes away.
+To let several pods share the device, start the plugin with
+`-shared-dev-num=N`, or set `sharedDevNum: N` on the `NpuDevicePlugin`
+resource when it is installed through the operator.
+
 ## Troubleshooting
 
 ### ErrImagePull for Intel runtime

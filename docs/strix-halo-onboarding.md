@@ -234,7 +234,7 @@ spec:
 
 Three fields here are load-bearing and easy to get wrong:
 
-- `accelerator: vulkan`. The enum is `cpu;metal;cuda;rocm;intel;vulkan`. There
+- `accelerator: vulkan`. The enum is `cpu;metal;cuda;rocm;intel;vulkan;npu`. There
   is no `amd` value, so a Model that sets one is rejected at apply time.
 - `gpu.runtime: vulkan`. This, together with `vendor: amd`, is what selects
   LLMKube's hardware-validated Vulkan image. With the runtime left unset the

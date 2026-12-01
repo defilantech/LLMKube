@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	runtimeVulkan = "vulkan"
-	runtimeROCm   = "rocm"
+	runtimeVulkan  = "vulkan"
+	runtimeROCm    = "rocm"
+	acceleratorNPU = "npu"
 )
 
 var (
@@ -22,7 +23,18 @@ var (
 	amdGPUResourceName       = corev1.ResourceName("amd.com/gpu")
 	intelGPUResourceNameI915 = corev1.ResourceName("gpu.intel.com/i915")
 	vulkanDRIResourceName    = corev1.ResourceName("devic.es/dri-render")
+	// NPUResourceName is the resource Intel's NPU device plugin advertises
+	// (intel-device-plugins-for-kubernetes, cmd/npu_plugin). Requesting it
+	// makes the plugin inject /dev/accel/accel* into the container.
+	NPUResourceName = corev1.ResourceName("npu.intel.com/accel")
 )
+
+// IsNPU reports whether the Model's hardware.accelerator is "npu".
+// Case-insensitive and nil-safe.
+func IsNPU(model *inferencev1alpha1.Model) bool {
+	return model != nil && model.Spec.Hardware != nil &&
+		strings.EqualFold(strings.TrimSpace(model.Spec.Hardware.Accelerator), acceleratorNPU)
+}
 
 func isRuntime(runtime, want string) bool {
 	return strings.EqualFold(strings.TrimSpace(runtime), want)
@@ -33,15 +45,21 @@ func isRuntime(runtime, want string) bool {
 // order matches the operator's deployment builder:
 //
 //  1. Model.Spec.Hardware.GPU.ResourceName override wins.
-//  2. amd vendor with the vulkan or rocm runtime -> devic.es/dri-render.
-//  3. Vendor default: nvidia -> nvidia.com/gpu, amd -> amd.com/gpu,
+//  2. accelerator npu -> npu.intel.com/accel, whatever the GPU vendor says.
+//  3. amd vendor with the vulkan or rocm runtime -> devic.es/dri-render.
+//  4. Vendor default: nvidia -> nvidia.com/gpu, amd -> amd.com/gpu,
 //     intel -> gpu.intel.com/i915.
-//  4. Nil/unset/unknown -> nvidia.com/gpu.
+//  5. Nil/unset/unknown -> nvidia.com/gpu.
 func GPUResourceName(model *inferencev1alpha1.Model) corev1.ResourceName {
 	if model != nil && model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil {
 		if override := strings.TrimSpace(model.Spec.Hardware.GPU.ResourceName); override != "" {
 			return corev1.ResourceName(override)
 		}
+	}
+	if IsNPU(model) {
+		return NPUResourceName
+	}
+	if model != nil && model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil {
 		switch strings.ToLower(strings.TrimSpace(model.Spec.Hardware.GPU.Vendor)) {
 		case "amd":
 			if isRuntime(model.Spec.Hardware.GPU.Runtime, runtimeVulkan) ||
