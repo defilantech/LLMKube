@@ -521,6 +521,7 @@ func TestFetchPlan_LooksLikeTheRenderedEnv(t *testing.T) {
 }
 
 func TestFetchParity_MultiFileSerialAndMixedSources(t *testing.T) {
+	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
 
 	t.Run("a cold serial run publishes every file and its size record", caseAColdSerialRunPublishesEveryFileAndItsSizeRecord)
@@ -645,6 +646,7 @@ func sizedFixture(sizes map[string]int) map[string][]byte {
 }
 
 func TestFetchParity_MultiFileConcurrentAndByteCap(t *testing.T) {
+	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
 
 	t.Run("stages up to the concurrency at once", caseStagesUpToTheConcurrencyAtOnce)
@@ -665,6 +667,7 @@ func TestFetchParity_MultiFileConcurrentAndByteCap(t *testing.T) {
 }
 
 func TestFetchParity_MultiFileSHA256AndOnChange(t *testing.T) {
+	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
 
 	t.Run("a pinned subset stamps only its file and logs in the pool", caseAPinnedSubsetStampsOnlyItsFileAndLogsInThePool)
@@ -714,6 +717,7 @@ func runShellScript(t *testing.T, script string, env []string) fetchResult {
 }
 
 func TestFetchParity_VerifyPVCAndPrefetch(t *testing.T) {
+	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
 
 	t.Run("pvc:// verify", casePvcVerify)
@@ -742,6 +746,7 @@ func setupPrefetchVerifierDir(t *testing.T, files map[string][]byte) string {
 }
 
 func TestFetchParity_HelperModes(t *testing.T) {
+	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
 
 	t.Run("done prints the prefetch success line", func(t *testing.T) {
