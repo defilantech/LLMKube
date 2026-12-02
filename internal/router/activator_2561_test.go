@@ -275,3 +275,40 @@ func TestActivatorSwapDelayRestartsAfterEveryRequestLeft(t *testing.T) {
 		t.Errorf("coder activate count = %d, want 1", got)
 	}
 }
+
+// Several requests for the same member held at once start exactly one swap
+// when the delay ends: each request's timer fires, but only the first sees no
+// swap in progress, and the rest wait through that swap.
+func TestActivatorSwapDelayConcurrentRequestsStartOneSwap(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	const requests = 3
+	fake := newFakeMemberController()
+	fake.setPhase("judge", modelReadyPhase)
+	a := NewActivator(context.Background(), fake, "r", nil)
+
+	errs := make(chan error, requests)
+	for i := 0; i < requests; i++ {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			rel, err := a.Acquire(ctx, delayPool("coder", delay))
+			if rel != nil {
+				rel()
+			}
+			errs <- err
+		}()
+	}
+	waitFor(t, "every request to be held", func() bool { return a.waitingFor("coder") == requests })
+
+	for i := 0; i < requests; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("Acquire coder: %v", err)
+		}
+	}
+	if got := fake.activateCount("coder"); got != 1 {
+		t.Errorf("coder activate count = %d, want exactly 1 swap for %d held requests", got, requests)
+	}
+	if got := a.residentMember(); got != "coder" {
+		t.Errorf("resident = %q, want %q", got, "coder")
+	}
+}
