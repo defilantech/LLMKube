@@ -204,6 +204,37 @@ func TestNPUPodHonoursResourceNameOverride(t *testing.T) {
 	}
 }
 
+// TestNPUPodHonoursGPUCount pins that an explicit hardware.gpu.count on an npu
+// Model is the device count: the pod asks for that many npu.intel.com/accel,
+// and GPUQuota is charged the same number.
+func TestNPUPodHonoursGPUCount(t *testing.T) {
+	gpu := &inferencev1alpha1.GPUSpec{Count: 2}
+	pod := npuGenericPod(t, gpu)
+	limits := pod.Containers[0].Resources.Limits
+
+	var extended []corev1.ResourceName
+	for name := range limits {
+		if name != corev1.ResourceCPU && name != corev1.ResourceMemory && name != corev1.ResourceEphemeralStorage {
+			extended = append(extended, name)
+		}
+	}
+	if len(extended) != 1 || extended[0] != npuResource {
+		t.Fatalf("extended resource limits = %v, want only %s", extended, npuResource)
+	}
+	if q := limits[npuResource]; q.Value() != 2 {
+		t.Fatalf("%s limit = %s, want 2", npuResource, q.String())
+	}
+	if len(pod.Tolerations) != 1 {
+		t.Fatalf("npu pod with a count: tolerations = %v, want the device taint toleration", pod.Tolerations)
+	}
+	model := &inferencev1alpha1.Model{Spec: inferencev1alpha1.ModelSpec{
+		Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "npu", GPU: gpu},
+	}}
+	if got := apiutil.GPUCount(nil, model); got != 2 {
+		t.Fatalf("apiutil.GPUCount() = %d, want 2 (the GPUQuota charge)", got)
+	}
+}
+
 func TestCPUPodRequestsNoDevice(t *testing.T) {
 	skip := true
 	model := &inferencev1alpha1.Model{

@@ -174,12 +174,16 @@ kubectl get nodes -o custom-columns=NAME:.metadata.name,NPU:.status.allocatable.
 
 - `status.acceleratorReady` is true only when a node advertises
   `npu.intel.com/accel`.
-- The pod requests one `npu.intel.com/accel`, so the plugin mounts
+- By default the pod requests one `npu.intel.com/accel`, so the plugin mounts
   `/dev/accel` and the pod needs no `hostPath` volume and no `privileged`
   security context.
-- Nothing from the GPU path applies: no GPU count, no GPU taint toleration, no
-  render group from `--dri-render-gid`, and the pod does not count against a
-  `GPUQuota`.
+- With no `hardware.gpu.count` set, nothing from the GPU path applies: no GPU
+  taint toleration, no render group from `--dri-render-gid`, and no `GPUQuota`
+  charge.
+- Setting `hardware.gpu.count`, or `spec.resources.gpu` on the
+  InferenceService, requests that many `npu.intel.com/accel`, adds the device
+  taint toleration and charges that many to `GPUQuota`. Use it on a node with
+  more than one NPU, or once the plugin's sharing is raised (below).
 - `hardware.gpu.resourceName` overrides `npu.intel.com/accel` in both the
   readiness check and the pod request, for another vendor's NPU plugin.
 - It currently pairs with the `generic` runtime. Other runtimes are not
@@ -227,7 +231,9 @@ advertises one `npu.intel.com/accel`. A second NPU pod on that node stays
 Pending with `Insufficient npu.intel.com/accel` until the first one goes away.
 To let several pods share the device, start the plugin with
 `-shared-dev-num=N`, or set `sharedDevNum: N` on the `NpuDevicePlugin`
-resource when it is installed through the operator.
+resource when it is installed through the operator. With
+`hardware.gpu.resourceName` overridden, the pod still stays Pending, but the
+Model's waiting message does not name the resource.
 
 ## Troubleshooting
 

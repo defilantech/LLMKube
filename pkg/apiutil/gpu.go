@@ -23,11 +23,12 @@ var (
 	amdGPUResourceName       = corev1.ResourceName("amd.com/gpu")
 	intelGPUResourceNameI915 = corev1.ResourceName("gpu.intel.com/i915")
 	vulkanDRIResourceName    = corev1.ResourceName("devic.es/dri-render")
-	// NPUResourceName is the resource Intel's NPU device plugin advertises
-	// (intel-device-plugins-for-kubernetes, cmd/npu_plugin). Requesting it
-	// makes the plugin inject /dev/accel/accel* into the container.
-	NPUResourceName = corev1.ResourceName("npu.intel.com/accel")
 )
+
+// NPUResourceName is the resource Intel's NPU device plugin advertises
+// (intel-device-plugins-for-kubernetes, cmd/npu_plugin). Requesting it
+// makes the plugin inject /dev/accel/accel* into the container.
+const NPUResourceName = corev1.ResourceName("npu.intel.com/accel")
 
 // IsNPU reports whether the Model's hardware.accelerator is "npu".
 // Case-insensitive and nil-safe.
