@@ -269,7 +269,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// it later.
 	cache := resolveEffectiveModelCache(inferenceService, model)
 
-	draftModel, result, err := r.resolveExtraModels(ctx, inferenceService, modelReady)
+	draftModel, additionalModels, result, err := r.resolveExtraModels(ctx, inferenceService, modelReady)
 	if result != nil {
 		return *result, err
 	}
@@ -322,7 +322,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.emitSpecAdvisoryEvents(inferenceService, model)
 
-	deployment, counts, metalSnap, result, err := r.reconcileWorkload(ctx, inferenceService, cache, model, draftModel, desiredReplicas, modelReady, isMetal, runtimeCache)
+	deployment, counts, metalSnap, result, err := r.reconcileWorkload(ctx, inferenceService, cache, model, draftModel, additionalModels, desiredReplicas, modelReady, isMetal, runtimeCache)
 	if err != nil || result != nil {
 		if result != nil {
 			return *result, err
@@ -560,15 +560,15 @@ func (r *InferenceServiceReconciler) getDraftModelForInferenceService(
 }
 
 // resolveExtraModels runs the gates between spec.modelRef and the workload for
-// what else the pod serves: the draft weights, then a radiance service's
-// config. A non-nil result stops the pass with it (and err).
-func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService, modelReady bool) (*inferencev1alpha1.Model, *ctrl.Result, error) {
+// what else the pod serves: the draft weights, then a radiance service's config
+// and its additional Models. A non-nil result stops the pass with it (and err).
+func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService, modelReady bool) (*inferencev1alpha1.Model, []*inferencev1alpha1.Model, *ctrl.Result, error) {
 	draftModel, draftReady, draftResult, err := r.getDraftModelForInferenceService(ctx, isvc)
 	if err != nil {
-		return nil, &ctrl.Result{}, err
+		return nil, nil, &ctrl.Result{}, err
 	}
 	if !draftReady {
-		return nil, draftResult, nil
+		return nil, nil, draftResult, nil
 	}
 
 	// A radiance config is parsed by this operator and by Radiance, so one
@@ -578,11 +578,56 @@ func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isv
 	if isvc.Spec.Runtime == RuntimeRadiance {
 		if err := validateRadianceConfig(isvc); err != nil {
 			res, updateErr := r.refuseInvalidRadianceConfig(ctx, isvc, modelReady, 0, err)
-			return nil, &res, updateErr
+			return nil, nil, &res, updateErr
 		}
 	}
 	clearRadianceRefusal(isvc)
-	return draftModel, nil, nil
+	additional, result, err := r.getRadianceAdditionalModels(ctx, isvc)
+	if result != nil {
+		return nil, nil, result, err
+	}
+	return draftModel, additional, nil, nil
+}
+
+// getRadianceAdditionalModels resolves spec.radianceConfig.additionalModels in
+// spec order, in the service's namespace, the way
+// getDraftModelForInferenceService resolves the draft, and fails closed the
+// same way: a Model that is missing or not Ready holds the pass rather than
+// serve without it. So does a Model staged from its own prefetch whose entry is
+// not Succeeded and current (prefetchEntryCurrent): its pod mounts the claim
+// with no downloader, so rolling it before the files land would only fail the
+// pod's verify step. A non-nil result stops the pass with it (and err).
+func (r *InferenceServiceReconciler) getRadianceAdditionalModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService) ([]*inferencev1alpha1.Model, *ctrl.Result, error) {
+	if isvc.Spec.Runtime != RuntimeRadiance || isvc.Spec.RadianceConfig == nil {
+		return nil, nil, nil
+	}
+	log := logf.FromContext(ctx)
+	hold := func(phase, msg string) ([]*inferencev1alpha1.Model, *ctrl.Result, error) {
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, phase, false, 0, isvc.Status.Replicas, 0, "", msg, nil)
+		return nil, &res, err
+	}
+	models := make([]*inferencev1alpha1.Model, 0, len(isvc.Spec.RadianceConfig.AdditionalModels))
+	for _, am := range isvc.Spec.RadianceConfig.AdditionalModels {
+		field := fmt.Sprintf("spec.radianceConfig.additionalModels[%s].modelRef", am.Name)
+		m := &inferencev1alpha1.Model{}
+		if err := r.Get(ctx, types.NamespacedName{Name: am.ModelRef, Namespace: isvc.Namespace}, m); err != nil {
+			if apierrors.IsNotFound(err) {
+				log.Info("Referenced additional Model not found", "model", am.ModelRef, "field", field)
+				return hold(PhaseFailed, fmt.Sprintf("Additional model %q not found (%s)", am.ModelRef, field))
+			}
+			return nil, &ctrl.Result{}, fmt.Errorf("get additional Model %q: %w", am.ModelRef, err)
+		}
+		if m.Status.Phase != PhaseReady {
+			log.Info("Additional Model not ready yet", "model", m.Name, "phase", m.Status.Phase)
+			return hold("Pending", fmt.Sprintf("Waiting for additional model %q to be Ready (%s)", m.Name, field))
+		}
+		if claim := modelCacheClaimName(m); prefetchEligible(m) && claim != "" && !prefetchEntryCurrent(m, findPrefetchStatus(m, claim)) {
+			log.Info("Additional Model's prefetch has not landed yet", "model", m.Name, "claim", claim)
+			return hold("Pending", fmt.Sprintf("Waiting for additional model %q to be prefetched into cache claim %q (%s)", m.Name, claim, field))
+		}
+		models = append(models, m)
+	}
+	return models, nil, nil
 }
 
 // reconcileMetal serves a Metal InferenceService. There is no inference
@@ -1193,7 +1238,7 @@ func (r *InferenceServiceReconciler) gcRadianceConfigMaps(ctx context.Context, i
 // threshold; splitting it further would fragment one linear reconcile step.
 //
 //nolint:gocyclo
-func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, model *inferencev1alpha1.Model, draftModel *inferencev1alpha1.Model, desiredReplicas int32, modelReady bool, isMetal bool, runtimeCache runtimeCachePlan) (*appsv1.Deployment, replicaCounts, *metalSnapshot, *ctrl.Result, error) {
+func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, model *inferencev1alpha1.Model, draftModel *inferencev1alpha1.Model, additionalModels []*inferencev1alpha1.Model, desiredReplicas int32, modelReady bool, isMetal bool, runtimeCache runtimeCachePlan) (*appsv1.Deployment, replicaCounts, *metalSnapshot, *ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
 	// A previous pass may have reported a Deployment name-taken refusal.
@@ -1288,7 +1333,7 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonHubOfflineRuntimeDownload, "Reconcile",
 			"%s", hubOfflineRuntimeDownloadMessage(isvc, model))
 	}
-	deployment, radianceConfig, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, desiredReplicas,
+	deployment, radianceConfig, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, additionalModels, desiredReplicas,
 		hfEndpoint, hfEndpointFromSecret(ctx, r.Client, draftModel), runtimeCache)
 	if err != nil {
 		result, updateErr := r.refuseInvalidRadianceConfig(ctx, isvc, modelReady, desiredReplicas, err)
@@ -2168,6 +2213,7 @@ func (r *InferenceServiceReconciler) reconcileWorkload(
 	isvc *inferencev1alpha1.InferenceService,
 	cache effectiveModelCache,
 	model, draftModel *inferencev1alpha1.Model,
+	additionalModels []*inferencev1alpha1.Model,
 	desiredReplicas int32,
 	modelReady, isMetal bool,
 	runtimeCache runtimeCachePlan,
@@ -2202,7 +2248,7 @@ func (r *InferenceServiceReconciler) reconcileWorkload(
 		// so the ready member count stands in for both.
 		return nil, replicaCounts{Ready: readyReplicas, Observed: readyReplicas}, nil, result, err
 	}
-	return r.reconcileDeployment(ctx, isvc, cache, model, draftModel, desiredReplicas, modelReady, isMetal, runtimeCache)
+	return r.reconcileDeployment(ctx, isvc, cache, model, draftModel, additionalModels, desiredReplicas, modelReady, isMetal, runtimeCache)
 }
 
 func (r *InferenceServiceReconciler) findInferenceServiceForPod(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -2242,8 +2288,12 @@ func (r *InferenceServiceReconciler) findInferenceServicesForModel(ctx context.C
 		// getDraftModelForInferenceService fails closed, so a service whose
 		// draft is still downloading is Pending until something enqueues it.
 		// Without this arm nothing does, and the ~10h default resync is the
-		// only thing that eventually would (#1528).
-		if isvc.Spec.ModelRef == model.Name || draftModelRefFor(&isvc) == model.Name {
+		// only thing that eventually would (#1528). A radiance service's
+		// additional Models fail closed the same way
+		// (getRadianceAdditionalModels), including on a prefetch that has
+		// not landed, which only a Model status update reports.
+		if isvc.Spec.ModelRef == model.Name || draftModelRefFor(&isvc) == model.Name ||
+			containsString(radianceAdditionalModelRefs(&isvc), model.Name) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Name:      isvc.Name,

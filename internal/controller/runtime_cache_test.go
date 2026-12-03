@@ -1019,7 +1019,7 @@ func assertRuntimeCacheDeclinesReadOnlyClaim(t *testing.T) {
 	if !strings.Contains(plan.message, "ReadOnlyMany") {
 		t.Errorf("message %q does not name the claim's access mode", plan.message)
 	}
-	dep, _, err := r.constructDeploymentForCache(isvc, m, cache, nil, 1, "", "", plan)
+	dep, _, err := r.constructDeploymentForCache(isvc, m, cache, nil, nil, 1, "", "", plan)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -1034,7 +1034,7 @@ func assertRuntimeCacheDeclinesReadOnlyClaim(t *testing.T) {
 	if !plan.applied() {
 		t.Fatalf("plan applied = false (reason %q) on a writable claim", plan.reason)
 	}
-	if dep, _, err = r.constructDeploymentForCache(isvc, m, cache, nil, 1, "", "", plan); err != nil {
+	if dep, _, err = r.constructDeploymentForCache(isvc, m, cache, nil, nil, 1, "", "", plan); err != nil {
 		t.Fatalf("render: %v", err)
 	}
 	pod = dep.Spec.Template.Spec

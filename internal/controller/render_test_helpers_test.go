@@ -41,7 +41,7 @@ func (r *InferenceServiceReconciler) deploymentFor(
 	hfEndpoint string,
 	draftHFEndpoint string,
 ) *appsv1.Deployment {
-	dep, _, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, replicas, hfEndpoint, draftHFEndpoint,
+	dep, _, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, nil, replicas, hfEndpoint, draftHFEndpoint,
 		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
 	if err != nil {
 		// Only a radiance config that does not render fails here, and no

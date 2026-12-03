@@ -503,8 +503,9 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	}
 	pinned.Spec.VLLMConfig.TensorParallelSize = &tp
 	pinned.Spec.VLLMConfig.PipelineParallelSize = &pp
-	// The radiance config bytes are always nil here: only vllm runs multiNode.
-	dep, _, err := r.constructDeploymentForCache(pinned, model, cache, draftModel, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
+	// No additional Models and no radiance config here: only vllm runs
+	// multiNode.
+	dep, _, err := r.constructDeploymentForCache(pinned, model, cache, draftModel, nil, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
 	if err != nil {
 		return nil, "", err
 	}
@@ -518,7 +519,7 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	// blank status so only spec (service, model, image) feeds it.
 	statusless := pinned.DeepCopy()
 	statusless.Status = inferencev1alpha1.InferenceServiceStatus{}
-	hashDep, _, err := r.constructDeploymentForCache(statusless, model, cache, draftModel, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
+	hashDep, _, err := r.constructDeploymentForCache(statusless, model, cache, draftModel, nil, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
 	if err != nil {
 		return nil, "", err
 	}

@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -385,6 +386,175 @@ func TestRadianceRolloutGateKeepsTheOldConfigMap(t *testing.T) {
 	}
 	if len(f.configMaps(t)) != 2 {
 		t.Errorf("found %d radiance ConfigMaps, want 2: the new config is created on the held pass", len(f.configMaps(t)))
+	}
+}
+
+// setPrefetchEntry records the Model's prefetch into claim the way the Model
+// controller does, with the phase given.
+func setPrefetchEntry(t *testing.T, c client.Client, key types.NamespacedName, claim, phase string) {
+	t.Helper()
+	ctx := context.Background()
+	model := &inferencev1alpha1.Model{}
+	if err := c.Get(ctx, key, model); err != nil {
+		t.Fatalf("get model: %v", err)
+	}
+	model.Status.Prefetch = []inferencev1alpha1.PrefetchStatus{{
+		ClaimName:          claim,
+		Own:                true,
+		Phase:              phase,
+		ObservedGeneration: model.Generation,
+		CacheKey:           effectiveModelCacheKey(model),
+		Files:              model.Spec.Files,
+		JobName:            key.Name + "-prefetch",
+	}}
+	if err := c.Status().Update(ctx, model); err != nil {
+		t.Fatalf("record prefetch entry: %v", err)
+	}
+}
+
+func downloaderCount(spec *corev1.PodSpec) int {
+	n := 0
+	for _, c := range spec.InitContainers {
+		if strings.HasSuffix(c.Name, "model-downloader") {
+			n++
+		}
+	}
+	return n
+}
+
+// Case 4: an additional Model prefetched into its own claim is mounted
+// read-only from that claim with no downloader, and its models: entry points
+// into that mount. Until its prefetch has landed the roll is held: the live
+// template gains neither the claim nor a downloader.
+func TestRadianceAdditionalModelFromItsOwnPrefetchedClaim(t *testing.T) {
+	f := newRadianceFixture(t, "radiance-extra", nil)
+	f.reconcile(t)
+	before := f.deployment(t).Spec.Template
+
+	claim := "radiance-extra-second-claim"
+	if err := f.c.Create(f.ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claim, Namespace: f.key.Namespace},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("1Gi"),
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("create claim: %v", err)
+	}
+	second := readyRadianceModel(t, f.c, "radiance-extra-second", func(m *inferencev1alpha1.Model) {
+		m.Spec.Prefetch = true
+		m.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{ClaimName: claim}
+	})
+	setPrefetchEntry(t, f.c, client.ObjectKeyFromObject(second), claim, inferencev1alpha1.PrefetchPhaseRunning)
+	f.update(t, func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.RadianceConfig.AdditionalModels = []inferencev1alpha1.RadianceModel{{Name: "second", ModelRef: second.Name}}
+	})
+
+	f.reconcile(t)
+
+	isvc := f.isvc(t)
+	cond := meta.FindStatusCondition(isvc.Status.Conditions, "Progressing")
+	if isvc.Status.Phase != "Pending" || cond == nil || !strings.Contains(cond.Message, "prefetched into cache claim") {
+		t.Errorf("phase = %q, Progressing = %+v; want Pending waiting for the prefetch", isvc.Status.Phase, cond)
+	}
+	if after := f.deployment(t).Spec.Template; !equalTemplates(before, after) {
+		t.Errorf("the template changed while the additional Model's prefetch was running: volumes %+v, init containers %v",
+			after.Spec.Volumes, initContainerNames(&after.Spec))
+	}
+
+	setPrefetchEntry(t, f.c, client.ObjectKeyFromObject(second), claim, inferencev1alpha1.PrefetchPhaseSucceeded)
+	f.reconcile(t)
+
+	spec := f.deployment(t).Spec.Template.Spec
+	var volume string
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == claim {
+			volume = v.Name
+			if !v.PersistentVolumeClaim.ReadOnly {
+				t.Errorf("claim %s is mounted read-write", claim)
+			}
+		}
+	}
+	if volume == "" {
+		t.Fatalf("no volume for claim %s; volumes %+v", claim, spec.Volumes)
+	}
+	var mountPath string
+	for _, m := range spec.Containers[0].VolumeMounts {
+		if m.Name == volume {
+			mountPath = m.MountPath
+			if !m.ReadOnly {
+				t.Errorf("mount of %s is read-write", volume)
+			}
+		}
+	}
+	if mountPath == "" {
+		t.Fatalf("the serving container does not mount volume %s", volume)
+	}
+	if n := downloaderCount(&spec); n != 1 {
+		t.Errorf("found %d downloader init containers %v, want only the primary's", n, initContainerNames(&spec))
+	}
+
+	cms := f.configMaps(t)
+	var current corev1.ConfigMap
+	for _, cm := range cms {
+		if cm.Name == mountedConfigMap(t, f.deployment(t)) {
+			current = cm
+		}
+	}
+	if current.Name == "" {
+		t.Fatalf("the ConfigMap the template names is missing")
+	}
+	got := modelEntryPath(t, parseRenderedConfig(t, current), "second")
+	if !strings.HasPrefix(got, mountPath+"/") || !strings.HasSuffix(got, "/radiance-extra-second.rad") {
+		t.Errorf("models.second.model = %q, want the .rad file under the claim's mount %s", got, mountPath)
+	}
+}
+
+// Case 5: an additional Model that does not exist holds the service; the
+// Model watch maps the Model back to it once it appears, and a Ready Model
+// lets the Deployment through.
+func TestRadianceMissingAdditionalModelHoldsUntilItIsReady(t *testing.T) {
+	f := newRadianceFixture(t, "radiance-missing", func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.RadianceConfig.AdditionalModels = []inferencev1alpha1.RadianceModel{{Name: "later", ModelRef: "radiance-missing-later"}}
+	})
+	f.reconcile(t)
+
+	if err := f.c.Get(f.ctx, f.key, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Deployment exists while an additional Model is missing (get err = %v)", err)
+	}
+	isvc := f.isvc(t)
+	cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionDegraded)
+	want := `Additional model "radiance-missing-later" not found (spec.radianceConfig.additionalModels[later].modelRef)`
+	if isvc.Status.Phase != PhaseFailed || cond == nil || cond.Message != want {
+		t.Errorf("phase = %q, Degraded = %+v; want Failed with %q", isvc.Status.Phase, cond, want)
+	}
+
+	later := &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "radiance-missing-later", Namespace: f.key.Namespace},
+		Spec: inferencev1alpha1.ModelSpec{
+			Source: "hf://example/radiance-missing-later", Files: []string{"radiance-missing-later.rad"}, Format: "custom",
+			Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "cpu"},
+		},
+	}
+	if err := f.c.Create(f.ctx, later); err != nil {
+		t.Fatalf("create model: %v", err)
+	}
+	if reqs := f.r.findInferenceServicesForModel(f.ctx, later); !slices.Contains(reqs, reconcile.Request{NamespacedName: f.key}) {
+		t.Fatalf("the Model watch maps %s to %v, want it to enqueue %s", later.Name, reqs, f.key)
+	}
+
+	later.Status.Phase = PhaseReady
+	later.Status.CacheKey = "key-radiance-missing-later"
+	if err := f.c.Status().Update(f.ctx, later); err != nil {
+		t.Fatalf("mark model ready: %v", err)
+	}
+	f.reconcile(t)
+
+	spec := f.deployment(t).Spec.Template.Spec
+	if n := downloaderCount(&spec); n != 2 {
+		t.Errorf("found %d downloader init containers %v, want the primary's and the additional Model's", n, initContainerNames(&spec))
 	}
 }
 
