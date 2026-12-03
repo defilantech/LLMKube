@@ -69,9 +69,12 @@ func TestRadianceSampleRenders(t *testing.T) {
 
 	// Each served Model, keyed by the id it is served under, at the path the
 	// staged file would have; the render only places the strings.
-	served := []radianceModelPath{{Name: radianceServedID(isvc), Path: ""}}
-	refs := []string{isvc.Spec.ModelRef}
-	for _, am := range isvc.Spec.RadianceConfig.AdditionalModels {
+	additional := isvc.Spec.RadianceConfig.AdditionalModels
+	served := make([]radianceModelPath, 0, 1+len(additional))
+	served = append(served, radianceModelPath{Name: radianceServedID(isvc)})
+	refs := make([]string, 0, 1+len(additional))
+	refs = append(refs, isvc.Spec.ModelRef)
+	for _, am := range additional {
 		served = append(served, radianceModelPath{Name: am.Name})
 		refs = append(refs, am.ModelRef)
 	}
