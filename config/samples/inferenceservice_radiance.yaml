@@ -1,0 +1,114 @@
+# Radiance (codeberg.org/Perire/radiance) serving two .rad models from one pod
+# on an AMD GPU. Radiance reads one YAML file and takes no other command-line
+# options: LLMKube renders spec.radianceConfig.config, merged with the keys it
+# owns (server.port, server.host and each served entry's model path), into an
+# immutable ConfigMap and starts the container with --config pointing at it.
+# See docs/site/guides/model-matrix.md ("radiance") for the owned keys, the
+# validation rules and the security notes.
+#
+# A .rad Model is format: custom and names its file in spec.files. Without
+# spec.files a single-file Model is staged as <name>.gguf.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: inkling2-mini
+spec:
+  source: hf://StillDeadcode/inkling-2-mini-iq4r-v4@e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e
+  format: custom
+  files:
+    - inkling-2-mini-iq4r-v4.rad
+  hardware:
+    accelerator: rocm
+    gpu:
+      enabled: true
+      count: 1
+      vendor: amd
+      runtime: rocm
+      # Requests amd.com/gpu. A cluster on a generic device plugin sets the
+      # resource it advertises instead, e.g. resourceName: squat.ai/dri.
+---
+# The second model, served by the same Radiance process. prefetch: true with
+# its own claim stages the file once, before any pod needs it; the service
+# mounts that claim read-only and waits for the prefetch to succeed. The claim
+# is ReadWriteOnce, so it must be attachable on the node that serves the
+# InferenceService: pin the prefetch there with prefetchNodeSelector.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qwen38-27b-model-cache
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen38-27b
+spec:
+  source: hf://StillDeadcode/qwen3.8-27b-iqr-v4@e5f1b3ef70741d705a64a28b852acf3fcefcead7
+  format: custom
+  files:
+    - qwen3.8-27b-iq4r-s-v4.rad
+  prefetch: true
+  modelCache:
+    claimName: qwen38-27b-model-cache
+  hardware:
+    accelerator: rocm
+    gpu:
+      enabled: true
+      count: 1
+      vendor: amd
+      runtime: rocm
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: inkling2-mini
+spec:
+  # Also the primary model id: the models: key LLMKube writes the staged file
+  # into. Other public names are aliases in the config below.
+  modelRef: inkling2-mini
+  runtime: radiance
+  replicas: 1
+  radianceConfig:
+    # Radiance YAML, merged over what LLMKube generates: mappings merge key by
+    # key, anything else replaces. A change rolls the pod onto a new
+    # ConfigMap; Radiance does not reload its config.
+    config: |
+      memory:
+        gpu-headroom-mib: 2048 # VRAM left free for other workloads on the card
+      scheduler:
+        warm-up: false # load a model on its first request, not at start
+      defaults:
+        kv-cache-dtype: i8
+      models:
+        inkling2-mini:
+          aliases:
+            - inkling-2-mini
+            - default # a request without a model field gets inkling
+          max-num-seqs: 8
+        qwen-3.8:
+          max-num-seqs: 6
+    # Each entry is staged, mounted read-only, and written into the config as
+    # models.<name>.model. Radiance loads a model when a request names it.
+    additionalModels:
+      - name: qwen-3.8
+        modelRef: qwen38-27b
+  resources:
+    cpu: "2"
+    memory: 26Gi
+  # The pod keeps the RuntimeDefault seccomp profile unless this is set.
+  # Upstream reports that Docker's default profile refuses io_uring and the
+  # NUMA calls ROCm makes; containerd's RuntimeDefault is not measured. Setting
+  # podSecurityContext replaces LLMKube's whole default, so carry over what
+  # you need. Two choices:
+  # podSecurityContext:
+  #   seccompProfile:
+  #     type: Unconfined
+  # or upstream's deploy/compose/seccomp-radiance.json placed on the node:
+  # podSecurityContext:
+  #   seccompProfile:
+  #     type: Localhost
+  #     localhostProfile: seccomp-radiance.json
