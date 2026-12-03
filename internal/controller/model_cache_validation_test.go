@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -164,6 +165,37 @@ var _ = Describe("InferenceService modelCache CRD validation", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring(
 			"runtimeCache cannot be enabled when persistence is Ephemeral"))
+	})
+
+	It("admits runtimeCache with an absolute mountPath", func() {
+		isvc := newISvc("mc-valid-runtime-cache-mount-path", &inferencev1alpha1.ModelCacheSpec{
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	It("rejects a runtimeCache mountPath that is not absolute", func() {
+		isvc := newISvc("mc-invalid-runtime-cache-mount-path-relative", &inferencev1alpha1.ModelCacheSpec{
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "state"},
+		})
+		err := k8sClient.Create(ctx, isvc)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("mountPath must be an absolute path"))
+	})
+
+	It("rejects a runtimeCache mountPath that hides a mount the operator owns", func() {
+		// /models is the read-only weights mount and /dev/shm the operator's
+		// shared-memory mount; the per-service cache directory cannot land on
+		// either, nor anywhere under /models.
+		for i, mountPath := range []string{"/models", "/models/cache", "/dev/shm", "/"} {
+			isvc := newISvc(fmt.Sprintf("mc-invalid-runtime-cache-mount-path-%d", i), &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: mountPath},
+			})
+			err := k8sClient.Create(ctx, isvc)
+			Expect(err).To(HaveOccurred(), "mountPath %q must be refused", mountPath)
+			Expect(err.Error()).To(ContainSubstring("mountPath must be an absolute path"))
+		}
 	})
 
 	It("rejects an empty runtimeCache block", func() {

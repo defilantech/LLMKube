@@ -3876,7 +3876,8 @@ spec:
 
                           The serving Pod mounts the claim's
                           _runtime-cache/<namespace>/<name> directory, read-write, at
-                          /runtime-cache, and points the runtime's caches into it with the
+                          /runtime-cache (or at mountPath when one is set), and points the
+                          runtime's caches into it with the
                           runtime's own environment variables: vLLM's VLLM_CACHE_ROOT,
                           TRITON_CACHE_DIR, TILELANG_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR and
                           FLASHINFER_WORKSPACE_BASE, or SGLang's SGLANG_CACHE_DIR. The directory
@@ -3885,11 +3886,12 @@ spec:
 
                           A spec.env entry naming one of those variables wins, and a volume in
                           extraVolumeMounts mounted exactly at one of the runtimes' default cache
-                          paths takes that cache over; a volume at /runtime-cache itself means the
+                          paths takes that cache over; a volume at the mount root itself means the
                           operator adds nothing.
 
                           Emitted only where the serving Pod mounts a writable cache claim and the
-                          runtime implements a cache (vLLM and SGLang). Everywhere else the field
+                          runtime implements a cache (vLLM and SGLang) or mountPath opts a runtime
+                          without a built-in list in. Everywhere else the field
                           is reported as ignored with a RuntimeCacheUnsupported warning event, a
                           claim with no writable access mode with a RuntimeCacheClaimReadOnly one,
                           and a prefetched service whose own podSecurityContext.fsGroup is set to a
@@ -3901,6 +3903,39 @@ spec:
                           leaves no claim to keep a cache on. The operator never deletes the
                           directory, and it counts against the claim's size alongside the weights.
                         type: boolean
+                      mountPath:
+                        description: |-
+                          MountPath is where the serving Pod mounts the per-service cache
+                          directory. It defaults to /runtime-cache (#2636).
+
+                          vLLM and SGLang do not need it: the operator knows their cache
+                          variables and points them under its own root. Set it to relocate those
+                          caches under a path of your choosing; the variables then name paths
+                          under MountPath.
+
+                          It is also how a runtime with no built-in list of cache variables opts
+                          in — a generic image keeping its home directory on the claim, a KV
+                          cache save path, a disk conversation cache. The operator then mounts
+                          and creates the directory but injects no variables, because it cannot
+                          know which ones the image reads: point the runtime at MountPath with
+                          spec.env or the image's own configuration. Without a mountPath such a
+                          runtime is still declined with a RuntimeCacheUnsupported warning event.
+
+                          The path must be absolute, and it must not be /, /dev/shm, /models or
+                          under /models: the first would hide the Pod filesystem, the second is
+                          the operator's shared-memory mount, and /models is the read-only
+                          weights mount. As with the default, the directory stays per service,
+                          and a volume in extraVolumeMounts mounted exactly at MountPath takes
+                          the feature over.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: 'mountPath must be an absolute path other than
+                            /, /dev/shm, /models and anything under /models: the first
+                            would hide the Pod filesystem, /dev/shm is the operator''s
+                            shared-memory mount, and /models is the read-only weights
+                            mount'
+                          rule: self.startsWith('/') && self != '/' && self != '/dev/shm'
+                            && self != '/models' && !self.startsWith('/models/')
                     required:
                     - enabled
                     type: object

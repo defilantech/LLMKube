@@ -148,6 +148,60 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			wantReason:  ReasonRuntimeCacheUnsupported,
 		},
 		{
+			// A runtime with no built-in list opts in with mountPath
+			// (#2636): the mount is the whole feature, the user points the
+			// runtime at it.
+			name:    "llamacpp opts in with a mountPath",
+			runtime: "llamacpp",
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			wantApplied: true,
+		},
+		{
+			name:    "generic opts in with a mountPath",
+			runtime: "generic",
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				stage := true
+				s.Spec.StageModel = &stage
+			},
+			wantApplied: true,
+		},
+		{
+			name:    "a vllm service may relocate its caches with a mountPath",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			wantApplied: true,
+		},
+		{
+			// The CRD schema rejects this too; the plan guards a direct write
+			// to a cluster still running the previous schema.
+			name:    "a relative mountPath is declined",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "state"},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+		},
+		{
+			name:    "the user already mounts the mountPath",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.ExtraVolumeMounts = []corev1.VolumeMount{{Name: "user-state", MountPath: "/state"}}
+			},
+			wantApplied: false,
+			wantReason:  "",
+		},
+		{
 			name:    "a metal model runs no serving container",
 			runtime: RuntimeVLLM,
 			cache:   enabled(),
@@ -403,10 +457,10 @@ func TestRuntimeCacheMountNeverSharesAPath(t *testing.T) {
 	b := &inferencev1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns1"}}
 	c := &inferencev1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns2"}}
 
-	mountA := runtimeCacheMount(a, "model-cache")
-	mountB := runtimeCacheMount(b, "model-cache")
-	mountC := runtimeCacheMount(c, "model-cache")
-	envA := runtimeCacheEnvVars((&VLLMBackend{}).RuntimeCacheDirs())
+	mountA := runtimeCacheMount(a, "model-cache", runtimeCacheMountPath)
+	mountB := runtimeCacheMount(b, "model-cache", runtimeCacheMountPath)
+	mountC := runtimeCacheMount(c, "model-cache", runtimeCacheMountPath)
+	envA := runtimeCacheEnvVars(runtimeCacheMountPath, (&VLLMBackend{}).RuntimeCacheDirs())
 	if mountA == nil || mountB == nil || mountC == nil {
 		t.Fatal("runtimeCacheMount returned no mount")
 	}
@@ -499,6 +553,9 @@ func TestConstructDeployment_RuntimeCache(t *testing.T) {
 	t.Run("user env wins", assertRuntimeCacheUserEnvWins)
 	t.Run("user mount at vllm's default path wins for that cache only", assertRuntimeCacheUserMountAtDefaultPath)
 	t.Run("user mount at the operator's path wins", assertRuntimeCacheUserMountAtOperatorPath)
+	t.Run("mountPath relocates the mount and the env", assertRuntimeCacheMountPathVLLM)
+	t.Run("mountPath on a runtime without a built-in list mounts the directory with no env", assertRuntimeCacheMountPathUnknownRuntime)
+	t.Run("user mount at the mountPath wins", assertRuntimeCacheUserMountAtMountPath)
 	t.Run("a prefetched cache is writable while /models stays read-only", assertRuntimeCachePrefetchedWritable)
 	t.Run("a prefetched service with another fsGroup is declined", assertRuntimeCacheDeclinesPrefetchedFSGroupMismatch)
 	t.Run("a prefetched service whose own mounts take every cache over is not declined", assertRuntimeCacheTakenOverPrefetchedCachesNotDeclined)
@@ -679,6 +736,110 @@ func assertRuntimeCacheUserMountAtOperatorPath(t *testing.T) {
 		if got := lastEnvValue(pod.Containers[0].Env, name); got != "" {
 			t.Errorf("env %s = %q, want none when the user owns the path", name, got)
 		}
+	}
+	if prepInitContainer(pod) != nil {
+		t.Error("got a runtime-cache-prep container although the user owns the path")
+	}
+}
+
+// assertRuntimeCacheMountPathVLLM checks #2636: with mountPath set the per-use
+// directory lands where the user said, and every variable names a path under
+// it. The prep still mounts the claim whole at its own root.
+func assertRuntimeCacheMountPathVLLM(t *testing.T) {
+	t.Helper()
+	isvc := runtimeCacheTestService(RuntimeVLLM, &inferencev1alpha1.ModelCacheSpec{
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+	}, nil)
+	pod := renderRuntimeCachePod(isvc, runtimeCacheTestModel(nil))
+	mount := singleMountAt(t, pod.Containers[0].VolumeMounts, "/state")
+	if mount.Name != "model-cache" || mount.SubPath != "_runtime-cache/default/svc" || mount.ReadOnly {
+		t.Fatalf("mount = %+v, want the writable cache claim at the per-service subPath", mount)
+	}
+	for name, want := range runtimeCacheVLLMEnv {
+		wantAt := "/state" + strings.TrimPrefix(want, runtimeCacheMountPath)
+		if got := lastEnvValue(pod.Containers[0].Env, name); got != wantAt {
+			t.Errorf("env %s = %q, want %q", name, got, wantAt)
+		}
+	}
+	prep := prepInitContainer(pod)
+	if prep == nil {
+		t.Fatal("no runtime-cache-prep init container")
+	}
+	cmd := strings.Join(prep.Command, " ")
+	for _, want := range []string{
+		"mkdir -p /runtime-cache/_runtime-cache/default/svc",
+		"/runtime-cache/_runtime-cache/default/svc/vllm",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("prep command %q is missing %q", cmd, want)
+		}
+	}
+}
+
+// assertRuntimeCacheMountPathUnknownRuntime checks the #2636 opt-in: a runtime
+// with no built-in list gets the mount, the subPath isolation and the prep, but
+// no variables — the user points the image at the directory themselves.
+func assertRuntimeCacheMountPathUnknownRuntime(t *testing.T) {
+	t.Helper()
+	stage := true
+	isvc := runtimeCacheTestService("generic", &inferencev1alpha1.ModelCacheSpec{
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/data"},
+	}, func(s *inferencev1alpha1.InferenceServiceSpec) {
+		s.StageModel = &stage
+		s.Env = []corev1.EnvVar{{Name: "HOME", Value: "/data"}}
+	})
+	pod := renderRuntimeCachePod(isvc, runtimeCacheTestModel(nil))
+	mount := singleMountAt(t, pod.Containers[0].VolumeMounts, "/data")
+	if mount.Name != "model-cache" || mount.SubPath != "_runtime-cache/default/svc" || mount.ReadOnly {
+		t.Fatalf("mount = %+v, want the writable cache claim at the per-service subPath", mount)
+	}
+	if got := singleMountAt(t, pod.Containers[0].VolumeMounts, DefaultModelCachePath); !got.ReadOnly {
+		t.Error("/models mount is writable")
+	}
+	for _, name := range []string{
+		"VLLM_CACHE_ROOT", "TRITON_CACHE_DIR", "TILELANG_CACHE_DIR",
+		"TORCHINDUCTOR_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE", "SGLANG_CACHE_DIR",
+	} {
+		if got := lastEnvValue(pod.Containers[0].Env, name); got != "" {
+			t.Errorf("env %s = %q, want none for a runtime with no built-in list", name, got)
+		}
+	}
+	if got := lastEnvValue(pod.Containers[0].Env, "HOME"); got != "/data" {
+		t.Errorf("HOME = %q, want the user's value to survive", got)
+	}
+	prep := prepInitContainer(pod)
+	if prep == nil {
+		t.Fatal("no runtime-cache-prep init container")
+	}
+	cmd := strings.Join(prep.Command, " ")
+	if !strings.Contains(cmd, "mkdir -p /runtime-cache/_runtime-cache/default/svc") {
+		t.Errorf("prep command %q does not create the per-service directory", cmd)
+	}
+	if strings.Contains(cmd, "/vllm") {
+		t.Errorf("prep command %q creates built-in cache directories for a runtime that has none", cmd)
+	}
+}
+
+// assertRuntimeCacheUserMountAtMountPath checks a volume the user mounts exactly
+// at their own mountPath takes the feature over, as with the default root.
+func assertRuntimeCacheUserMountAtMountPath(t *testing.T) {
+	t.Helper()
+	isvc := runtimeCacheTestService("llamacpp", &inferencev1alpha1.ModelCacheSpec{
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+	}, func(s *inferencev1alpha1.InferenceServiceSpec) {
+		s.ExtraVolumes = []corev1.Volume{{Name: "user-state", VolumeSource: corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		s.ExtraVolumeMounts = []corev1.VolumeMount{{Name: "user-state", MountPath: "/state"}}
+	})
+	pod := renderRuntimeCachePod(isvc, runtimeCacheTestModel(nil))
+	var atPath []corev1.VolumeMount
+	for _, m := range pod.Containers[0].VolumeMounts {
+		if m.MountPath == "/state" {
+			atPath = append(atPath, m)
+		}
+	}
+	if len(atPath) != 1 || atPath[0].Name != "user-state" {
+		t.Fatalf("mounts at /state = %+v, want exactly the user's", atPath)
 	}
 	if prepInitContainer(pod) != nil {
 		t.Error("got a runtime-cache-prep container although the user owns the path")

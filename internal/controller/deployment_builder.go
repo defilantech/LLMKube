@@ -621,16 +621,17 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	}
 
 	// spec.modelCache.runtimeCache (#2117): one extra mount of the cache
-	// volume at the operator's own path, plus the env that points the
-	// runtime's caches there. Nothing is added when the decision declines the
+	// volume at the plan's root (the operator's own path, or the user's
+	// mountPath, #2636), plus the env that points the runtime's caches
+	// there. Nothing is added when the decision declines the
 	// request or the pod mounts no cache claim.
 	var runtimeCacheEnv []corev1.EnvVar
 	var runtimeCachePrep *corev1.Container
 	runtimeCacheApplied := false
 	if decision.applied() {
 		if volume := modelCacheVolumeFor(storageConfig, cache, r.ModelCacheMode); volume != "" {
-			container.VolumeMounts = append(container.VolumeMounts, *runtimeCacheMount(isvc, volume))
-			runtimeCacheEnv = runtimeCacheEnvVars(decision.dirs)
+			container.VolumeMounts = append(container.VolumeMounts, *runtimeCacheMount(isvc, volume, decision.root))
+			runtimeCacheEnv = runtimeCacheEnvVars(decision.root, decision.dirs)
 			runtimeCacheApplied = true
 			prep := runtimeCachePrepInitContainer(r.InitContainerImage, runtimeCacheClaimDir(isvc), volume,
 				decision.dirs, resolvedCacheFSGroup(isvc, r.DefaultFSGroup), downloaderUID(isvc, resolveInitContainerUser(r.InitContainerUser)))

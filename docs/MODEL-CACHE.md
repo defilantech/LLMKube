@@ -963,15 +963,44 @@ spec:
       enabled: true
 ```
 
+A runtime with no built-in list of cache variables — `generic`, a custom
+image — opts in with `mountPath` (#2636), the path its image already keeps
+state at, or one it is configured to use. The operator mounts the per-service
+directory there and creates it, but injects no variables, because it cannot
+know which ones the image reads: point the runtime at the path with `spec.env`
+or the image's own configuration.
+
+```yaml
+spec:
+  runtime: generic
+  stageModel: true
+  env:
+    - name: HOME
+      value: /state
+  modelCache:
+    runtimeCache:
+      enabled: true
+      mountPath: /state
+```
+
+`mountPath` must be absolute, defaults to `/runtime-cache`, and may not be
+`/`, `/dev/shm`, `/models` or anything under `/models`. vLLM and SGLang may
+set it too; their variables then name paths under it.
+
 - Where the runtime cache is applied, the pod mounts
   `_runtime-cache/<namespace>/<name>` from the cache claim, read-write, at
-  `/runtime-cache`, beside the read-only `/models` mount. The directory is per
+  `/runtime-cache` (or at `mountPath`), beside the read-only `/models` mount.
+  The directory is per
   InferenceService and is never shared, because the caches hold compiled
   objects the runtime loads. It counts against the claim's size alongside the
   weights; the operator never deletes it, `llmkube cache clear` leaves it
   alone, reporting it as not a cache key directory, and `llmkube cache list`
   does not list it as an entry.
 - The caches are relocated with the runtime's own environment variables.
+  With a `mountPath`, every path below is relative to it instead of to
+  `/runtime-cache`. A runtime that opted in with `mountPath` gets no variables
+  at all: the mount is the whole feature, and the user points the runtime at
+  it.
   vLLM: `VLLM_CACHE_ROOT` (`/runtime-cache/vllm`), `TRITON_CACHE_DIR`
   (`/runtime-cache/triton`), `TILELANG_CACHE_DIR` (`/runtime-cache/tilelang`),
   `TORCHINDUCTOR_CACHE_DIR` (`/runtime-cache/torchinductor`) and
@@ -999,13 +1028,14 @@ spec:
   (`/root/.cache/vllm`, `/root/.triton/cache`, `/root/.tilelang/cache`,
   `/tmp/torchinductor_root`, `/root/.cache/flashinfer`, `/root/.cache/sglang`)
   takes that one cache over and leaves the others relocated; one at
-  `/runtime-cache` itself means the operator adds nothing at all. A mount
+  `/runtime-cache` itself (or at your `mountPath`) means the operator adds nothing at all. A mount
   above one of them, such as an emptyDir at `/tmp` or at `/root/.cache`, does
   not take that cache over.
-- The field applies to vLLM and SGLang only, and only where the pod mounts a
+- The field applies to vLLM and SGLang, and to any other runtime that opts in
+  with a `mountPath`, and only where the pod mounts a
   writable cache claim. Everywhere else it raises a `RuntimeCacheUnsupported`
-  warning event: a runtime with no persistent compile cache (llama.cpp and TGI
-  need none), a Metal Model, a pre-staged `pvc://` or `oci://` source,
+  warning event: a runtime with no persistent compile cache and no `mountPath`
+  (llama.cpp and TGI need none), a Metal Model, a pre-staged `pvc://` or `oci://` source,
   `spec.skipModelInit`, caching disabled on the operator, or `persistence:
   Ephemeral`. A claim that offers no writable access mode (only `ReadOnlyMany`)
   is declined with `RuntimeCacheClaimReadOnly`, and a prefetched service whose
