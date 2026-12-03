@@ -404,10 +404,18 @@ spec:
     additionalModels:
       - name: qwen-3.8       # the model id requests use
         modelRef: qwen38-27b
+      - name: qwen-3.8-pro   # a second file of the same Model
+        modelRef: qwen38-27b
+        file: qwen3.8-27b-iq5r-v4.rad
 ```
 
 Each Model is staged into the pod, mounted read-only, and written into the
-config as `models.<name>.model`. How a Model is staged follows from its own
+config as `models.<name>.model`. For a Model that stages several files
+(`spec.files`), `file` picks one by its staged name and
+`spec.radianceConfig.modelFile` does the same for `spec.modelRef`; without
+them the Model's primary file is served. Entries that name the same Model
+share one staging. A name the Model does not stage holds the service with
+`InvalidRadianceConfig`, naming the files it does stage. How a Model is staged follows from its own
 spec:
 
 - `spec.prefetch: true` with `spec.modelCache.claimName`: the pod mounts that

@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -646,5 +647,50 @@ func TestRadianceConfigMapsAreCollectedAfterARuntimeSwitch(t *testing.T) {
 	f.reconcile(t)
 	if cms := f.configMaps(t); len(cms) != 0 {
 		t.Errorf("found %d radiance ConfigMaps after the roll to llamacpp completed, want 0", len(cms))
+	}
+}
+
+// Two entries naming one multi-file Model serve two of its files from a single
+// staging, and a file the Model does not stage holds the service.
+func TestRadianceServesTwoFilesOfOneModel(t *testing.T) {
+	f := newRadianceFixture(t, "radiance-files", nil)
+	qwen := readyRadianceModel(t, f.c, "radiance-files-qwen", func(m *inferencev1alpha1.Model) {
+		m.Spec.Files = []string{"qwen-iq4r.rad", "qwen-iq5r.rad"}
+	})
+	f.update(t, func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.RadianceConfig.AdditionalModels = []inferencev1alpha1.RadianceModel{
+			{Name: "qwen", ModelRef: qwen.Name},
+			{Name: "qwen-pro", ModelRef: qwen.Name, File: "qwen-iq5r.rad"},
+		}
+	})
+	f.reconcile(t)
+
+	cm := &corev1.ConfigMap{}
+	if err := f.c.Get(f.ctx, types.NamespacedName{Name: mountedConfigMap(t, f.deployment(t)), Namespace: f.key.Namespace}, cm); err != nil {
+		t.Fatalf("get mounted ConfigMap: %v", err)
+	}
+	cfg := parseRenderedConfig(t, *cm)
+	base, pro := modelEntryPath(t, cfg, "qwen"), modelEntryPath(t, cfg, "qwen-pro")
+	if path.Base(base) != "qwen-iq4r.rad" || pro != path.Join(path.Dir(base), "qwen-iq5r.rad") {
+		t.Errorf("models.qwen.model = %q, models.qwen-pro.model = %q; want the primary and the iq5r file of one staged directory", base, pro)
+	}
+	names := initContainerNames(&f.deployment(t).Spec.Template.Spec)
+	t.Logf("init containers: %q", names)
+	for _, n := range names {
+		if strings.HasPrefix(n, radianceAdditionalPrefix+"2-") {
+			t.Errorf("init container %q stages the Model a second time", n)
+		}
+	}
+
+	f.update(t, func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.RadianceConfig.AdditionalModels[1].File = "qwen-q8.rad"
+	})
+	f.reconcile(t)
+	status := f.isvc(t).Status
+	if status.SchedulingStatus != ReasonInvalidRadianceConfig ||
+		!strings.Contains(status.SchedulingMessage, "additionalModels[qwen-pro].file") ||
+		!strings.Contains(status.SchedulingMessage, "qwen-iq4r.rad, qwen-iq5r.rad") {
+		t.Errorf("schedulingStatus = %q (%q), want %s naming the entry and the files the Model stages",
+			status.SchedulingStatus, status.SchedulingMessage, ReasonInvalidRadianceConfig)
 	}
 }

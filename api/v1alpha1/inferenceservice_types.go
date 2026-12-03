@@ -2027,6 +2027,13 @@ type RadianceConfig struct {
 	// +optional
 	Config string `json:"config,omitempty"`
 
+	// ModelFile picks which file of spec.modelRef's Model is served, for a
+	// Model that stages several (spec.files): a name as staged, such as
+	// "qwen3.8-27b-iq5r-v4.rad". Empty serves the Model's primary file.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	ModelFile string `json:"modelFile,omitempty"`
+
 	// AdditionalModels are further Models this Radiance process serves
 	// beside spec.modelRef. Each Model's file is staged and mounted
 	// read-only, and LLMKube writes its path into the models: entry called
@@ -2047,9 +2054,17 @@ type RadianceModel struct {
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`
 	Name string `json:"name"`
 
-	// ModelRef names a Model in this namespace.
+	// ModelRef names a Model in this namespace. Several entries may name the
+	// same Model to serve different files of it.
 	// +kubebuilder:validation:MinLength=1
 	ModelRef string `json:"modelRef"`
+
+	// File picks which file of the Model is served, for a Model that stages
+	// several (spec.files): a name as staged. Empty serves the Model's
+	// primary file.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	File string `json:"file,omitempty"`
 }
 
 // TGIConfig holds configuration for the HuggingFace Text Generation Inference server.

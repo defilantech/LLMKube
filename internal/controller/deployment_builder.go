@@ -487,7 +487,7 @@ func (r *InferenceServiceReconciler) servingStorage(
 	return storageConfig, modelPath, draftPath, optIn
 }
 
-// radianceAdditionalStorage stages spec.radianceConfig.additionalModels in the
+// radianceStorage stages spec.radianceConfig.additionalModels in the
 // same pod as the primary Model, under the same gate as a draft model, and
 // returns the merged storage with each Model's path in the pod, in spec order
 // under its additionalModels name. additional is in spec order, one Model per
@@ -500,19 +500,33 @@ func (r *InferenceServiceReconciler) servingStorage(
 // no fallback to a download on the serving node. Any other Model is downloaded
 // into its own claim when it names one, else into the service's cache, where
 // its cache-key subdirectory keeps it apart and the merge shares the volume.
-func (r *InferenceServiceReconciler) radianceAdditionalStorage(
+//
+// It returns every models: entry LLMKube serves with its file's path, the
+// primary (spec.modelRef, staged in storageConfig) first. Entries that name
+// the same Model stage it once: the merge folds identical staging together.
+func (r *InferenceServiceReconciler) radianceStorage(
 	isvc *inferencev1alpha1.InferenceService,
 	cache effectiveModelCache,
 	storageConfig modelStorageConfig,
+	model *inferencev1alpha1.Model,
 	additional []*inferencev1alpha1.Model,
 	backend RuntimeBackend,
-) (modelStorageConfig, []radianceModelPath) {
-	if len(additional) == 0 || !operatorStagesModel(isvc, backend) {
-		return storageConfig, nil
+) (modelStorageConfig, []radianceModelPath, error) {
+	if isvc.Spec.Runtime != RuntimeRadiance || !operatorStagesModel(isvc, backend) {
+		return storageConfig, nil, nil
 	}
-	paths := make([]radianceModelPath, 0, len(additional))
+	cfg := isvc.Spec.RadianceConfig
+	if cfg == nil {
+		cfg = &inferencev1alpha1.RadianceConfig{}
+	}
+	primary, err := radianceModelFile(isvc, model, storageConfig, cfg.ModelFile)
+	if err != nil {
+		return storageConfig, nil, fmt.Errorf("spec.radianceConfig.modelFile: %w", err)
+	}
+	paths := []radianceModelPath{{Name: radianceServedID(isvc), Path: primary}}
 	opts := r.storageDownloaderOptions(false)
 	for i, m := range additional {
+		entry := cfg.AdditionalModels[i]
 		own := resolveEffectiveModelCache(nil, m)
 		var extra modelStorageConfig
 		if prefetchEligible(m) && own.claimName() != "" {
@@ -537,9 +551,31 @@ func (r *InferenceServiceReconciler) radianceAdditionalStorage(
 		n := strconv.Itoa(i + 1)
 		var placed modelStorageConfig
 		storageConfig, placed = mergeStorageConfigsAs(storageConfig, extra, radianceAdditionalPrefix+n+"-", "/"+radianceAdditionalPrefix+n)
-		paths = append(paths, radianceModelPath{Name: isvc.Spec.RadianceConfig.AdditionalModels[i].Name, Path: servedModelPath(isvc, m, placed)})
+		p, err := radianceModelFile(isvc, m, placed, entry.File)
+		if err != nil {
+			return storageConfig, nil, fmt.Errorf("spec.radianceConfig.additionalModels[%s].file: %w", entry.Name, err)
+		}
+		paths = append(paths, radianceModelPath{Name: entry.Name, Path: p})
 	}
-	return storageConfig, paths
+	return storageConfig, paths, nil
+}
+
+// radianceModelFile is the in-pod path of file, one of the names model's
+// files are staged under, in the staging sc placed it in; "" is the primary
+// file. A name the Model does not stage is an error naming those it does.
+func radianceModelFile(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, sc modelStorageConfig, file string) (string, error) {
+	def := servedModelPath(isvc, model, sc)
+	if file == "" {
+		return def, nil
+	}
+	names, _ := prefetchStagedFileNames(model)
+	switch {
+	case file == names[0]:
+		return def, nil
+	case sc.stagedDir != "" && slices.Contains(names, file):
+		return stagedCachePath(sc.stagedDir, file), nil
+	}
+	return "", fmt.Errorf("Model %s stages no file %q (it stages: %s)", model.Name, file, strings.Join(names, ", "))
 }
 
 // stagedModelEnv tells a runtime that builds no model arguments itself (spec.stageModel
@@ -633,7 +669,10 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	}
 
 	storageConfig, modelPath, draftPath, optInStaging := r.servingStorage(isvc, cache, model, draftModel, backend, hfEndpoint, draftHFEndpoint, decision.applied())
-	storageConfig, additionalPaths := r.radianceAdditionalStorage(isvc, cache, storageConfig, additional, backend)
+	storageConfig, radiancePaths, err := r.radianceStorage(isvc, cache, storageConfig, model, additional, backend)
+	if err != nil {
+		return nil, nil, err
+	}
 	args := backend.BuildArgs(isvc, model, modelPath, draftPath, port)
 
 	startupProbe, livenessProbe, readinessProbe := backend.BuildProbes(port)
@@ -890,8 +929,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 
 	applyArchAffinity(deployment, backend, isvc)
 
-	radianceConfig, err := mountRadianceConfig(deployment, isvc, port,
-		append([]radianceModelPath{{Name: radianceServedID(isvc), Path: modelPath}}, additionalPaths...))
+	radianceConfig, err := mountRadianceConfig(deployment, isvc, port, radiancePaths)
 	if err != nil {
 		return nil, nil, err
 	}
