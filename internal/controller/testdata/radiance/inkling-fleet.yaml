@@ -1,0 +1,39 @@
+server:
+  kernels: libr4d # Holds both models' kernels; a gap fails only that model's load.
+memory:
+  gpu-headroom-mib: 2048 # Leaves 2 GiB VRAM free for Jellyfin and FileFlows (DgpuVramLow watches it); the engine sizes the KV pool from the rest.
+scheduler:
+  warm-up: false # The warm-up would load qwen first and keep inkling waiting behind it.
+defaults:
+  park:
+    ram: never # The leaving model unloads, so the pod pins one model's host memory at a time.
+  max-model-len: 262144
+  kv-cache-dtype: i8 # bf16 cannot hold one 262K inkling sequence beside its experts; i8 passes the needles through the chat template.
+  reasoning-effort: medium # For requests that name no effort (the engine defaults Qwen3.8 to xhigh); inkling-2-mini-auto picks per request.
+  prefix-cache-ttl: 0 # Never expire: the 3600 s default drops idle sessions.
+  prefix-cache-mib: 16384 # Host KV tier, pinned in node RAM; there is no disk tier.
+  vision-tower-placement: ram # Tower read over the link once per image; its VRAM goes to the KV pool.
+  weight-prefetch: off # Leave room for Jellyfin and FileFlows on the shared card.
+models:
+  inkling2-mini:
+    aliases:
+      - inkling-2-mini # The ModelRouter backend's displayName.
+      - default # A request without a model field still gets inkling.
+    max-num-seqs: 8
+    num-speculative-tokens: 7 # The DFlash2 block drafter; adaptive verifies only what pays.
+    draft-window: adaptive
+    checkpoint-draft-window: true
+    flex:
+      kv:
+        min-tokens: 884736
+  qwen-3.8:
+    max-num-seqs: 6
+    override-chat-template: /chat-templates/chat_template.jinja # Sharp over the container's (extraVolumes ConfigMap).
+    chat-template-kwargs:
+      preserve_thinking: true
+    checkpoint-policy: tip-only
+    checkpoint-slots: 48
+    prefix-resume: nearest
+    flex:
+      kv:
+        min-tokens: 360448

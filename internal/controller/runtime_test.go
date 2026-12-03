@@ -207,6 +207,18 @@ func TestResolveBackend_LlamaCppRouter(t *testing.T) {
 	}
 }
 
+// An unknown runtime falls through to llama.cpp, so a missing case would
+// silently serve a .rad file with the wrong engine.
+func TestResolveBackend_Radiance(t *testing.T) {
+	isvc := &inferencev1alpha1.InferenceService{
+		Spec: inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance},
+	}
+	backend := resolveBackend(isvc)
+	if _, ok := backend.(*RadianceBackend); !ok {
+		t.Errorf("resolveBackend(radiance) = %T, want *RadianceBackend", backend)
+	}
+}
+
 func TestVLLMIdleProbe(t *testing.T) {
 	backend := &VLLMBackend{}
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -506,6 +518,7 @@ func TestIdleDetectorConformance(t *testing.T) {
 		{"tgi", &TGIBackend{}},
 		{"sglang", &SGLangBackend{}},
 		{"generic", &GenericBackend{}},
+		{"radiance", &RadianceBackend{}},
 	}
 	for _, tc := range backends {
 		t.Run(tc.name, func(t *testing.T) {
@@ -896,6 +909,9 @@ func TestBindAddressAcrossRuntimes(t *testing.T) {
 		wantValue  string
 		wantAbsent bool // when true, the flag must NOT appear (extraArgs took precedence)
 	}{
+		// radiance is absent: its bind address goes into the rendered config,
+		// not a flag (TestRenderRadianceConfig covers it).
+
 		// --- Default: bindAddress unset → "::" ---
 		{
 			name:      "llamacpp default bindAddress",
