@@ -283,7 +283,7 @@ The router doesn't enforce `modelInfo`, so keep it in step with what the backend
 
 ## Rewriting the model sent to a backend
 
-Each backend normally sends the request upstream under the identifier its engine actually serves: for vLLM and SGLang the `--served-model-name` (by default the modelRef), for oMLX the model-store directory name, for Ollama the tag it pulls, and otherwise the InferenceService name. A runtime that hosts several models in one process can serve ids none of those rules predict, and one InferenceService can be reachable under several model ids.
+Each backend normally sends the request upstream under the identifier its engine actually serves: for vLLM and SGLang the `--served-model-name` (by default the modelRef), for oMLX the model-store directory name, for Ollama the tag it pulls, for Radiance the modelRef (the primary `models:` key LLMKube writes), and otherwise the InferenceService name. A runtime that hosts several models in one process can serve ids none of those rules predict, and one InferenceService can be reachable under several model ids.
 
 `backendModelID` sets the `"model"` field the router writes before dispatching to that backend, overriding the resolved identifier:
 
@@ -633,7 +633,7 @@ spec:
 The router generates, all in its own namespace and owned by it:
 
 - one `HTTPRoute` named after the router, attached to the Gateway, with a single rule named `models` at `/` whose only backend is `AgentgatewayModel` `*`. The rule sits at `/` because agentgateway strips the rule's path prefix before it classifies the endpoint: under `/v1`, `/v1/embeddings` would parse as a chat completion;
-- one `AgentgatewayModel` per backend, named `<router>-<backend>` (cut and hashed past 63 characters), attached to that rule. Its `match.model` is the backend's `displayName`, else its `name`, so served names such as `Qwen3.5-2B` or `org/model` work. It reaches the `InferenceService`'s Service through a custom provider, and the request keeps its model name, so the served name must be one the runtime answers to: llama.cpp ignores it, and vLLM answers to its `--served-model-name` from `extraArgs`, else to `spec.modelRef`.
+- one `AgentgatewayModel` per backend, named `<router>-<backend>` (cut and hashed past 63 characters), attached to that rule. Its `match.model` is the backend's `displayName`, else its `name`, so served names such as `Qwen3.5-2B` or `org/model` work. It reaches the `InferenceService`'s Service through a custom provider, and the request keeps its model name, so the served name must be one the runtime answers to: llama.cpp ignores it, vLLM answers to its `--served-model-name` from `extraArgs`, else to `spec.modelRef`, and Radiance answers to `spec.modelRef`, each `spec.radianceConfig.additionalModels` name, and each `models:` key and alias in `spec.radianceConfig.config`. Two backends on one Radiance `InferenceService` with different served names compile to two `AgentgatewayModel`s behind the same Service.
 
 The provider and API formats come from the `InferenceService`:
 
@@ -641,6 +641,7 @@ The provider and API formats come from the `InferenceService`:
 |---|---|---|---|
 | `llamacpp` (or unset) | chat | `llamacpp` | `Completions` |
 | `vllm` | chat | `vllm` | `Completions`, `Messages`, `AnthropicTokenCount`, `Responses` |
+| `radiance` | chat (embedding and rerank are refused) | `vllm` | `Completions`, `Messages`, `AnthropicTokenCount`, `Responses` |
 | `llamacpp`, `vllm` | embedding | as above | `Embeddings` |
 | `llamacpp`, `vllm` | rerank | as above | `Rerank` |
 
@@ -652,7 +653,7 @@ The router reports `AgentGatewayReady=False` and generates nothing when:
 
 - the `AgentgatewayModel` CRD is not installed (`AgentgatewayModelCRDNotInstalled`);
 - the spec has `rules`, a `defaultRoute`, an `external` backend, `resolution: endpoint`, a backend `endpointPicker`, a served name containing `*`, or two backends serving one name (`UnsupportedInModelRouting`; the webhook rejects these at apply time). Fallback between backends and external backends need an `AgentgatewayBackend`, which this mode does not generate yet;
-- a backend's `InferenceService` runs a runtime other than `llamacpp` or `vllm`, or runs vLLM serving a name other than the backend's served name (`UnsupportedRuntimeInModelRouting`);
+- a backend's `InferenceService` runs a runtime other than `llamacpp`, `vllm` or `radiance` in chat mode, or runs vLLM or Radiance serving no model under the backend's served name (`UnsupportedRuntimeInModelRouting`);
 - a generated name is held by an object LLMKube did not create (`GeneratedResourceNameTaken`); delete or rename that object.
 
 When you replace hand-written `AgentgatewayModel`s with a router, remove the hand-written ones for the same model names on that listener, so each name has one model.

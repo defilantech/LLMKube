@@ -75,6 +75,19 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 			seedModel:  true,
 			wantServed: "Qwen3.8-27B-4bit",
 		},
+		{
+			// LLMKube writes spec.modelRef as the primary models: key.
+			name:       "radiance without an override serves its modelRef",
+			runtime:    RuntimeRadiance,
+			wantServed: "glm",
+		},
+		{
+			// An additional model is reached by naming it in backendModelID.
+			name:       "radiance override names an additional model",
+			runtime:    RuntimeRadiance,
+			backendID:  "qwen-3.8",
+			wantServed: "qwen-3.8",
+		},
 	}
 
 	for _, tc := range cases {
