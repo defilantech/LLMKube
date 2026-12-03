@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,8 +41,14 @@ func (r *InferenceServiceReconciler) deploymentFor(
 	hfEndpoint string,
 	draftHFEndpoint string,
 ) *appsv1.Deployment {
-	return r.constructDeploymentForCache(isvc, model, cache, draftModel, replicas, hfEndpoint, draftHFEndpoint,
+	dep, _, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, replicas, hfEndpoint, draftHFEndpoint,
 		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	if err != nil {
+		// Only a radiance config that does not render fails here, and no
+		// caller of this helper passes one.
+		panic(fmt.Sprintf("deploymentFor: %v", err))
+	}
+	return dep
 }
 
 // memberPodsFor is deploymentFor for the multiNode path.

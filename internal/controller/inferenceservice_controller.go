@@ -226,7 +226,7 @@ func initContainerSecurityContext(isvc *inferencev1alpha1.InferenceService) *cor
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaimtemplates,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	reconcileStart := time.Now()
@@ -269,12 +269,9 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// it later.
 	cache := resolveEffectiveModelCache(inferenceService, model)
 
-	draftModel, draftReady, draftResult, err := r.getDraftModelForInferenceService(ctx, inferenceService)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !draftReady {
-		return *draftResult, nil
+	draftModel, result, err := r.resolveExtraModels(ctx, inferenceService, modelReady)
+	if result != nil {
+		return *result, err
 	}
 
 	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r): a local model source
@@ -560,6 +557,32 @@ func (r *InferenceServiceReconciler) getDraftModelForInferenceService(
 	}
 
 	return draft, true, nil, nil
+}
+
+// resolveExtraModels runs the gates between spec.modelRef and the workload for
+// what else the pod serves: the draft weights, then a radiance service's
+// config. A non-nil result stops the pass with it (and err).
+func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService, modelReady bool) (*inferencev1alpha1.Model, *ctrl.Result, error) {
+	draftModel, draftReady, draftResult, err := r.getDraftModelForInferenceService(ctx, isvc)
+	if err != nil {
+		return nil, &ctrl.Result{}, err
+	}
+	if !draftReady {
+		return nil, draftResult, nil
+	}
+
+	// A radiance config is parsed by this operator and by Radiance, so one
+	// that fails validation never reaches a ConfigMap or the pod. The webhook
+	// rejects it at admission; this covers installs without the webhook and a
+	// service stored before a rule existed.
+	if isvc.Spec.Runtime == RuntimeRadiance {
+		if err := validateRadianceConfig(isvc); err != nil {
+			res, updateErr := r.refuseInvalidRadianceConfig(ctx, isvc, modelReady, 0, err)
+			return nil, &res, updateErr
+		}
+	}
+	clearRadianceRefusal(isvc)
+	return draftModel, nil, nil
 }
 
 // reconcileMetal serves a Metal InferenceService. There is no inference
@@ -1003,6 +1026,167 @@ func (r *InferenceServiceReconciler) refuseServiceNameTaken(ctx context.Context,
 	return &res, updateErr
 }
 
+// Scheduling-status reasons for a radiance service whose config cannot be
+// served, also the reasons of their Warning events.
+const (
+	ReasonInvalidRadianceConfig      = "InvalidRadianceConfig"
+	ReasonRadianceConfigMapNameTaken = "RadianceConfigMapNameTaken"
+)
+
+// radianceConfigMapNameTakenRequeueAfter matches the Deployment name-taken
+// cadence: Owns maps only owned ConfigMaps, so deleting the foreign one takes
+// effect on this timer.
+const radianceConfigMapNameTakenRequeueAfter = 2 * time.Minute
+
+// radianceConfigMapNameTakenError reports a ConfigMap at the rendered
+// config's name that this InferenceService does not control.
+type radianceConfigMapNameTakenError struct{ ns, name string }
+
+func (e *radianceConfigMapNameTakenError) Error() string {
+	return fmt.Sprintf("ConfigMap %s/%s already exists and is not controlled by this InferenceService; "+
+		"refusing to mount or overwrite it (LLMKube did not create it); delete or rename the object", e.ns, e.name)
+}
+
+// refuseInvalidRadianceConfig parks a radiance service whose config cannot be
+// rendered: Failed with the cause in the scheduling status and a Warning event,
+// before any ConfigMap or Deployment write. Only a spec edit fixes it, and that
+// enqueues the service, so there is no requeue.
+func (r *InferenceServiceReconciler) refuseInvalidRadianceConfig(ctx context.Context, isvc *inferencev1alpha1.InferenceService, modelReady bool, desiredReplicas int32, cause error) (ctrl.Result, error) {
+	msg := fmt.Sprintf("Invalid radianceConfig: %v", cause)
+	logf.FromContext(ctx).Info("Rejecting InferenceService with an invalid radianceConfig", "reason", cause.Error())
+	if r.Recorder != nil {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonInvalidRadianceConfig, "Reconcile", "%s", msg)
+	}
+	return r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "", msg,
+		&SchedulingInfo{Status: ReasonInvalidRadianceConfig, Message: msg})
+}
+
+// clearRadianceRefusal drops a radiance refusal this controller wrote once a
+// pass gets past it: the status writer keeps scheduling fields when a pass
+// returns none, so a fixed service would otherwise keep reporting it. The
+// ConfigMap check later in the pass sets its marker again if it still holds.
+func clearRadianceRefusal(isvc *inferencev1alpha1.InferenceService) {
+	switch isvc.Status.SchedulingStatus {
+	case ReasonInvalidRadianceConfig, ReasonRadianceConfigMapNameTaken:
+		isvc.Status.SchedulingStatus = ""
+		isvc.Status.SchedulingMessage = ""
+		isvc.Status.WaitingFor = ""
+	}
+}
+
+// ensureRadianceConfigMap creates the immutable ConfigMap the pod template
+// mounts, named by its content, if it does not exist yet. A new ConfigMap
+// changes nothing for running pods, so this is safe on a pass that holds the
+// rollout. An object at that name this service does not control is refused
+// (radianceConfigMapNameTakenError), never adopted or overwritten; one it
+// controls with other data is a hash collision and an error.
+func (r *InferenceServiceReconciler) ensureRadianceConfigMap(ctx context.Context, isvc *inferencev1alpha1.InferenceService, data []byte) error {
+	name := radianceConfigMapName(isvc, data)
+	existing := &corev1.ConfigMap{}
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: isvc.Namespace}, existing)
+	switch {
+	case err == nil:
+		if !metav1.IsControlledBy(existing, isvc) {
+			return &radianceConfigMapNameTakenError{ns: isvc.Namespace, name: name}
+		}
+		if existing.Data[radianceConfigFile] != string(data) {
+			return fmt.Errorf("ConfigMap %s/%s holds a different radiance config under the same content hash", isvc.Namespace, name)
+		}
+		return nil
+	case !apierrors.IsNotFound(err):
+		return fmt.Errorf("get radiance ConfigMap: %w", err)
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: isvc.Namespace,
+			Labels: map[string]string{
+				"app":                           isvc.Name,
+				"inference.llmkube.dev/service": isvc.Name,
+				radianceConfigLabel:             "true",
+			},
+		},
+		Immutable: ptr.To(true),
+		Data:      map[string]string{radianceConfigFile: string(data)},
+	}
+	if err := setControllerReferenceUnblocked(isvc, cm, r.Scheme); err != nil {
+		return fmt.Errorf("set owner ref on radiance ConfigMap: %w", err)
+	}
+	if err := r.Create(ctx, cm); err != nil {
+		return fmt.Errorf("create radiance ConfigMap: %w", err)
+	}
+	return nil
+}
+
+// refuseRadianceConfigMapNameTaken records the refusal: Failed, the marker on
+// the scheduling status, a Warning event, and a bounded requeue. No Deployment
+// write happens on this pass.
+func (r *InferenceServiceReconciler) refuseRadianceConfigMapNameTaken(ctx context.Context, isvc *inferencev1alpha1.InferenceService, modelReady bool, desiredReplicas int32, taken error) (*ctrl.Result, error) {
+	logf.FromContext(ctx).Info("Refusing a radiance ConfigMap this InferenceService does not control", "error", taken)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonRadianceConfigMapNameTaken, "Reconcile", "%s", taken.Error())
+	}
+	res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "", taken.Error(),
+		&SchedulingInfo{Status: ReasonRadianceConfigMapNameTaken, Message: taken.Error()})
+	res.RequeueAfter = earliestPositive(res.RequeueAfter, radianceConfigMapNameTakenRequeueAfter)
+	return &res, err
+}
+
+// radianceConfigMapIn returns the ConfigMap a pod spec mounts its radiance
+// config from, or "".
+func radianceConfigMapIn(spec *corev1.PodSpec) string {
+	for _, v := range spec.Volumes {
+		if v.Name == radianceConfigVolume && v.ConfigMap != nil {
+			return v.ConfigMap.Name
+		}
+	}
+	return ""
+}
+
+// deploymentRolledOut reports whether every pod the Deployment runs is on its
+// current template, so no pod can still mount a ConfigMap only an older
+// template named.
+func deploymentRolledOut(d *appsv1.Deployment) bool {
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	return d.Status.ObservedGeneration >= d.Generation &&
+		d.Status.UpdatedReplicas == d.Status.Replicas && d.Status.Replicas == want
+}
+
+// gcRadianceConfigMaps deletes the radiance ConfigMaps this service controls
+// that neither the desired template (desired, "" when the service no longer
+// runs radiance) nor the live Deployment's template names, once the live
+// Deployment has finished rolling out: until then an old pod may still mount
+// one. Owner references remove the rest with the service. Best effort: a
+// failure is logged and the next pass retries, since the rollout's own status
+// updates enqueue one.
+func (r *InferenceServiceReconciler) gcRadianceConfigMaps(ctx context.Context, isvc *inferencev1alpha1.InferenceService, desired string, live *appsv1.Deployment) {
+	if live == nil || !deploymentRolledOut(live) {
+		return
+	}
+	log := logf.FromContext(ctx)
+	list := &corev1.ConfigMapList{}
+	if err := r.List(ctx, list, client.InNamespace(isvc.Namespace), client.MatchingLabels{
+		"inference.llmkube.dev/service": isvc.Name,
+		radianceConfigLabel:             "true",
+	}); err != nil {
+		log.Error(err, "Failed to list radiance ConfigMaps for garbage collection")
+		return
+	}
+	inUse := radianceConfigMapIn(&live.Spec.Template.Spec)
+	for i := range list.Items {
+		cm := &list.Items[i]
+		if cm.Name == desired || cm.Name == inUse || !metav1.IsControlledBy(cm, isvc) {
+			continue
+		}
+		if err := r.Delete(ctx, cm); err != nil && !apierrors.IsNotFound(err) {
+			log.Error(err, "Failed to delete a stale radiance ConfigMap", "configMap", cm.Name)
+		}
+	}
+}
+
 // reconcileDeployment coordinates several independent concerns (metal snapshot,
 // rollout-policy idle gating, HPA replica ownership, and retry-on-conflict update
 // for concurrent ModelPool replica scaling), which keeps it over the gocyclo
@@ -1104,11 +1288,29 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonHubOfflineRuntimeDownload, "Reconcile",
 			"%s", hubOfflineRuntimeDownloadMessage(isvc, model))
 	}
-	deployment := r.constructDeploymentForCache(isvc, model, cache, draftModel, desiredReplicas,
+	deployment, radianceConfig, err := r.constructDeploymentForCache(isvc, model, cache, draftModel, desiredReplicas,
 		hfEndpoint, hfEndpointFromSecret(ctx, r.Client, draftModel), runtimeCache)
+	if err != nil {
+		result, updateErr := r.refuseInvalidRadianceConfig(ctx, isvc, modelReady, desiredReplicas, err)
+		return nil, replicaCounts{}, nil, &result, updateErr
+	}
 	if err := setControllerReferenceUnblocked(isvc, deployment, r.Scheme); err != nil {
 		log.Error(err, "Failed to set controller reference for Deployment")
 		return nil, replicaCounts{}, nil, nil, err
+	}
+	// The ConfigMap the template names exists before any write of that
+	// template: create, migrate or update below.
+	desiredRadianceConfigMap := ""
+	if radianceConfig != nil {
+		desiredRadianceConfigMap = radianceConfigMapName(isvc, radianceConfig)
+		if err := r.ensureRadianceConfigMap(ctx, isvc, radianceConfig); err != nil {
+			var taken *radianceConfigMapNameTakenError
+			if errors.As(err, &taken) {
+				res, updateErr := r.refuseRadianceConfigMapNameTaken(ctx, isvc, modelReady, desiredReplicas, taken)
+				return nil, replicaCounts{}, nil, res, updateErr
+			}
+			return nil, replicaCounts{}, nil, nil, err
+		}
 	}
 
 	caMissing, err := r.reconcileCACertConfigMap(ctx, isvc, &deployment.Spec.Template.Spec)
@@ -1292,6 +1494,10 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 			// this check reads as changed) or when a real template change is in
 			// flight; in both cases the held update carries the strategy with it,
 			// along with the rest of the Deployment spec, replicas included.
+			//
+			// The live template still names its own radiance ConfigMap,
+			// which the collection keeps.
+			r.gcRadianceConfigMaps(ctx, isvc, desiredRadianceConfigMap, existingDeployment)
 			return existingDeployment, replicaCounts{
 				Ready:    existingDeployment.Status.ReadyReplicas,
 				Observed: existingDeployment.Status.Replicas,
@@ -1365,6 +1571,11 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		log.Error(updateErr, "Failed to update Deployment")
 		return nil, replicaCounts{}, nil, nil, updateErr
 	}
+
+	// existingDeployment is the object the Update returned: a template change
+	// bumped its generation past the status, so nothing is collected until
+	// the rollout it started completes.
+	r.gcRadianceConfigMaps(ctx, isvc, desiredRadianceConfigMap, existingDeployment)
 
 	return deployment, replicaCounts{Ready: readyReplicas, Observed: observedReplicas}, nil, nil, nil
 }
@@ -1873,6 +2084,10 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&inferencev1alpha1.InferenceService{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: InferenceServiceReconcileConcurrency}).
 		Owns(&appsv1.Deployment{}).
+		// The radiance config ConfigMaps: a deleted one the template names
+		// is recreated. Shares the informer the ModelRouter controller and
+		// the CA-ConfigMap watch below already use.
+		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Service{}).
 		Owns(&autoscalingv2.HorizontalPodAutoscaler{}).
 		Watches(

@@ -169,6 +169,15 @@ func (v *InferenceServiceQuotaValidator) validate(ctx context.Context, isvc *inf
 		return fmt.Errorf("invalid runtime: %w", err)
 	}
 
+	// The operator renders spec.radianceConfig.config into the pod's config
+	// file; reject what it would refuse to render here rather than park the
+	// service at Phase=Failed. The reconciler runs the same check.
+	if isvc.Spec.Runtime == RuntimeRadiance {
+		if err := validateRadianceConfig(isvc); err != nil {
+			return fmt.Errorf("invalid radianceConfig: %w", err)
+		}
+	}
+
 	// spec.multiNode cannot run on a Model that allocates GPUs through DRA
 	// resourceClaims (#2061): CEL on the InferenceService cannot see the
 	// Model, so reject it here like the spec errors above and let the

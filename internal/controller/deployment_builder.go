@@ -540,6 +540,11 @@ func setCommandAndArgs(
 // effective modelCache has already been resolved. plan is the runtime-cache
 // decision the caller made (runtimeCachePlanFor), so the decision the reconcile
 // warned about is the one it renders.
+//
+// For a radiance service it also returns the rendered config, which the pod
+// template mounts from the ConfigMap radianceConfigMapName names; the caller
+// must create that ConfigMap before it writes the template. Every other runtime
+// returns nil bytes and no error.
 func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
@@ -549,7 +554,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	hfEndpoint string,
 	draftHFEndpoint string,
 	decision runtimeCachePlan,
-) *appsv1.Deployment {
+) (*appsv1.Deployment, []byte, error) {
 	backend := resolveBackend(isvc)
 
 	labels := map[string]string{
@@ -825,7 +830,39 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 
 	applyArchAffinity(deployment, backend, isvc)
 
-	return deployment
+	radianceConfig, err := mountRadianceConfig(deployment, isvc, port, []radianceModelPath{{Name: radianceServedID(isvc), Path: modelPath}})
+	if err != nil {
+		return nil, nil, err
+	}
+	return deployment, radianceConfig, nil
+}
+
+// mountRadianceConfig renders a radiance service's config and mounts it into
+// the serving container; any other runtime is left as it is. Radiance reads
+// every setting, model paths included, from one file, rendered from the paths
+// this pod stages. It is mounted as a directory (not a subPath) from an
+// immutable ConfigMap named by its content: a config edit changes the
+// template, and a running pod keeps the file it started with while a rollout
+// is held.
+func mountRadianceConfig(dep *appsv1.Deployment, isvc *inferencev1alpha1.InferenceService, port int32, models []radianceModelPath) ([]byte, error) {
+	if isvc.Spec.Runtime != RuntimeRadiance {
+		return nil, nil
+	}
+	data, err := renderRadianceConfig(isvc, port, models)
+	if err != nil {
+		return nil, err
+	}
+	spec := &dep.Spec.Template.Spec
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name: radianceConfigVolume,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: radianceConfigMapName(isvc, data)},
+		}},
+	})
+	spec.Containers[0].VolumeMounts = append(spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name: radianceConfigVolume, MountPath: radianceConfigDir, ReadOnly: true,
+	})
+	return data, nil
 }
 
 // applyArchAffinity applies architecture-aware placement (#1479). When the
