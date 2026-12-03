@@ -174,16 +174,11 @@ func (f *radianceFixture) configMapExists(t *testing.T, name string) bool {
 // volume from.
 func mountedConfigMap(t *testing.T, dep *appsv1.Deployment) string {
 	t.Helper()
-	for _, v := range dep.Spec.Template.Spec.Volumes {
-		if v.Name == radianceConfigVolume {
-			if v.ConfigMap == nil {
-				t.Fatalf("volume %s is not a ConfigMap volume: %+v", v.Name, v.VolumeSource)
-			}
-			return v.ConfigMap.Name
-		}
+	name := radianceConfigMapIn(&dep.Spec.Template.Spec)
+	if name == "" {
+		t.Fatalf("pod template has no %s ConfigMap volume; volumes: %+v", radianceConfigVolume, dep.Spec.Template.Spec.Volumes)
 	}
-	t.Fatalf("pod template has no %s volume; volumes: %+v", radianceConfigVolume, dep.Spec.Template.Spec.Volumes)
-	return ""
+	return name
 }
 
 // completeRollout writes the status the Deployment controller would once every
@@ -459,7 +454,7 @@ func TestRadianceAdditionalModelFromItsOwnPrefetchedClaim(t *testing.T) {
 	if isvc.Status.Phase != "Pending" || cond == nil || !strings.Contains(cond.Message, "prefetched into cache claim") {
 		t.Errorf("phase = %q, Progressing = %+v; want Pending waiting for the prefetch", isvc.Status.Phase, cond)
 	}
-	if after := f.deployment(t).Spec.Template; !equalTemplates(before, after) {
+	if after := f.deployment(t).Spec.Template; desiredTemplateHash(before) != desiredTemplateHash(after) {
 		t.Errorf("the template changed while the additional Model's prefetch was running: volumes %+v, init containers %v",
 			after.Spec.Volumes, initContainerNames(&after.Spec))
 	}
@@ -575,7 +570,7 @@ func TestRadianceInvalidConfigIsHeld(t *testing.T) {
 	if status.Phase != PhaseFailed {
 		t.Errorf("phase = %q, want %s", status.Phase, PhaseFailed)
 	}
-	if after := f.deployment(t).Spec.Template; !equalTemplates(before, after) {
+	if after := f.deployment(t).Spec.Template; desiredTemplateHash(before) != desiredTemplateHash(after) {
 		t.Errorf("the pod template changed for an invalid config")
 	}
 	if n := len(f.configMaps(t)); n != 1 {
@@ -652,8 +647,4 @@ func TestRadianceConfigMapsAreCollectedAfterARuntimeSwitch(t *testing.T) {
 	if cms := f.configMaps(t); len(cms) != 0 {
 		t.Errorf("found %d radiance ConfigMaps after the roll to llamacpp completed, want 0", len(cms))
 	}
-}
-
-func equalTemplates(a, b corev1.PodTemplateSpec) bool {
-	return desiredTemplateHash(a) == desiredTemplateHash(b)
 }

@@ -134,17 +134,11 @@ func radianceServedID(isvc *inferencev1alpha1.InferenceService) string {
 	return isvc.Spec.ModelRef
 }
 
-// radianceAdditionalModelRefs lists the Models a Radiance service serves
-// beside spec.modelRef, for the Model watch mapping.
-func radianceAdditionalModelRefs(isvc *inferencev1alpha1.InferenceService) []string {
-	if isvc.Spec.RadianceConfig == nil {
-		return nil
-	}
-	refs := make([]string, 0, len(isvc.Spec.RadianceConfig.AdditionalModels))
-	for _, m := range isvc.Spec.RadianceConfig.AdditionalModels {
-		refs = append(refs, m.ModelRef)
-	}
-	return refs
+// radianceServesAdditional reports whether a Radiance service serves the Model
+// named model beside spec.modelRef, for the Model watch mapping.
+func radianceServesAdditional(isvc *inferencev1alpha1.InferenceService, model string) bool {
+	return isvc.Spec.RadianceConfig != nil && slices.ContainsFunc(isvc.Spec.RadianceConfig.AdditionalModels,
+		func(m inferencev1alpha1.RadianceModel) bool { return m.ModelRef == model })
 }
 
 // radianceOperatorNames are the models: entries LLMKube writes a model: into.
@@ -196,8 +190,11 @@ func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
 // validateRadianceConfig checks spec.radianceConfig and the pod fields the
 // radiance runtime claims. The webhook and the reconciler share it, so a
 // config the webhook never saw (a webhook-less install) is still never
-// rendered.
+// rendered. Other runtimes have nothing to check.
 func validateRadianceConfig(isvc *inferencev1alpha1.InferenceService) error {
+	if isvc.Spec.Runtime != RuntimeRadiance {
+		return nil
+	}
 	_, err := parseRadianceConfig(isvc)
 	return err
 }
@@ -296,14 +293,13 @@ func checkRadianceOwnedKeys(isvc *inferencev1alpha1.InferenceService, root *yaml
 		}
 	}
 	if server := yamlMapValue(root, "server"); server != nil {
-		owned := map[string]string{
-			"port":    "LLMKube sets it to the container port",
-			"host":    "LLMKube sets it from spec.bindAddress",
-			"api-key": "it would put the key in a ConfigMap; keep it in a Secret, expose it through spec.env and name that variable in server.api-key-env",
-		}
-		for _, k := range []string{"port", "host", "api-key"} {
-			if yamlMapValue(server, k) != nil {
-				return fmt.Errorf("server.%s cannot be set: %s", k, owned[k])
+		for _, o := range []struct{ key, why string }{
+			{"port", "LLMKube sets it to the container port"},
+			{"host", "LLMKube sets it from spec.bindAddress"},
+			{"api-key", "it would put the key in a ConfigMap; keep it in a Secret, expose it through spec.env and name that variable in server.api-key-env"},
+		} {
+			if yamlMapValue(server, o.key) != nil {
+				return fmt.Errorf("server.%s cannot be set: %s", o.key, o.why)
 			}
 		}
 	}
@@ -412,9 +408,6 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 // two mappings and otherwise takes over's value. Neither input is mutated.
 func mergeRadianceYAML(base, over map[string]any) map[string]any {
 	out := maps.Clone(base)
-	if out == nil {
-		out = map[string]any{}
-	}
 	for k, v := range over {
 		bm, bok := out[k].(map[string]any)
 		om, ook := v.(map[string]any)
