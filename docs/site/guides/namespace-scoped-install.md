@@ -32,9 +32,11 @@ one and does not create the namespace.
 | Rules on namespaced resources | one ClusterRole | a Role and RoleBinding in each listed namespace |
 | ClusterRole | everything | cluster-scoped resources only |
 | Controller flag | none | `--watch-namespaces=<list>` |
+| Admission webhooks | every namespace | the listed namespaces (`namespaceSelector`) |
 
 The chart passes the same list to the controller's `--watch-namespaces` flag
-and to the RBAC templates, so the cache and the grants cannot disagree.
+to the RBAC templates and to the webhooks' `namespaceSelector`, so the cache, the
+grants and admission cannot disagree.
 
 ## What stays cluster-wide
 

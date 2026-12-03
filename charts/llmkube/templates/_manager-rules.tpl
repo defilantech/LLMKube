@@ -26,6 +26,26 @@ dashboard source live there.
 {{- end }}
 
 {{/*
+namespaceSelector for the admission webhooks. With watchNamespaces set, the
+webhooks match only the watched namespaces, so a namespace-scoped install does
+not validate or default objects that no controller of this release reconciles.
+Renders nothing when the watch is cluster-wide.
+*/}}
+{{- define "llmkube.webhook.namespaceSelector" -}}
+{{- $namespaces := include "llmkube.watchNamespaces" . | fromJsonArray -}}
+{{- if $namespaces -}}
+namespaceSelector:
+  matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+{{- range $namespaces }}
+        - {{ . | quote }}
+{{- end }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Rules on cluster-scoped resources. Always in the ClusterRole: no Role can
 grant them, whatever the operator watches.
 */}}
