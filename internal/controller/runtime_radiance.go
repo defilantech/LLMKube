@@ -62,6 +62,10 @@ const (
 	// before the rendered-size check could refuse them. Radiance's deepest
 	// key (models.<id>.flex.kv.min-tokens) is 5 levels.
 	radianceMaxConfigDepth = 16
+	// radianceMaxExpandedNodes caps the config's values with its aliases
+	// expanded, checked before it is decoded: yaml.v3's own aliasing guard
+	// still lets 64 KiB expand to millions. A real config is a few hundred.
+	radianceMaxExpandedNodes = 1 << 16
 	// radianceHealthPath answers without a key once Radiance is listening,
 	// even with server.api-key-env set.
 	radianceHealthPath = "/health"
@@ -198,11 +202,9 @@ func validateRadianceConfig(isvc *inferencev1alpha1.InferenceService) error {
 
 // parseRadianceConfig validates the service and returns its config decoded,
 // with anchors, aliases and merge keys expanded, or nil for an empty config.
-// The config is untrusted input parsed by the shared operator. It is first
-// walked as a yaml.Node, which does not expand aliases, for what the decoded
-// value cannot show; yaml.v3's decoder then refuses excessive aliasing (a few
-// KB expanding to ~100 MB), and the expanded value gets the depth cap again,
-// since a chain of aliases nests deeper than any one definition.
+// The config is untrusted input parsed by the shared operator, so it is
+// walked as a yaml.Node first (checkRadianceYAML), which bounds its expanded
+// size and depth before the decoder expands anything.
 func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (map[string]any, error) {
 	if err := validateRadiancePodFields(isvc); err != nil {
 		return nil, err
@@ -226,15 +228,13 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (map[string]a
 	if root.Kind != yaml.MappingNode {
 		return nil, errors.New("config must be a YAML mapping")
 	}
-	if err := checkRadianceYAML(root, "", 0); err != nil {
+	budget := radianceMaxExpandedNodes
+	if err := checkRadianceYAML(root, "", 0, &budget); err != nil {
 		return nil, err
 	}
 	cfg := map[string]any{}
 	if err := root.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
-	}
-	if radianceValueDepth(cfg) > radianceMaxConfigDepth {
-		return nil, fmt.Errorf("config nests deeper than %d levels once its aliases are expanded", radianceMaxConfigDepth)
 	}
 	if err := checkRadianceOwnedKeys(isvc, cfg); err != nil {
 		return nil, err
@@ -242,43 +242,33 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (map[string]a
 	return cfg, nil
 }
 
-// radianceValueDepth is how deeply v nests mappings and sequences.
-func radianceValueDepth(v any) int {
-	deepest := 0
-	switch v := v.(type) {
-	case map[string]any:
-		for _, c := range v {
-			deepest = max(deepest, radianceValueDepth(c))
-		}
-	case []any:
-		for _, c := range v {
-			deepest = max(deepest, radianceValueDepth(c))
-		}
-	default:
-		return 0
-	}
-	return deepest + 1
-}
-
 // checkRadianceYAML refuses what the decoded value would hide from the
 // owned-key checks: non-string keys (a key like 1 turns a section into a map
 // the checks do not match) and duplicate keys (a second server: the decoder
-// would keep one). It also caps nesting before anything is decoded. An alias
-// is checked where its anchor is defined; a merge key (<<) is the one
-// non-string key allowed.
-func checkRadianceYAML(n *yaml.Node, at string, depth int) error {
+// would keep one). It follows aliases, so the depth cap and the budget of
+// values it spends apply to the config as decoded, before anything decodes
+// it. A merge key (<<) is the one non-string key allowed.
+func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
+	if *budget--; *budget < 0 {
+		return fmt.Errorf("config expands to more than %d values once its aliases are expanded", radianceMaxExpandedNodes)
+	}
 	if depth > radianceMaxConfigDepth {
 		return fmt.Errorf("%s: nested deeper than %d levels", yamlPathOrRoot(at), radianceMaxConfigDepth)
 	}
 	switch n.Kind {
+	case yaml.AliasNode:
+		return checkRadianceYAML(n.Alias, at, depth, budget)
 	case yaml.MappingNode:
 		seen := map[string]bool{}
 		for i := 0; i < len(n.Content); i += 2 {
 			k := n.Content[i]
-			if err := checkRadianceYAML(k, at, depth+1); err != nil {
+			if err := checkRadianceYAML(k, at, depth+1, budget); err != nil {
 				return err
 			}
 			if k.Kind == yaml.ScalarNode && k.ShortTag() == "!!merge" {
+				if err := checkRadianceYAML(n.Content[i+1], at, depth, budget); err != nil {
+					return err
+				}
 				continue
 			}
 			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" {
@@ -288,13 +278,13 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int) error {
 				return fmt.Errorf("%s: key is set twice", yamlPath(at, k.Value))
 			}
 			seen[k.Value] = true
-			if err := checkRadianceYAML(n.Content[i+1], yamlPath(at, k.Value), depth+1); err != nil {
+			if err := checkRadianceYAML(n.Content[i+1], yamlPath(at, k.Value), depth+1, budget); err != nil {
 				return err
 			}
 		}
 	case yaml.SequenceNode:
 		for i, c := range n.Content {
-			if err := checkRadianceYAML(c, fmt.Sprintf("%s[%d]", yamlPathOrRoot(at), i), depth+1); err != nil {
+			if err := checkRadianceYAML(c, fmt.Sprintf("%s[%d]", yamlPathOrRoot(at), i), depth+1, budget); err != nil {
 				return err
 			}
 		}

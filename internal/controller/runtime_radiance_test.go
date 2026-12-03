@@ -385,7 +385,8 @@ func TestValidateRadianceConfig(t *testing.T) {
 		// Owned keys are checked after anchors and merge keys are expanded.
 		{name: "server.port through a merge key", config: "scheduler: &s {port: 9000}\nserver: {<<: *s}\n", wantErr: "server.port"},
 		{name: "served model through a merge key", config: "models: {other: &o {model: /x.rad}, inkling2-mini: {<<: *o}}", wantErr: "models.inkling2-mini.model"},
-		{name: "alias chain past the depth cap", config: radAliasChain(radianceMaxConfigDepth + 2), wantErr: "once its aliases are expanded"},
+		{name: "self-referencing anchor", config: "scheduler: &s {loop: *s}", wantErr: "nested deeper than"},
+		{name: "alias chain past the depth cap", config: radAliasChain(radianceMaxConfigDepth + 2), wantErr: "nested deeper than"},
 		{name: "non-string key", config: "server: {1: x}", wantErr: `server: key "1" is not a string`},
 		{name: "duplicate key", config: "server: {}\nserver: {port: 1}\n", wantErr: "server: key is set twice"},
 		{name: "server null", config: "server: null", wantErr: "server must be a mapping"},
@@ -456,6 +457,17 @@ func TestValidateRadianceConfig(t *testing.T) {
 
 // A few KB of nested aliases would expand to gigabytes if anything decoded
 // them; validation must refuse them from the yaml.Node without expanding.
+// A wide anchor referenced many times stays shallow and under yaml.v3's
+// aliasing ratio, so only the expansion budget refuses it before decoding.
+func TestValidateRadianceConfigWideAliasExpansion(t *testing.T) {
+	config := "scheduler:\n  a: &a [" + strings.TrimSuffix(strings.Repeat("x, ", 1000), ", ") + "]\n  b: [" +
+		strings.TrimSuffix(strings.Repeat("*a, ", 100), ", ") + "]\n"
+	err := validateRadianceConfig(radISvc(config, nil))
+	if err == nil || !strings.Contains(err.Error(), "expands to more than") {
+		t.Errorf("err = %v, want the expansion budget", err)
+	}
+}
+
 func TestValidateRadianceConfigAliasBomb(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("l0: &l0 [lol, lol, lol, lol, lol, lol, lol, lol, lol, lol]\n")
