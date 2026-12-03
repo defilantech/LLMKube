@@ -2020,8 +2020,9 @@ type RadianceConfig struct {
 	// (spec.modelRef and each additionalModels name); setting them here is
 	// rejected. server.api-key is rejected too: keep the key in a Secret,
 	// expose it through spec.env, and name that variable in
-	// server.api-key-env. YAML anchors and aliases are rejected. The pod
-	// restarts when this changes: Radiance does not reload its config.
+	// server.api-key-env. YAML anchors, aliases and merge keys (<<) are
+	// expanded before the merge. The pod restarts when this changes:
+	// Radiance does not reload its config.
 	// +kubebuilder:validation:MaxLength=65536
 	// +optional
 	Config string `json:"config,omitempty"`

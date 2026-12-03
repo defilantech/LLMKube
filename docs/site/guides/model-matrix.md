@@ -369,8 +369,10 @@ webhook still never renders an invalid config; the service goes `Failed` with
 scheduling status `InvalidRadianceConfig` and a Warning event). It must be:
 
 - at most 64 KiB, one YAML document, with a mapping at the top;
-- free of anchors, aliases and merge keys (`<<`), with only string keys, no key
-  set twice, and nesting at most 16 levels deep;
+- written with only string keys, no key set twice, and nesting at most 16
+  levels deep, also once anchors, aliases and merge keys (`<<`) are expanded
+  (they are allowed, and expanded before the merge; excessive aliasing is
+  refused);
 - a mapping wherever LLMKube generates one: `server`, `defaults`, `models` and
   each served `models.<id>`;
 - such that any other `models.<id>` entry sets `model` or `pool` (Radiance

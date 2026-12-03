@@ -153,8 +153,8 @@ func radianceOperatorNames(isvc *inferencev1alpha1.InferenceService) []string {
 }
 
 // radianceServedNames is every model id the Radiance process answers to:
-// spec.modelRef, each additional model, each models: key in the user config
-// and each of their aliases, deduplicated in first-seen order. A config that
+// spec.modelRef and each additional model, then each models: key in the user
+// config (sorted) with its aliases, deduplicated. A config that
 // fails validateRadianceConfig is never rendered, so it contributes nothing.
 func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
 	var names []string
@@ -166,21 +166,18 @@ func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
 	for _, n := range radianceOperatorNames(isvc) {
 		add(n)
 	}
-	root, err := parseRadianceConfig(isvc)
+	cfg, err := parseRadianceConfig(isvc)
 	if err != nil {
 		return names
 	}
-	if models := yamlMapValue(root, "models"); models != nil {
-		for i := 0; i < len(models.Content); i += 2 {
-			add(models.Content[i].Value)
-			aliases := yamlMapValue(models.Content[i+1], "aliases")
-			if aliases == nil || aliases.Kind != yaml.SequenceNode {
-				continue
-			}
-			for _, a := range aliases.Content {
-				if a.Kind == yaml.ScalarNode {
-					add(a.Value)
-				}
+	models, _ := cfg["models"].(map[string]any)
+	for _, id := range slices.Sorted(maps.Keys(models)) {
+		add(id)
+		entry, _ := models[id].(map[string]any)
+		aliases, _ := entry["aliases"].([]any)
+		for _, a := range aliases {
+			if a, ok := a.(string); ok {
+				add(a)
 			}
 		}
 	}
@@ -199,13 +196,14 @@ func validateRadianceConfig(isvc *inferencev1alpha1.InferenceService) error {
 	return err
 }
 
-// parseRadianceConfig validates the service and returns the config's top-level
-// mapping node, or nil for an empty config. The config is untrusted input
-// parsed by the shared operator, so it is decoded to a yaml.Node (which never
-// expands aliases) and anchors, aliases and merge keys are refused before
-// anything decodes it further: alias expansion lets a few KB allocate
-// ~100 MB.
-func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, error) {
+// parseRadianceConfig validates the service and returns its config decoded,
+// with anchors, aliases and merge keys expanded, or nil for an empty config.
+// The config is untrusted input parsed by the shared operator. It is first
+// walked as a yaml.Node, which does not expand aliases, for what the decoded
+// value cannot show; yaml.v3's decoder then refuses excessive aliasing (a few
+// KB expanding to ~100 MB), and the expanded value gets the depth cap again,
+// since a chain of aliases nests deeper than any one definition.
+func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (map[string]any, error) {
 	if err := validateRadiancePodFields(isvc); err != nil {
 		return nil, err
 	}
@@ -231,26 +229,46 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, 
 	if err := checkRadianceYAML(root, "", 0); err != nil {
 		return nil, err
 	}
-	if err := checkRadianceOwnedKeys(isvc, root); err != nil {
+	cfg := map[string]any{}
+	if err := root.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("decode config: %w", err)
+	}
+	if radianceValueDepth(cfg) > radianceMaxConfigDepth {
+		return nil, fmt.Errorf("config nests deeper than %d levels once its aliases are expanded", radianceMaxConfigDepth)
+	}
+	if err := checkRadianceOwnedKeys(isvc, cfg); err != nil {
 		return nil, err
 	}
-	return root, nil
+	return cfg, nil
 }
 
-// checkRadianceYAML refuses what could reach the decoder or the merge in a
-// form the owned-key checks cannot see: anchors, aliases, merge keys,
-// non-string keys (a key like 1 turns a section into a map the checks do not
-// match), duplicate keys (a second server: the checks would not look at) and
-// nesting past radianceMaxConfigDepth.
+// radianceValueDepth is how deeply v nests mappings and sequences.
+func radianceValueDepth(v any) int {
+	deepest := 0
+	switch v := v.(type) {
+	case map[string]any:
+		for _, c := range v {
+			deepest = max(deepest, radianceValueDepth(c))
+		}
+	case []any:
+		for _, c := range v {
+			deepest = max(deepest, radianceValueDepth(c))
+		}
+	default:
+		return 0
+	}
+	return deepest + 1
+}
+
+// checkRadianceYAML refuses what the decoded value would hide from the
+// owned-key checks: non-string keys (a key like 1 turns a section into a map
+// the checks do not match) and duplicate keys (a second server: the decoder
+// would keep one). It also caps nesting before anything is decoded. An alias
+// is checked where its anchor is defined; a merge key (<<) is the one
+// non-string key allowed.
 func checkRadianceYAML(n *yaml.Node, at string, depth int) error {
 	if depth > radianceMaxConfigDepth {
 		return fmt.Errorf("%s: nested deeper than %d levels", yamlPathOrRoot(at), radianceMaxConfigDepth)
-	}
-	if n.Kind == yaml.AliasNode {
-		return fmt.Errorf("%s: YAML aliases are not allowed", yamlPathOrRoot(at))
-	}
-	if n.Anchor != "" {
-		return fmt.Errorf("%s: YAML anchors are not allowed (&%s)", yamlPathOrRoot(at), n.Anchor)
 	}
 	switch n.Kind {
 	case yaml.MappingNode:
@@ -261,7 +279,7 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int) error {
 				return err
 			}
 			if k.Kind == yaml.ScalarNode && k.ShortTag() == "!!merge" {
-				return fmt.Errorf("%s: YAML merge keys (<<) are not allowed", yamlPathOrRoot(at))
+				continue
 			}
 			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" {
 				return fmt.Errorf("%s: key %q is not a string; quote it", yamlPathOrRoot(at), k.Value)
@@ -285,38 +303,38 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int) error {
 }
 
 // checkRadianceOwnedKeys refuses keys LLMKube sets, and sections the merge
-// could not combine with the mapping LLMKube generates for them.
-func checkRadianceOwnedKeys(isvc *inferencev1alpha1.InferenceService, root *yaml.Node) error {
+// could not combine with the mapping LLMKube generates for them. It reads the
+// expanded config, so a key pulled in through a merge key counts too.
+func checkRadianceOwnedKeys(isvc *inferencev1alpha1.InferenceService, cfg map[string]any) error {
 	for _, section := range []string{"server", "defaults", "models"} {
-		if v := yamlMapValue(root, section); v != nil && v.Kind != yaml.MappingNode {
-			return fmt.Errorf("%s must be a mapping: LLMKube merges its own %s settings into it", section, section)
+		if v, ok := cfg[section]; ok {
+			if _, isMap := v.(map[string]any); !isMap {
+				return fmt.Errorf("%s must be a mapping: LLMKube merges its own %s settings into it", section, section)
+			}
 		}
 	}
-	if server := yamlMapValue(root, "server"); server != nil {
+	if server, ok := cfg["server"].(map[string]any); ok {
 		for _, o := range []struct{ key, why string }{
 			{"port", "LLMKube sets it to the container port"},
 			{"host", "LLMKube sets it from spec.bindAddress"},
 			{"api-key", "it would put the key in a ConfigMap; keep it in a Secret, expose it through spec.env and name that variable in server.api-key-env"},
 		} {
-			if yamlMapValue(server, o.key) != nil {
+			if _, set := server[o.key]; set {
 				return fmt.Errorf("server.%s cannot be set: %s", o.key, o.why)
 			}
 		}
 	}
-	models := yamlMapValue(root, "models")
-	if models == nil {
-		return nil
-	}
+	models, _ := cfg["models"].(map[string]any)
 	served := radianceOperatorNames(isvc)
-	for i := 0; i < len(models.Content); i += 2 {
-		name, entry := models.Content[i].Value, models.Content[i+1]
+	for _, name := range slices.Sorted(maps.Keys(models)) {
+		entry, isMap := models[name].(map[string]any)
 		at := yamlPath("models", name)
 		if slices.Contains(served, name) {
-			if entry.Kind != yaml.MappingNode {
+			if !isMap {
 				return fmt.Errorf("%s must be a mapping: LLMKube writes the model file of this entry into it", at)
 			}
 			for _, k := range []string{"model", "pool"} {
-				if yamlMapValue(entry, k) != nil {
+				if _, set := entry[k]; set {
 					return fmt.Errorf("%s.%s cannot be set: LLMKube serves the staged Model file under this id", at, k)
 				}
 			}
@@ -325,7 +343,9 @@ func checkRadianceOwnedKeys(isvc *inferencev1alpha1.InferenceService, root *yaml
 		// An entry LLMKube does not serve must name its own file or be a pool:
 		// Radiance refuses one with neither at start. This is mostly a leftover
 		// or misspelled id.
-		if entry.Kind != yaml.MappingNode || (yamlMapValue(entry, "model") == nil && yamlMapValue(entry, "pool") == nil) {
+		_, hasModel := entry["model"]
+		_, hasPool := entry["pool"]
+		if !isMap || (!hasModel && !hasPool) {
 			return fmt.Errorf("%s sets neither model nor pool, and LLMKube serves no Model under that id; "+
 				"to give a served model another id, add it to models.%s.aliases",
 				at, radianceServedID(isvc))
@@ -359,7 +379,7 @@ func validateRadiancePodFields(isvc *inferencev1alpha1.InferenceService) error {
 // map keys, so equal input gives equal bytes and so an equal ConfigMap name.
 // Comments in the user's YAML are not carried over.
 func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, models []radianceModelPath) ([]byte, error) {
-	root, err := parseRadianceConfig(isvc)
+	user, err := parseRadianceConfig(isvc)
 	if err != nil {
 		return nil, err
 	}
@@ -388,12 +408,6 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 	}
 	base["models"] = served
 
-	user := map[string]any{}
-	if root != nil {
-		if err := root.Decode(&user); err != nil {
-			return nil, fmt.Errorf("decode config: %w", err)
-		}
-	}
 	out, err := yaml.Marshal(mergeRadianceYAML(base, user))
 	if err != nil {
 		return nil, fmt.Errorf("render radiance config: %w", err)
@@ -418,20 +432,6 @@ func mergeRadianceYAML(base, over map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
-}
-
-// yamlMapValue returns the value of key in mapping node m, or nil when m is
-// not a mapping or has no such key.
-func yamlMapValue(m *yaml.Node, key string) *yaml.Node {
-	if m == nil || m.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
 }
 
 func yamlPath(at, key string) string {

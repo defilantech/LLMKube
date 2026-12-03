@@ -341,6 +341,37 @@ func TestRenderRadianceConfigSizeCap(t *testing.T) {
 	}
 }
 
+// radAliasChain nests n levels through aliases while no definition is more
+// than one level deep.
+func radAliasChain(n int) string {
+	var b strings.Builder
+	b.WriteString("scheduler:\n  l0: &l0 [x]\n")
+	for i := 1; i < n; i++ {
+		fmt.Fprintf(&b, "  l%d: &l%d [*l%d]\n", i, i, i-1)
+	}
+	return b.String()
+}
+
+func TestRenderRadianceConfigExpandsAnchors(t *testing.T) {
+	config := `models:
+  qwen-3.8: &q
+    max-model-len: 200000
+    kv-cache-dtype: i8
+  inkling2-mini:
+    <<: *q
+    kv-cache-dtype: bf16
+`
+	got := renderRadianceParsed(t, radISvc(config, nil), 8000, radPaths())
+	models := got["models"].(map[string]any)
+	want := map[string]any{"model": radTestPrimaryPath, "max-model-len": 200000, "kv-cache-dtype": "bf16"}
+	if !reflect.DeepEqual(models["inkling2-mini"], want) {
+		t.Errorf("models.inkling2-mini = %#v, want %#v", models["inkling2-mini"], want)
+	}
+	if q := models["qwen-3.8"].(map[string]any); q["kv-cache-dtype"] != "i8" || q["model"] != radTestQwenPath {
+		t.Errorf("models.qwen-3.8 = %#v, want its own kv-cache-dtype and model", q)
+	}
+}
+
 func TestValidateRadianceConfig(t *testing.T) {
 	rejected := []struct {
 		name    string
@@ -351,10 +382,10 @@ func TestValidateRadianceConfig(t *testing.T) {
 		{name: "not a mapping", config: "- a", wantErr: "mapping"},
 		{name: "invalid YAML", config: "server: [", wantErr: "parse config"},
 		{name: "two documents", config: "server: {}\n---\nmodels: {}\n", wantErr: "one YAML document"},
-		{name: "anchor", config: "a: &x 1", wantErr: "a: YAML anchors"},
-		// An alias needs an earlier anchor, which the walk reaches first.
-		{name: "alias", config: "a: &x 1\nb: *x", wantErr: "a: YAML anchors"},
-		{name: "merge key", config: "defaults:\n  <<: {}\n", wantErr: "defaults: YAML merge keys"},
+		// Owned keys are checked after anchors and merge keys are expanded.
+		{name: "server.port through a merge key", config: "scheduler: &s {port: 9000}\nserver: {<<: *s}\n", wantErr: "server.port"},
+		{name: "served model through a merge key", config: "models: {other: &o {model: /x.rad}, inkling2-mini: {<<: *o}}", wantErr: "models.inkling2-mini.model"},
+		{name: "alias chain past the depth cap", config: radAliasChain(radianceMaxConfigDepth + 2), wantErr: "once its aliases are expanded"},
 		{name: "non-string key", config: "server: {1: x}", wantErr: `server: key "1" is not a string`},
 		{name: "duplicate key", config: "server: {}\nserver: {port: 1}\n", wantErr: "server: key is set twice"},
 		{name: "server null", config: "server: null", wantErr: "server must be a mapping"},
@@ -467,11 +498,11 @@ func TestRadianceServedNames(t *testing.T) {
   qwen-3.8: {aliases: [qwen, default]}
   fast: {pool: [inkling2-mini], aliases: [quick]}
 `,
-			want: []string{"inkling2-mini", "qwen-3.8", "inkling-2-mini", "default", "qwen", "fast", "quick"},
+			want: []string{"inkling2-mini", "qwen-3.8", "fast", "quick", "inkling-2-mini", "default", "qwen"},
 		},
 		{name: "no config", want: []string{"inkling2-mini", "qwen-3.8"}},
 		{name: "invalid config yields only the operator names", config: "models: {inkling2-mini: {aliases: [x]}}\nserver: {port: 1}\n", want: []string{"inkling2-mini", "qwen-3.8"}},
-		{name: "aliases are never expanded", config: "models: {inkling2-mini: {aliases: &a [x]}, other: {model: m, aliases: *a}}", want: []string{"inkling2-mini", "qwen-3.8"}},
+		{name: "YAML aliases are expanded", config: "models: {inkling2-mini: {aliases: &a [x]}, other: {model: m, aliases: *a}}", want: []string{"inkling2-mini", "qwen-3.8", "x", "other"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
