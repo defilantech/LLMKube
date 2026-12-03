@@ -41,3 +41,28 @@ spec:
     gpu: 0
     cpu: 50m
     memory: 64Mi
+---
+# runtime: radiance renders its config into an immutable ConfigMap that the
+# InferenceService controller creates, and lists for garbage collection, before
+# it writes the Deployment, so the path runs without an AMD GPU. The additional
+# Model goes through the same gate and staging merge as a real one.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: rbac-radiance
+spec:
+  modelRef: rbac-radiance
+  runtime: radiance
+  replicas: 1
+  image: registry.k8s.io/pause:3.10
+  radianceConfig:
+    config: |
+      scheduler:
+        warm-up: false
+    additionalModels:
+    - name: rbac-tiny-extra
+      modelRef: rbac-tiny
+  resources:
+    gpu: 0
+    cpu: 50m
+    memory: 64Mi
