@@ -45,6 +45,7 @@ func TestResolveEffectiveModelCache(t *testing.T) {
 		wantSize    string
 		wantEphem   bool
 		wantPrefech bool
+		wantMount   string
 	}{
 		{
 			name:      "the service's own block wins over the Model's",
@@ -108,6 +109,28 @@ func TestResolveEffectiveModelCache(t *testing.T) {
 			wantEphem: true,
 		},
 		{
+			// The runtime-cache mountPath reaches the service's pod through
+			// this accessor, so an inherited block must carry it like every
+			// other field (#2636).
+			name:      "an inherited block keeps the Model's runtimeCache mountPath",
+			isvc:      svcWith("svc", nil),
+			model:     modelWith(&inferencev1alpha1.ModelCacheSpec{RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"}}),
+			wantMount: "/state",
+		},
+		{
+			name:      "the service's own block carries its runtimeCache mountPath",
+			isvc:      svcWith("svc", &inferencev1alpha1.ModelCacheSpec{RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/data"}}),
+			wantMount: "/data",
+		},
+		{
+			// The accessor's nil branch: a resolved block with no
+			// runtimeCache (and the zero value below) reports the operator's
+			// default root by returning "".
+			name:      "a block with no runtimeCache reports no mountPath",
+			isvc:      svcWith("svc", &inferencev1alpha1.ModelCacheSpec{}),
+			wantMount: "",
+		},
+		{
 			name:      "an inherited block keeps the Model's persistence",
 			isvc:      svcWith("svc", nil),
 			model:     modelWith(&inferencev1alpha1.ModelCacheSpec{Persistence: inferencev1alpha1.ModelCachePersistenceCached}),
@@ -144,6 +167,9 @@ func TestResolveEffectiveModelCache(t *testing.T) {
 			}
 			if got.prefetchRequested() != tc.wantPrefech {
 				t.Errorf("prefetchRequested() = %v, want %v", got.prefetchRequested(), tc.wantPrefech)
+			}
+			if got.runtimeCacheMountPath() != tc.wantMount {
+				t.Errorf("runtimeCacheMountPath() = %q, want %q", got.runtimeCacheMountPath(), tc.wantMount)
 			}
 		})
 	}
