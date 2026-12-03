@@ -64,7 +64,7 @@ case "yourengine":
 In `api/v1alpha1/inferenceservice_types.go`, update the runtime validation:
 
 ```go
-// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;generic;yourengine;mlx-server;omlx;vllm-swift;ollama;tensorfold
+// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;radiance;generic;yourengine;mlx-server;omlx;vllm-swift;ollama;tensorfold
 ```
 
 Do not add a `+kubebuilder:default` to this field. An unset runtime must stay
@@ -103,7 +103,29 @@ In `internal/controller/inferenceservice_controller_test.go`:
 - `BuildArgs()` with your config options
 - `BuildProbes()` returns expected probe type
 
-### 8. Update CLI (optional)
+### 8. Wire the consumers of the container and the served model id
+
+These are not compiled against the `RuntimeBackend` interface, so a missing
+entry fails quietly:
+
+- **Restart alert.** Add the backend's `ContainerName()` to the
+  `container=~"..."` regex of the restart rule in
+  `charts/llmkube/templates/prometheusrule.yaml` (and the pinned string in
+  `charts/llmkube/tests/prometheusrule_test.yaml`).
+  `TestChartRestartRuleCoversEveryBackend` fails until you do.
+- **ModelRouter proxy.** `localBackendServedModel` in
+  `internal/controller/router_config_builder.go` returns the model id the
+  engine serves, which the router writes into each request. An engine that
+  rejects ids it does not serve needs a case here; without one the router
+  sends the InferenceService name.
+- **AgentGateway model routing.** `agentGatewayModelProvider` in
+  `internal/controller/modelrouter_agentgateway_model.go` maps the runtime to
+  an agentgateway provider and API formats. A runtime it does not map is
+  refused under `routing: Model`; if the engine answers only to some model ids,
+  also check the backend's served name in `resolveAgentGatewayModelBackends`,
+  as vLLM and Radiance do.
+
+### 9. Update CLI (optional)
 
 Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 
@@ -116,6 +138,7 @@ Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 | `vllm` | vLLM | 8000 | HTTP /health | Yes | vllm:num_requests_running |
 | `tgi` | TGI | 80 | HTTP /health | No (HF download) | tgi:queue_size |
 | `sglang` | SGLang | 30000 | HTTP /health_generate | Yes (curl) | sglang:num_running_reqs |
+| `radiance` | Radiance (AMD GPUs, `.rad` files; config file in an operator-owned ConfigMap) | 8000 | HTTP /health | Yes | vllm:num_requests_running |
 | `generic` | Any container | 8080 | TCP socket | No (opt in with `spec.stageModel`) | — |
 | `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /health | Yes | none |
 
