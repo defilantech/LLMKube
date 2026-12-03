@@ -369,10 +369,9 @@ webhook still never renders an invalid config; the service goes `Failed` with
 scheduling status `InvalidRadianceConfig` and a Warning event). It must be:
 
 - at most 64 KiB, one YAML document, with a mapping at the top;
-- written with only string keys, no key set twice, and nesting at most 16
-  levels deep, also once anchors, aliases and merge keys (`<<`) are expanded
-  (they are allowed, and expanded before the merge; excessive aliasing is
-  refused);
+- string keys only, no key set twice, at most 16 levels deep; anchors,
+  aliases and `<<` are allowed and expanded first, and excessive aliasing is
+  refused;
 - a mapping wherever LLMKube generates one: `server`, `defaults`, `models` and
   each served `models.<id>`;
 - such that any other `models.<id>` entry sets `model` or `pool` (Radiance
@@ -415,8 +414,8 @@ config as `models.<name>.model`. For a Model that stages several files
 `spec.radianceConfig.modelFile` does the same for `spec.modelRef`; without
 them the Model's primary file is served. Entries that name the same Model
 share one staging. A name the Model does not stage holds the service with
-`InvalidRadianceConfig`, naming the files it does stage. How a Model is staged follows from its own
-spec:
+`InvalidRadianceConfig`, naming the files it does stage. How a Model is
+staged follows from its own spec:
 
 - `spec.prefetch: true` with `spec.modelCache.claimName`: the pod mounts that
   claim read-only with no downloader, and the service waits (`Pending`) until

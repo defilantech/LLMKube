@@ -675,7 +675,6 @@ func TestRadianceServesTwoFilesOfOneModel(t *testing.T) {
 		t.Errorf("models.qwen.model = %q, models.qwen-pro.model = %q; want the primary and the iq5r file of one staged directory", base, pro)
 	}
 	names := initContainerNames(&f.deployment(t).Spec.Template.Spec)
-	t.Logf("init containers: %q", names)
 	for _, n := range names {
 		if strings.HasPrefix(n, radianceAdditionalPrefix+"2-") {
 			t.Errorf("init container %q stages the Model a second time", n)
