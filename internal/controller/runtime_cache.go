@@ -33,9 +33,11 @@ import (
 // declined.
 const (
 	// runtimeCacheMountPath is where the per-service cache directory is
-	// mounted in the serving container, beside the read-only /models mount.
-	// It is also the root the prep container mounts the claim at, so the two
-	// render the same paths.
+	// mounted in the serving container by default, beside the read-only
+	// /models mount; spec.modelCache.runtimeCache.mountPath overrides it
+	// (#2636). The prep container always mounts the claim at this root, so
+	// the paths it creates do not depend on where the serving container
+	// mounts the per-service directory.
 	runtimeCacheMountPath = "/runtime-cache"
 
 	// runtimeCacheClaimDirName is the claim-root directory holding one
@@ -68,19 +70,52 @@ const (
 )
 
 // runtimeCachePlan is one render's decision for spec.modelCache.runtimeCache:
-// the runtime's cache directories to point at the per-service directory, and,
-// when the request is declined, the reason and message behind its warning
-// event. It is computed once and handed to everything that renders the feature,
-// so the storage builder, the mount, the env, the prep container and the
-// security context cannot disagree.
+// where the serving container mounts the per-service directory, the runtime's
+// cache directories to point at it, and, when the request is declined, the
+// reason and message behind its warning event. It is computed once and handed
+// to everything that renders the feature, so the storage builder, the mount,
+// the env, the prep container and the security context cannot disagree.
 type runtimeCachePlan struct {
-	dirs    []RuntimeCacheDir
+	// root is where the serving container mounts the per-service directory:
+	// the runtimeCacheMountPath default, or the user's mountPath. The empty
+	// root is the zero value and means the feature renders nothing, whether
+	// the request was declined, taken over, or never made.
+	root string
+	dirs []RuntimeCacheDir
+	// reason and message back the warning event when the request is declined.
 	reason  string
 	message string
 }
 
 // applied reports whether the serving Pod gets the mount, the env and the prep.
-func (p runtimeCachePlan) applied() bool { return len(p.dirs) > 0 }
+// A runtime with no built-in cache list applies with no dirs: the mount is the
+// whole feature there, and the user points the runtime at it (#2636).
+func (p runtimeCachePlan) applied() bool { return p.root != "" }
+
+// runtimeCacheReservedDirs are directories the per-service cache directory
+// must never hide (#2636): the read-only weights mount, the device directory
+// and pseudo filesystems the container runtime populates, the runtime
+// directory that holds the shared-memory convention and the SGLang
+// endpoint-key tmpfs, and the prefix a clashing draft model's weights are
+// remounted under.
+var runtimeCacheReservedDirs = []string{
+	DefaultModelCachePath, "/dev", "/proc", "/sys", "/run", draftMountPathPrefix,
+}
+
+// runtimeCacheRootBlocked reports whether a cleaned root is a reserved
+// directory or sits under one, and names what the serving container keeps
+// there. Admission already refuses the dirty shapes that would clean onto
+// these; this check covers a direct write to a cluster still running the
+// previous schema, where declining with an event beats rendering a
+// Deployment the API server then rejects for duplicate mount paths.
+func runtimeCacheRootBlocked(root string) (what string, blocked bool) {
+	for _, dir := range runtimeCacheReservedDirs {
+		if root == dir || strings.HasPrefix(root, dir+"/") {
+			return "a mount of its own at " + dir, true
+		}
+	}
+	return "", false
+}
 
 // runtimeCachePlanFor decides the feature for one render, reading the claim it
 // would write once. The read happens only for a request that would otherwise be
@@ -153,10 +188,31 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 			"spec.modelCache.runtimeCache.enabled is ignored: Model %q runs on the metal-agent, which starts no serving container to keep a cache from",
 			model.Name)}
 	}
-	dirs := runtimeCacheDirsFor(backend)
-	if len(dirs) == 0 {
+	// mountPath is where the user says the image keeps its state; the empty
+	// mountPath leaves the operator's own root (#2636). The CRD schema
+	// rejects the shapes below, but a direct API write to a cluster still
+	// running the previous schema must not render a mount that hides the
+	// Pod filesystem or collides with a mount the serving container owns:
+	// admission compares the raw string, the kubelet mounts the cleaned one.
+	mountPath := cache.runtimeCacheMountPath()
+	root := runtimeCacheMountPath
+	if mountPath != "" {
+		root = path.Clean(mountPath)
+	}
+	if !strings.HasPrefix(root, "/") {
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
-			"spec.modelCache.runtimeCache.enabled is ignored: runtime %q keeps no compile or autotune cache; only vllm and sglang do, and llama.cpp needs none",
+			"spec.modelCache.runtimeCache.mountPath %q is ignored: it must be an absolute path, so the serving container can mount the per-service cache directory there",
+			mountPath)}
+	}
+	if what, blocked := runtimeCacheRootBlocked(root); blocked {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			"spec.modelCache.runtimeCache.mountPath %q is ignored: it is %s after cleaning, and the serving container has %s; the per-service cache directory cannot be mounted there",
+			mountPath, root, what)}
+	}
+	dirs := runtimeCacheDirsFor(backend)
+	if len(dirs) == 0 && mountPath == "" {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			"spec.modelCache.runtimeCache.enabled is ignored: runtime %q keeps no compile or autotune cache; only vllm and sglang do, and llama.cpp needs none. Set spec.modelCache.runtimeCache.mountPath to mount the per-service cache directory where a runtime without built-in cache variables keeps its state",
 			runtimeNameLabel(isvc))}
 	}
 	if !cachePrepIncluded(r.ModelCachePrep) {
@@ -164,12 +220,20 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	}
 	// A user mount at the operator's own path owns the feature, as with
 	// /dev/shm (#2111). Nothing is injected and nothing is declined.
-	if userMountsAt(isvc.Spec.ExtraVolumeMounts, runtimeCacheMountPath) {
+	if userMountsAt(isvc.Spec.ExtraVolumeMounts, root) {
 		return runtimeCachePlan{}
 	}
 	switch {
-	case !operatorStagesModel(isvc, backend):
+	case isvc.Spec.SkipModelInit != nil && *isvc.Spec.SkipModelInit:
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: "spec.modelCache.runtimeCache.enabled is ignored: spec.skipModelInit stages no model, so the Pod mounts no cache claim to keep the runtime's caches on"}
+	case !operatorStagesModel(isvc, backend):
+		// A runtime that stages nothing by itself (generic) reaches here when
+		// the user set a mountPath without stageModel: there is no claim in
+		// the Pod, but blaming skipModelInit would point at a field they
+		// never set (#2636 review).
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			"spec.modelCache.runtimeCache.mountPath is ignored: runtime %q stages no model by itself, so set spec.stageModel: true to mount the cache claim the per-service cache directory lives on",
+			runtimeNameLabel(isvc))}
 	case isPVCSource(model.Spec.Source), isOCISource(model.Spec.Source):
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
 			"spec.modelCache.runtimeCache.enabled is ignored: model source %q is pre-staged read-only, so no cache claim is mounted",
@@ -200,7 +264,7 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 		}
 		kept = append(kept, d)
 	}
-	if len(kept) == 0 {
+	if len(dirs) > 0 && len(kept) == 0 {
 		return runtimeCachePlan{}
 	}
 	// A prefetched claim is written by the Job in the operator's group, so a
@@ -216,7 +280,7 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 			return runtimeCachePlan{reason: ReasonRuntimeCacheFSGroupMismatch, message: runtimeCacheFSGroupMismatchMessage(*psc.FSGroup, r.DefaultFSGroup)}
 		}
 	}
-	return runtimeCachePlan{dirs: kept}
+	return runtimeCachePlan{root: root, dirs: kept}
 }
 
 // runtimeCacheFSGroupMismatchMessage explains the prefetched-fsGroup decline.
@@ -272,23 +336,24 @@ func modelCacheVolumeFor(sc modelStorageConfig, cache effectiveModelCache, mode 
 }
 
 // runtimeCacheMount returns the mount that puts the per-service directory at
-// runtimeCacheMountPath. It reuses the weights volume through a subPath, so the
-// pod never sees a sibling service's cache directory.
-func runtimeCacheMount(isvc *inferencev1alpha1.InferenceService, volume string) *corev1.VolumeMount {
+// root. It reuses the weights volume through a subPath, so the pod never sees a
+// sibling service's cache directory.
+func runtimeCacheMount(isvc *inferencev1alpha1.InferenceService, volume, root string) *corev1.VolumeMount {
 	return &corev1.VolumeMount{
 		Name:      volume,
-		MountPath: runtimeCacheMountPath,
+		MountPath: root,
 		SubPath:   runtimeCacheClaimDir(isvc),
 	}
 }
 
-// runtimeCacheEnvVars points each cache the plan keeps at the per-service directory.
-func runtimeCacheEnvVars(dirs []RuntimeCacheDir) []corev1.EnvVar {
+// runtimeCacheEnvVars points each cache the plan keeps at the per-service
+// directory under root.
+func runtimeCacheEnvVars(root string, dirs []RuntimeCacheDir) []corev1.EnvVar {
 	env := make([]corev1.EnvVar, 0, len(dirs))
 	for _, d := range dirs {
-		value := runtimeCacheMountPath
+		value := root
 		if d.Value != "" {
-			value = path.Join(runtimeCacheMountPath, d.Value)
+			value = path.Join(root, d.Value)
 		}
 		env = append(env, corev1.EnvVar{Name: d.Env, Value: value})
 	}
@@ -331,9 +396,10 @@ func runtimeCachePrepCommand(claimDir string, dirs []RuntimeCacheDir, fsGroup, o
 }
 
 // runtimeCachePrepInitContainer renders the container that creates the
-// per-service directory. It mounts the claim at the same root the serving
-// container mounts the per-service directory at, so claimDir is created under
-// it rather than mounted as a subPath that does not exist yet.
+// per-service directory. It mounts the claim whole at the default root, so
+// claimDir is created under it rather than mounted as a subPath that does not
+// exist yet. The serving container may mount claimDir at another root
+// (mountPath); that does not change where the prep writes.
 func runtimeCachePrepInitContainer(initImage, claimDir, volume string, dirs []RuntimeCacheDir, fsGroup, ownerUID int64) corev1.Container {
 	return corev1.Container{
 		Name:    runtimeCachePrepContainerName,

@@ -104,6 +104,16 @@ func (e effectiveModelCache) runtimeCacheEnabled() bool {
 	return e.spec != nil && e.spec.RuntimeCache != nil && e.spec.RuntimeCache.Enabled
 }
 
+// runtimeCacheMountPath returns the user-supplied mount path for the
+// per-service runtime cache directory (#2636), or "" when the service left it
+// unset and the operator's default root applies.
+func (e effectiveModelCache) runtimeCacheMountPath() string {
+	if e.spec == nil || e.spec.RuntimeCache == nil {
+		return ""
+	}
+	return e.spec.RuntimeCache.MountPath
+}
+
 // pvcName returns the name of the model cache PVC for the given mode. An
 // explicit claimName override (#928) wins over the operator-global mode.
 // Otherwise, in shared mode (the default, and the resolution of an empty mode)
