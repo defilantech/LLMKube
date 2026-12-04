@@ -5,6 +5,58 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/defilantech/LLMKube/compare/v0.10.19...v0.11.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* use model metadata for embedding pooling ([#2549](https://github.com/defilantech/LLMKube/issues/2549))
+* move Foreman to its own repository, Meitheal; see https://llmkube.com/docs/foreman to migrate
+
+### Features
+
+* add reclaim-down swap policy to release an idle pool's slot ([#2540](https://github.com/defilantech/LLMKube/issues/2540)) ([33111f6](https://github.com/defilantech/LLMKube/commit/33111f6d728f40a26efea425378c8e8577fd7ee7))
+* **agent:** serve one hailo:// InferenceService per host; a second one is refused with the new DeviceInUse reason (fixes [#2523](https://github.com/defilantech/LLMKube/issues/2523)) ([f60d2b7](https://github.com/defilantech/LLMKube/commit/f60d2b744641b84c8daf70de71e80379ecffe744))
+* **api:** add spec.schedulerName to place inference Pods on a named scheduler ([#2588](https://github.com/defilantech/LLMKube/issues/2588)) ([a3492e1](https://github.com/defilantech/LLMKube/commit/a3492e1a09d63e8503cb316fc41239ddc4247a4e))
+* **cli:** add --context to llmkube metal remove ([f60d2b7](https://github.com/defilantech/LLMKube/commit/f60d2b744641b84c8daf70de71e80379ecffe744))
+* **cli:** run metal join and leave on Linux hosts ([#2583](https://github.com/defilantech/LLMKube/issues/2583)) ([38fc328](https://github.com/defilantech/LLMKube/commit/38fc328d075f7c8686c9b46b6f89bd195a74e9ea))
+* **controller:** add --model-downloader=shell|go for model staging ([#2632](https://github.com/defilantech/LLMKube/issues/2632)) ([31a025c](https://github.com/defilantech/LLMKube/commit/31a025cf4ee2385514672992229daeebf1c0aeb7))
+* default embedding pooling to last when the GGUF records no pooling type ([#2608](https://github.com/defilantech/LLMKube/issues/2608)) ([b3a2972](https://github.com/defilantech/LLMKube/commit/b3a297202a5a2b40566ddd377baa5a80161f0dab))
+* keep vLLM and SGLang compile caches on the model cache across pod restarts ([#2571](https://github.com/defilantech/LLMKube/issues/2571)) ([2323285](https://github.com/defilantech/LLMKube/commit/23232856e6a337091ba02754f0d57750042bcd47))
+* **metal-agent:** serve and size hailo:// Model sources through hailo-ollama ([#2584](https://github.com/defilantech/LLMKube/issues/2584)) ([13a10f5](https://github.com/defilantech/LLMKube/commit/13a10f5673cf59d50e92e89e47029a9d29fefad6))
+* **model:** add an npu accelerator for Intel NPUs ([#2633](https://github.com/defilantech/LLMKube/issues/2633)) ([01be509](https://github.com/defilantech/LLMKube/commit/01be509646a602c8ca639d5f4505833e90d8f314))
+* **model:** add spec.reclaimPolicy to remove cached files on Model delete ([#2613](https://github.com/defilantech/LLMKube/issues/2613)) ([be8ddce](https://github.com/defilantech/LLMKube/commit/be8ddce148b55b63453702c8e22c6ac699477a98))
+* **modelfetch:** add multi-file staging and the verify/cache-prep helper modes ([#2624](https://github.com/defilantech/LLMKube/issues/2624)) ([c6a400e](https://github.com/defilantech/LLMKube/commit/c6a400e56d4d99204b13733d26036f333cdf70b9))
+* **modelfetch:** add the single-file fetch engine behind /manager fetch ([#2621](https://github.com/defilantech/LLMKube/issues/2621)) ([de7de77](https://github.com/defilantech/LLMKube/commit/de7de770b8c7c5c84e8fa40c0a0054fcc49e1dd6))
+* **modelpool:** add spec.swapDelay to hold cross-model swaps ([#2637](https://github.com/defilantech/LLMKube/issues/2637)) ([befaf90](https://github.com/defilantech/LLMKube/commit/befaf9082565ba57cdec83eb8848731754f9c635))
+* **modelrouter:** add backendModelID to choose the upstream model id ([#2614](https://github.com/defilantech/LLMKube/issues/2614)) ([5a6c281](https://github.com/defilantech/LLMKube/commit/5a6c281253bf32024f7ebc5c874c74b2ba4d16a5))
+* move Foreman to its own repository, Meitheal; see https://llmkube.com/docs/foreman to migrate ([9624317](https://github.com/defilantech/LLMKube/commit/9624317619ecf442339c66deead124f6f03b1c2c))
+* **multinode:** flush the page cache and guard MemFree while members serve ([#2570](https://github.com/defilantech/LLMKube/issues/2570)) ([795924e](https://github.com/defilantech/LLMKube/commit/795924e973f8d66b86ce7483bb36d560f41a43eb))
+* **release:** ship the metal-agent for linux/arm64 and linux/amd64 ([#2582](https://github.com/defilantech/LLMKube/issues/2582)) ([7450243](https://github.com/defilantech/LLMKube/commit/74502436cc4bc833e978da37d1563de4f8a75aab))
+* run runtime tensorfold in-cluster on GPU nodes ([#2612](https://github.com/defilantech/LLMKube/issues/2612)) ([ea68da8](https://github.com/defilantech/LLMKube/commit/ea68da8d2379ab0d57ddff03b42fc8cdfe783b02))
+
+
+### Bug Fixes
+
+* **agent:** charge an adopted engine the current estimate and clear its over-budget report ([#2595](https://github.com/defilantech/LLMKube/issues/2595)) ([60201d7](https://github.com/defilantech/LLMKube/commit/60201d74f84baf6e57cfefb1a4bbefc91f3e2ff4))
+* **cli:** llmkube metal join on Linux fails on a failed systemctl --user stop instead of leaving the old agent running, and finds its unit directory when the user's home has a space ([f60d2b7](https://github.com/defilantech/LLMKube/commit/f60d2b744641b84c8daf70de71e80379ecffe744))
+* **cli:** llmkube metal leave on Linux leaves the kubeconfig and token of a unit it did not write, refuses when it cannot read a running agent's environment, cleans up a joined unit with no --state-dir from the XDG_DATA_HOME the unit sets, and says what it left in place when it stops short after disable --now ([f60d2b7](https://github.com/defilantech/LLMKube/commit/f60d2b744641b84c8daf70de71e80379ecffe744))
+* **controller:** don't let a crash-looping replica hold a waitForIdle rollout ([#2592](https://github.com/defilantech/LLMKube/issues/2592)) ([1737e4e](https://github.com/defilantech/LLMKube/commit/1737e4e941b45e2d17db5c016f345b7350b25ab1))
+* **controller:** record the GGUF pooling type of a Model that went Ready before the field existed ([#2642](https://github.com/defilantech/LLMKube/issues/2642)) ([1992d0d](https://github.com/defilantech/LLMKube/commit/1992d0d2763e02352d4e5a3bd8c33304ce541212))
+* **metal:** apply ropeScaling, priority, evictionProtection and replicas edits on Metal ([#2545](https://github.com/defilantech/LLMKube/issues/2545)) ([20c001e](https://github.com/defilantech/LLMKube/commit/20c001e214a671a869644aab5e8d8911c37b867b))
+* **modelpool:** hold a re-activated member until its own terminating Pod is gone ([#2607](https://github.com/defilantech/LLMKube/issues/2607)) ([11ebd30](https://github.com/defilantech/LLMKube/commit/11ebd3017e060543c24b49a98c014e3634f1df11))
+* **router:** hold requests for a ModelPool member drained inside the resident-resync window ([#2589](https://github.com/defilantech/LLMKube/issues/2589)) ([956a9f9](https://github.com/defilantech/LLMKube/commit/956a9f992f0a75e471982d7169c4e5b33c30c150))
+* **router:** send an Ollama backend the tag its agent serves ([#2586](https://github.com/defilantech/LLMKube/issues/2586)) ([#2599](https://github.com/defilantech/LLMKube/issues/2599)) ([a04ac18](https://github.com/defilantech/LLMKube/commit/a04ac181e330c69fd90de0714bfc5f48706ab58b))
+* use model metadata for embedding pooling ([#2549](https://github.com/defilantech/LLMKube/issues/2549)) ([943755c](https://github.com/defilantech/LLMKube/commit/943755c383dc5ab80b7a93663d6f948a098e385e))
+
+
+### Documentation
+
+* **guides:** split the Linux host agent guide into a generic page and a Hailo-10H page; note cloud-init rewriting /etc/hosts ([f60d2b7](https://github.com/defilantech/LLMKube/commit/f60d2b744641b84c8daf70de71e80379ecffe744))
+* **metal-agent:** describe runtime platforms by LLMKube integration ([#2606](https://github.com/defilantech/LLMKube/issues/2606)) ([7fb13ed](https://github.com/defilantech/LLMKube/commit/7fb13ed18a0fc28f5e2a6ef95ac42a9819ee7514))
+* **multinode:** follow-ups to the memory guard review ([#2601](https://github.com/defilantech/LLMKube/issues/2601)) ([b62fc2c](https://github.com/defilantech/LLMKube/commit/b62fc2c08444570780643ff86142d13af6662fd1))
+* point the three-Spark ring lab at spec.multiNode.memory and use placeholder host names ([#2598](https://github.com/defilantech/LLMKube/issues/2598)) ([93f843f](https://github.com/defilantech/LLMKube/commit/93f843fbde798930b1987bbe5fcd296ff1e1c763))
+
 ## [0.10.19](https://github.com/defilantech/LLMKube/compare/v0.10.18...v0.10.19) (2026-11-18)
 
 
