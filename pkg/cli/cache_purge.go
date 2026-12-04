@@ -48,9 +48,6 @@ const (
 	// cacheKeyDirPattern matches the directory names the operator writes under
 	// the cache mount (/models/<key>, key from cachekey.Compute).
 	cacheKeyDirPattern = `^[0-9a-f]{16}$`
-	// cacheKeySegmentPattern bounds a key to one path segment that cannot be
-	// read as a flag.
-	cacheKeySegmentPattern = `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`
 )
 
 // Both cache-access paths, the purge and the inspector, create their pod,
@@ -69,10 +66,7 @@ var (
 	}
 )
 
-var (
-	cacheKeyDirRe     = regexp.MustCompile(cacheKeyDirPattern)
-	cacheKeySegmentRe = regexp.MustCompile(cacheKeySegmentPattern)
-)
+var cacheKeyDirRe = regexp.MustCompile(cacheKeyDirPattern)
 
 // purgeOutcome is what one PVC's purge did.
 type purgeOutcome struct {
@@ -89,15 +83,10 @@ func (o purgeOutcome) isEmpty() bool {
 	return len(o.Removed) == 0 && len(o.Absent) == 0 && len(o.Skipped) == 0
 }
 
-// validateCacheKey rejects any key that is not a single path segment. The key
-// is interpolated into a shell command run as root inside a pod, so a key that
-// could contain a separator or start with a dash is the one thing standing
-// between "delete this entry" and "delete the volume".
+// validateCacheKey rejects any key that is not a single path segment; the
+// check is cachekey.ValidateSegment, shared with the controller's reclaim Job.
 func validateCacheKey(key string) error {
-	if !cacheKeySegmentRe.MatchString(key) {
-		return fmt.Errorf("invalid cache key %q: expected a single path segment", key)
-	}
-	return nil
+	return cachekey.ValidateSegment(key)
 }
 
 // purgeTarget is a cache claim a purge may act on. UserOwned marks a claim a
@@ -483,16 +472,8 @@ func deleteCachePaths(
 		return nil, nil, nil
 	}
 
-	quoted := make([]string, len(paths))
-	for i, p := range paths {
-		quoted[i] = "'" + p + "'"
-	}
-	script := `for p in ` + strings.Join(quoted, " ") + `; do ` +
-		`if [ -e "$p" ]; then rm -rf "$p" && echo "removed $p" || exit 1; ` +
-		`else echo "absent $p"; fi; done`
-
 	output, err := purgeExec(ctx, cfg, clientset, namespace, podName, "purge",
-		[]string{"sh", "-c", script})
+		[]string{"sh", "-c", cachekey.RemoveScript(paths)})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to remove cache entries: %w", err)
 	}
@@ -520,14 +501,8 @@ func verifyCachePathsGone(
 	ctx context.Context, cfg *rest.Config, clientset kubernetes.Interface,
 	namespace, podName string, paths []string,
 ) error {
-	quoted := make([]string, len(paths))
-	for i, p := range paths {
-		quoted[i] = "'" + p + "'"
-	}
-	script := `for p in ` + strings.Join(quoted, " ") + `; do [ -e "$p" ] && echo "still $p"; done; exit 0`
-
 	output, err := purgeExec(ctx, cfg, clientset, namespace, podName, "purge",
-		[]string{"sh", "-c", script})
+		[]string{"sh", "-c", cachekey.StillPresentScript(paths)})
 	if err != nil {
 		return fmt.Errorf("failed to verify the cache entries were removed: %w", err)
 	}

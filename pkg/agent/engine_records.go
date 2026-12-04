@@ -70,6 +70,10 @@ type engineRecord struct {
 	// AdmittedBytes is the memory estimate the engine was admitted with, so an
 	// agent that adopts it counts that memory as committed (#2080).
 	AdmittedBytes uint64 `json:"admittedBytes,omitempty"`
+	// Hailo says whether the engine serves a hailo:// source, so an agent
+	// that adopts it restores the Hailo device's owner. Nil in a record
+	// written before the field existed.
+	Hailo *bool `json:"hailo,omitempty"`
 }
 
 // executablePaths are the paths the engine was recorded under, resolved and
@@ -124,11 +128,12 @@ func (s *engineRecordStore) WriteRunning(p *ManagedProcess) error {
 	if err != nil {
 		return err
 	}
+	hailo := p.Hailo
 	rec := engineRecord{
 		Namespace: p.Namespace, Name: p.Name, State: engineRecordRunning, PID: p.PID, StartToken: tok,
 		Port: p.Port, Runtime: p.Runtime, ModelPath: p.ModelPath, ModelID: p.ModelID, SpecHash: p.SpecHash,
 		Priority: p.Priority, EvictionProtection: p.EvictionProtection, StartedAt: p.StartedAt,
-		AdmittedBytes: p.AdmittedBytes,
+		AdmittedBytes: p.AdmittedBytes, Hailo: &hailo,
 	}
 	if prev, ok := s.read(p.Namespace, p.Name); ok && prev.PID == p.PID {
 		rec.Executable, rec.LaunchPath = prev.Executable, prev.LaunchPath

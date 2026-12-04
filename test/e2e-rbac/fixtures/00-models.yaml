@@ -42,6 +42,24 @@ spec:
   hardware:
     accelerator: cpu
 ---
+# reclaimPolicy: Delete puts the reclaim finalizer on the Model. When the run
+# deletes the fixtures, the controller lists the InferenceServices, Models and
+# pods that could still use the cached files, stops this Model's prefetch Job
+# and creates the cleanup Job (#2454). The source is the one the two Models
+# above use, so the "another Model shares the directory" wait runs too. No
+# InferenceService references this Model.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: rbac-reclaim
+spec:
+  source: https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+  format: gguf
+  prefetch: true
+  reclaimPolicy: Delete
+  hardware:
+    accelerator: cpu
+---
 # A statically bound claim, so the pvc:// Model reaches Ready without a
 # consumer pod (kind's default class binds on first consumer).
 apiVersion: v1

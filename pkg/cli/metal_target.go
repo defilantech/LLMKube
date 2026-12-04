@@ -58,7 +58,7 @@ type metalTarget struct {
 
 // loadMetalTarget reads the kubeconfig context contextFlag names, else the
 // current one, the way kubectl does ($KUBECONFIG, else ~/.kube/config). It
-// refuses a cluster entry the Mac could not trust on its own: one that skips
+// refuses a cluster entry the host could not trust on its own: one that skips
 // TLS verification or has no CA.
 func loadMetalTarget(namespaceFlag, serverFlag, contextFlag string) (*metalTarget, error) {
 	cfg, ns, contextName, err := loadMetalAdminConfigForContext(namespaceFlag, contextFlag)
@@ -70,7 +70,7 @@ func loadMetalTarget(namespaceFlag, serverFlag, contextFlag string) (*metalTarge
 	}
 	if cfg.Insecure {
 		return nil, errors.New("the kubeconfig's cluster entry sets insecure-skip-tls-verify, so there is no " +
-			"certificate authority to give the Mac; use a kubeconfig with certificate-authority-data")
+			"certificate authority to give the host; use a kubeconfig with certificate-authority-data")
 	}
 	caPEM := cfg.CAData
 	if len(caPEM) == 0 && cfg.CAFile != "" {
@@ -80,7 +80,7 @@ func loadMetalTarget(namespaceFlag, serverFlag, contextFlag string) (*metalTarge
 	}
 	if len(caPEM) == 0 {
 		return nil, errors.New("the kubeconfig's cluster entry has no certificate authority " +
-			"(certificate-authority-data or certificate-authority); the Mac trusts only the CA in the join string, " +
+			"(certificate-authority-data or certificate-authority); the host trusts only the CA in the join string, " +
 			"so token create needs one")
 	}
 	cas, err := parseCertificates(caPEM)
@@ -102,10 +102,11 @@ func loadMetalTarget(namespaceFlag, serverFlag, contextFlag string) (*metalTarge
 	}, nil
 }
 
-// loadMetalAdminConfig returns the current context's client config and the
-// namespace: namespaceFlag, else the context's, else "default".
-func loadMetalAdminConfig(namespaceFlag string) (*rest.Config, string, error) {
-	cfg, ns, _, err := loadMetalAdminConfigForContext(namespaceFlag, "")
+// loadMetalAdminConfig returns the client config of the kubeconfig context
+// contextFlag names, else the current one, and the namespace: namespaceFlag,
+// else the context's, else "default".
+func loadMetalAdminConfig(namespaceFlag, contextFlag string) (*rest.Config, string, error) {
+	cfg, ns, _, err := loadMetalAdminConfigForContext(namespaceFlag, contextFlag)
 	return cfg, ns, err
 }
 
@@ -178,9 +179,9 @@ func parseCertificates(pemBytes []byte) ([]*x509.Certificate, error) {
 }
 
 // resolveJoinTLS reads the API server's certificate and returns the CA and
-// the TLS server name the Mac must use. It checks Server, the address the
-// Mac will dial. When that is not reachable from here (a --server only the
-// Mac can reach), it refuses unless assumeSameServer, in which case it reads
+// the TLS server name the host must use. It checks Server, the address the
+// host will dial. When that is not reachable from here (a --server only the
+// host can reach), it refuses unless assumeSameServer, in which case it reads
 // the certificate from the kubeconfig's server instead, unverified to be the
 // same API server. explicit is --tls-server-name.
 func resolveJoinTLS(ctx context.Context, t *metalTarget, explicit string, assumeSameServer bool,
@@ -218,14 +219,14 @@ func resolveJoinTLS(ctx context.Context, t *metalTarget, explicit string, assume
 	}
 	if name != "" && explicit == "" {
 		// The certificate came from a handshake that sent the server's host
-		// (or no name at all); the Mac will send name. An API server with
+		// (or no name at all); the host will send name. An API server with
 		// --tls-sni-cert-key, or a proxy that routes by SNI, can present
-		// another certificate for it, so check what the Mac will get.
+		// another certificate for it, so check what the host will get.
 		if err := verifyJoinTLS(ctx, probed, name, ca); err != nil {
 			return nil, "", err
 		}
 		_, _ = fmt.Fprintf(log, "the API server's certificate does not cover %s; "+
-			"the Mac will verify it as %q (tls-server-name)\n",
+			"the host will verify it as %q (tls-server-name)\n",
 			u.Hostname(), name)
 	}
 	return ca, name, nil
@@ -266,7 +267,7 @@ func fetchServerChain(ctx context.Context, server, sni string, cas []*x509.Certi
 	return conn.ConnectionState().PeerCertificates, nil
 }
 
-// verifyJoinTLS completes a TLS handshake with server the way the Mac will:
+// verifyJoinTLS completes a TLS handshake with server the way the host will:
 // sending sni as the server name and trusting only ca, the one CA the join
 // string carries. Like fetchServerChain, it sends no request.
 func verifyJoinTLS(ctx context.Context, server, sni string, ca *x509.Certificate) error {
@@ -279,13 +280,13 @@ func verifyJoinTLS(ctx context.Context, server, sni string, ca *x509.Certificate
 	}
 	var verr *tls.CertificateVerificationError
 	if errors.As(err, &verr) {
-		return fmt.Errorf("%s presents a different certificate when asked for TLS server name %q, as the Mac "+
+		return fmt.Errorf("%s presents a different certificate when asked for TLS server name %q, as the host "+
 			"will ask, and it does not verify for that name against the certificate authority the join string "+
-			"would carry (%w), so the Mac could not join. Pass --tls-server-name with a name the API server "+
+			"would carry (%w), so the host could not join. Pass --tls-server-name with a name the API server "+
 			"presents a matching certificate for, or --server with an address its certificate covers",
 			server, sni, err)
 	}
-	return fmt.Errorf("TLS handshake with %s sending server name %q, as the Mac will: %w", server, sni, err)
+	return fmt.Errorf("TLS handshake with %s sending server name %q, as the host will: %w", server, sni, err)
 }
 
 // dialServerTLS completes a TLS handshake with server's host and port (443
@@ -315,7 +316,7 @@ func dialServerTLS(ctx context.Context, server string, cfg *tls.Config) (*tls.Co
 }
 
 // chooseJoinTLS picks the kubeconfig CA certificate that verifies the
-// server's leaf on its own (the Mac will trust exactly that one) and the TLS
+// server's leaf on its own (the host will trust exactly that one) and the TLS
 // server name: explicit if given (it must be in the leaf), none if the
 // leaf covers host, else "kubernetes" if the leaf covers that (every
 // kubeadm-style API server certificate does), else an error listing what

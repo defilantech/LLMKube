@@ -187,6 +187,13 @@ spec:
                       it resolves to devic.es/dri-render rather than amd.com/gpu, since
                       the two runtimes share the same physical device on single-GPU AMD
                       nodes. The tiers differ only in the container image they select.
+                      "npu" is a neural processing unit, such as the Intel NPU in Core Ultra
+                      processors, reached through /dev/accel. It resolves to
+                      npu.intel.com/accel, the resource Intel's NPU device plugin advertises
+                      (gpu.resourceName overrides it for another vendor's plugin): the
+                      readiness check looks for a node advertising it, and the pod requests
+                      one, so the plugin mounts the device. It currently pairs with the
+                      generic runtime.
                     enum:
                     - cpu
                     - metal
@@ -194,6 +201,7 @@ spec:
                     - rocm
                     - intel
                     - vulkan
+                    - npu
                     type: string
                   gpu:
                     description: GPU specifies GPU device requirements
@@ -1697,6 +1705,40 @@ spec:
               quantization:
                 description: Quantization describes the quantization level (e.g.,
                   Q4_0, Q5_K_M, F16)
+                type: string
+              reclaimPolicy:
+                default: Retain
+                description: |-
+                  ReclaimPolicy says what happens to this Model's cached files when the
+                  Model is deleted, like a PersistentVolume's reclaim policy.
+
+                  - "Retain" (default): the files stay in the cache. Remove them with
+                    `llmkube cache clear`.
+                  - "Delete": the controller holds the Model with a finalizer and removes
+                    its cache directory from each cache claim that can hold it (the claim
+                    spec.modelCache.claimName names, the claims in status.prefetch, else
+                    the shared cache), with a short Job per claim. The directory is kept
+                    while an InferenceService in the namespace still references this
+                    Model, while a pod of this Model still mounts the claim, or while
+                    another Model has the same cache key: two Models with the same source
+                    share one directory. A Model that is itself being deleted with
+                    Delete does not count, so two such Models do not wait on each other.
+                    The controller then waits, and
+                    after the operator's --model-reclaim-timeout it lets the Model go and
+                    records a Warning event naming what was left behind.
+
+                  For a local source (file:// or an absolute path) the controller also
+                  removes the copy it keeps on its own cache volume, unless another
+                  Model, in any namespace, has the same source and is not itself being
+                  deleted with Delete.
+
+                  Delete removes nothing for a Model with no cache directory of its own:
+                  a metal or hailo:// Model, a pvc:// or oci:// source, a Hugging
+                  Face repository ID without spec.files, which the runtime downloads
+                  itself.
+                enum:
+                - Retain
+                - Delete
                 type: string
               refreshPolicy:
                 default: IfNotPresent

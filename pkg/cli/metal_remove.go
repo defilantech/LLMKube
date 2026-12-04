@@ -30,46 +30,48 @@ import (
 )
 
 func newMetalRemoveCommand() *cobra.Command {
-	var namespace string
+	var namespace, kubeContext string
 	var includeUnlabeled bool
 	cmd := &cobra.Command{
-		Use:   "remove <mac-name>",
-		Short: "Revoke a Mac and delete its objects",
-		Long: `Revoke a Mac's access to the cluster and delete what 'llmkube metal token create'
+		Use:   "remove <host-name>",
+		Short: "Revoke a host and delete its objects",
+		Long: `Revoke a host's access to the cluster and delete what 'llmkube metal token create'
 made for it.
 
-The Mac's ServiceAccount goes first, and the command waits until it is gone:
-that revokes every token the Mac holds, including ones it minted for itself.
+The host's ServiceAccount goes first, and the command waits until it is gone:
+that revokes every token the host holds, including ones it minted for itself.
 A token used in the last ~10 seconds can keep working for up to ~10 seconds
-more (the API server caches successful authentications). Then the per-Mac
+more (the API server caches successful authentications). Then the per-host
 Role, both RoleBindings, the Lease, the join Secret and the MetalNode are
 deleted. The shared llmkube-metal-agent Role stays. Objects that are already
 gone are skipped, so running it twice is fine.
 
-Only objects labeled inference.llmkube.dev/metal-node=<mac-name> are deleted.
-Anything else with one of the Mac's names (another app's Lease, objects
-labeled for another Mac, objects applied by hand) is left in place and
-listed. The Lease is also deleted, with a warning, when the Mac's MetalNode,
-labeled for the Mac, names it as its Lease: the Mac can change its Lease's
-labels. --include-unlabeled also deletes unlabeled objects with the Mac's
-names, for a Mac set up by hand. Apart from that Lease, objects labeled for
-another Mac are never deleted. If the ServiceAccount is left in place, nothing
+Only objects labeled inference.llmkube.dev/metal-node=<host-name> are deleted.
+Anything else with one of the host's names (another app's Lease, objects
+labeled for another host, objects applied by hand) is left in place and
+listed. The Lease is also deleted, with a warning, when the host's MetalNode,
+labeled for the host, names it as its Lease: the host can change its Lease's
+labels. --include-unlabeled also deletes unlabeled objects with the host's
+names, for a host set up by hand. Apart from that Lease, objects labeled for
+another host are never deleted. If the ServiceAccount is left in place, nothing
 was revoked and the command fails.
 
-This does not stop the agent on the Mac.`,
+This does not stop the agent on the host.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runMetalRemove(cmd, args[0], namespace, includeUnlabeled)
+			return runMetalRemove(cmd, args[0], namespace, kubeContext, includeUnlabeled)
 		},
 	}
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "",
-		"Namespace of the Mac's objects (default: the kubeconfig context's namespace, else default)")
+		"Namespace of the host's objects (default: the kubeconfig context's namespace, else default)")
+	cmd.Flags().StringVar(&kubeContext, "context", "",
+		"Kubeconfig context to remove the host from (default: the current context)")
 	cmd.Flags().BoolVar(&includeUnlabeled, "include-unlabeled", false,
-		"Also delete unlabeled objects with the Mac's names (a Mac whose objects were applied by hand)")
+		"Also delete unlabeled objects with the host's names (a host whose objects were applied by hand)")
 	return cmd
 }
 
-func runMetalRemove(cmd *cobra.Command, mac, namespaceFlag string, includeUnlabeled bool) error {
+func runMetalRemove(cmd *cobra.Command, mac, namespaceFlag, contextFlag string, includeUnlabeled bool) error {
 	if err := validateMacName(mac); err != nil {
 		return err
 	}
@@ -77,7 +79,7 @@ func runMetalRemove(cmd *cobra.Command, mac, namespaceFlag string, includeUnlabe
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cfg, namespace, err := loadMetalAdminConfig(namespaceFlag)
+	cfg, namespace, err := loadMetalAdminConfig(namespaceFlag, contextFlag)
 	if err != nil {
 		return err
 	}
@@ -92,8 +94,8 @@ func runMetalRemove(cmd *cobra.Command, mac, namespaceFlag string, includeUnlabe
 	return metalRemove(ctx, c, namespace, mac, includeUnlabeled, cmd.OutOrStdout(), cmd.ErrOrStderr())
 }
 
-// metalRemove deletes the Mac's objects, ServiceAccount first, but only
-// those labeled for this Mac (and, with includeUnlabeled, unlabeled ones with
+// metalRemove deletes the host's objects, ServiceAccount first, but only
+// those labeled for this host (and, with includeUnlabeled, unlabeled ones with
 // its names). It never deletes the shared Role. Removed and skipped objects
 // go to out, warnings to log. It fails when the ServiceAccount was left in
 // place, because then nothing was revoked.
@@ -114,7 +116,7 @@ func metalRemove(ctx context.Context, c client.Client, namespace, mac string, in
 		owner := t.obj.GetLabels()[inferencev1alpha1.LabelMetalNode]
 		claimed := false
 		if owner != mac && t.kind == "Lease" {
-			// The Mac may change its Lease's labels; its MetalNode decides.
+			// The host may change its Lease's labels; its MetalNode decides.
 			if claimed, err = metalNodeClaimsLease(ctx, c, namespace, n); err != nil {
 				return err
 			}
@@ -131,7 +133,7 @@ func metalRemove(ctx context.Context, c client.Client, namespace, mac string, in
 		default:
 			why := "not labeled " + inferencev1alpha1.LabelMetalNode + "=" + mac
 			if owner != "" {
-				why = "it belongs to Mac " + owner
+				why = "it belongs to host " + owner
 			} else {
 				skippedUnlabeled = true
 			}
@@ -154,18 +156,18 @@ func metalRemove(ctx context.Context, c client.Client, namespace, mac string, in
 		if err := waitGone(ctx, c, t.obj); err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(out, "removed ServiceAccount %s/%s: the Mac's tokens are revoked "+
+		_, _ = fmt.Fprintf(out, "removed ServiceAccount %s/%s: the host's tokens are revoked "+
 			"(one used in the last ~10 s may work ~10 s longer)\n", namespace, n.ServiceAccount)
 	}
 	if removed == 0 && !skippedSA && !skippedUnlabeled {
-		_, _ = fmt.Fprintf(out, "nothing to remove for Mac %s in namespace %s\n", mac, namespace)
+		_, _ = fmt.Fprintf(out, "nothing to remove for host %s in namespace %s\n", mac, namespace)
 	}
 	if skippedUnlabeled {
-		_, _ = fmt.Fprintf(log, "unlabeled objects were left in place; if they are this Mac's (applied by hand), "+
+		_, _ = fmt.Fprintf(log, "unlabeled objects were left in place; if they are this host's (applied by hand), "+
 			"rerun with --include-unlabeled\n")
 	}
 	if skippedSA {
-		return fmt.Errorf("ServiceAccount %s/%s is not this Mac's, so it was left in place and the Mac's tokens "+
+		return fmt.Errorf("ServiceAccount %s/%s is not this host's, so it was left in place and the host's tokens "+
 			"are NOT revoked", namespace, n.ServiceAccount)
 	}
 	return nil

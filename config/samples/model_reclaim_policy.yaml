@@ -1,0 +1,31 @@
+# reclaimPolicy: remove a Model's cached files when the Model is deleted
+# (#2454).
+#
+# With spec.reclaimPolicy: Delete the controller holds a deleted Model with a
+# finalizer, removes its cache directory from the cache claim with a short Job,
+# and then lets the Model go. That covers the delete a GitOps tool makes when
+# the manifest leaves the repository, which `llmkube cache clear` cannot.
+#
+# Notes:
+# - The default is Retain: the files stay, as they always have.
+# - The directory is kept while an InferenceService in the namespace still
+#   references the Model, or while another Model has the same source (two
+#   Models with one source share one directory). The Model then waits in
+#   Terminating; delete the service first, or with it.
+# - The wait ends at the operator's --model-reclaim-timeout (10m by default).
+#   The Model is then released and a Warning event, ModelCacheLeftBehind,
+#   names the directories that are still there. Once nothing uses them,
+#   `llmkube cache clear --orphaned` removes them from the shared cache.
+# - The cleanup Job runs under the restricted Pod Security profile, as the
+#   init image's user. Files a serving pod wrote under its own runAsUser are
+#   not removable by it and are reported the same way.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: llama-3b-reclaim
+  namespace: default
+spec:
+  source: hf://bartowski/Llama-3.2-3B-Instruct-GGUF/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+  format: gguf
+  prefetch: true
+  reclaimPolicy: Delete

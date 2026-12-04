@@ -104,8 +104,8 @@ func runDelete(opts *deleteOptions) error {
 	var stagedClaims []string
 	if opts.purgeCache {
 		// Resolve the key, the Model's own claim and the claims before
-		// deleting: the Model has no finalizer, so nothing of it can be read
-		// after, and in perService mode the claim is owner-ref'd to the
+		// deleting: a Model with the default reclaimPolicy has no finalizer, so
+		// nothing of it can be read after, and in perService mode the claim is owner-ref'd to the
 		// InferenceService and is collected with it.
 		purgeModel := &inferencev1alpha1.Model{}
 		if err := k8sClient.Get(ctx, client.ObjectKey{Name: opts.name, Namespace: opts.namespace}, purgeModel); err != nil {

@@ -67,6 +67,12 @@ controllerManager:
   # disable.
   reconcileTimeout: "15m"
 
+  # How long after its deletion a Model with spec.reclaimPolicy Delete is held
+  # while its cache directory is removed (#2454). When the time is up the
+  # Model is released and a Warning event names the directories left behind.
+  # "0s" means the operator's default, 10m: a Model is never held for good.
+  modelReclaimTimeout: "10m"
+
   # Resource limits and requests
   resources:
     limits:

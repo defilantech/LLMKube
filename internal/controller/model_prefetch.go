@@ -1247,6 +1247,38 @@ func (r *ModelReconciler) activeStager(ctx context.Context, namespace string, sp
 			blockers = append(blockers, fmt.Sprintf("prefetch job %q%s", job.Name, ownerModelSuffix(job)))
 		}
 	}
+	// A cleanup Job that removes this directory (spec.reclaimPolicy, #2454)
+	// blocks the same way: a download must not start under an rm.
+	reclaims := &batchv1.JobList{}
+	if err := reader.List(ctx, reclaims, client.InNamespace(namespace),
+		client.MatchingLabels{labelComponent: reclaimComponent}); err != nil {
+		return "", fmt.Errorf("listing reclaim jobs: %w", err)
+	}
+	for i := range reclaims.Items {
+		job := &reclaims.Items[i]
+		if !prefetchJobActive(job) || cacheClaimName(&job.Spec.Template.Spec) != claim {
+			continue
+		}
+		if reclaimRemoves(job.Annotations, cacheDir) {
+			blockers = append(blockers, fmt.Sprintf("reclaim job %q%s", job.Name, ownerModelSuffix(job)))
+		}
+	}
+	// As for a prefetch below: a cleanup pod can outlive its Job (a Job
+	// deleted mid-run), and it still removes the directory.
+	reclaimPods := &corev1.PodList{}
+	if err := reader.List(ctx, reclaimPods, client.InNamespace(namespace),
+		client.MatchingLabels{labelComponent: reclaimComponent}); err != nil {
+		return "", fmt.Errorf("listing reclaim pods: %w", err)
+	}
+	for i := range reclaimPods.Items {
+		pod := &reclaimPods.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if cacheClaimName(&pod.Spec) == claim && reclaimRemoves(pod.Annotations, cacheDir) {
+			blockers = append(blockers, fmt.Sprintf("reclaim pod %q (job %q)", pod.Name, pod.Labels["batch.kubernetes.io/job-name"]))
+		}
+	}
 	pods := &corev1.PodList{}
 	if err := reader.List(ctx, pods, client.InNamespace(namespace), selector); err != nil {
 		return "", fmt.Errorf("listing prefetch pods: %w", err)

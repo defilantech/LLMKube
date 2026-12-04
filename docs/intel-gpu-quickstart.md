@@ -148,6 +148,126 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - `prompt_per_second` is prompt token throughput.
 - `predicted_per_second` is generation throughput.
 
+## Serving on an Intel NPU
+
+Core Ultra processors carry an NPU, which the `intel_vpu` kernel driver exposes
+as `/dev/accel/accel*`. It suits small encoder workloads such as embeddings,
+rerank and speech-to-text. Set `accelerator: npu` on the Model and serve it
+with `runtime: generic` and an image that targets the NPU, such as OpenVINO
+Model Server.
+
+### Prerequisites
+
+- `intel_vpu` loaded on the node, so `/dev/accel/accel0` exists.
+- Intel's [NPU device plugin](https://github.com/intel/intel-device-plugins-for-kubernetes/tree/main/cmd/npu_plugin),
+  installed with its NFD overlay or through the Intel Device Plugin Operator
+  (`NpuDevicePlugin`). It advertises `npu.intel.com/accel` and mounts the
+  device into any container that requests it.
+
+Check that a node advertises it:
+
+```bash
+kubectl get nodes -o custom-columns=NAME:.metadata.name,NPU:.status.allocatable."npu\.intel\.com/accel"
+```
+
+### What `accelerator: npu` does
+
+- `status.acceleratorReady` is true only when a node advertises
+  `npu.intel.com/accel`.
+- By default the pod requests one `npu.intel.com/accel`, so the plugin mounts
+  `/dev/accel` and the pod needs no `hostPath` volume and no `privileged`
+  security context.
+- With no `hardware.gpu.count` set, nothing from the GPU path applies: no GPU
+  taint toleration, no render group from `--dri-render-gid`, and no `GPUQuota`
+  charge. A tainted node needs its toleration set by hand (see
+  [A tainted NPU node](#a-tainted-npu-node)).
+- Setting `hardware.gpu.count`, or `spec.resources.gpu` on the
+  InferenceService, requests that many `npu.intel.com/accel`, adds the device
+  taint toleration and charges that many to `GPUQuota`. Use it on a node with
+  more than one NPU, or once the plugin's sharing is raised (below).
+- `hardware.gpu.resourceName` overrides `npu.intel.com/accel` in both the
+  readiness check and the pod request, for another vendor's NPU plugin.
+- It currently pairs with the `generic` runtime. Other runtimes are not
+  rejected, but they select their own GPU or CPU images.
+
+### Example: OpenVINO Model Server embeddings
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: embed
+spec:
+  source: hf://OpenVINO/Qwen3-Embedding-0.6B-int8-ov
+  format: custom
+  hardware:
+    accelerator: npu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: embed
+spec:
+  modelRef: embed
+  runtime: generic
+  skipModelInit: true
+  mode: embedding
+  image: openvino/model_server:2026.4.1-gpu
+  args: [--source_model, OpenVINO/Qwen3-Embedding-0.6B-int8-ov, --task, embeddings,
+         --target_device, NPU, --pooling, LAST, --max_length, "4096", --truncate, "true",
+         --model_repository_path, /tmp/models, --cache_dir, /tmp/ov-cache, --rest_port, "8080"]
+```
+
+The scheduler places the pod on a node that advertises `npu.intel.com/accel`,
+so a `nodeSelector` is only needed to pick one NPU node out of several.
+
+OVMS runs as the image's non-root user (uid 5000), and with the device plugin
+the pod needs no `privileged` security context, so `--model_repository_path`
+and `--cache_dir` have to point at a directory that user can write. The example
+uses `/tmp`. `/models` does not work: with `skipModelInit: true` LLMKube mounts
+no model cache in the pod, so `/models` is a path in the image that user cannot
+write (`Permission denied`), and where LLMKube does stage a model, it mounts
+`/models` read-only in the serving container.
+
+Under `/tmp` the model is downloaded again whenever the container restarts. To
+keep it, mount a volume that user can write through `extraVolumes` and
+`extraVolumeMounts` (a claim may need `spec.podSecurityContext.fsGroup`), and
+point both paths at it.
+
+If the server runs as a non-root user and the node's `/dev/accel/accel0` is
+group-owned (for example `render`, mode `0660`), add that group's GID through
+`spec.podSecurityContext.supplementalGroups`.
+
+### A tainted NPU node
+
+`accelerator: npu` adds no toleration. On a node with a `NoSchedule` taint, for
+example a Core Ultra node tainted `gpu.intel.com/i915=present:NoSchedule` for
+its iGPU, the pod stays Pending, and only its `FailedScheduling` event names the
+taint. Add the toleration to the
+InferenceService:
+
+```yaml
+spec:
+  tolerations:
+    - key: gpu.intel.com/i915
+      operator: Equal
+      value: present
+      effect: NoSchedule
+```
+
+`spec.tolerations` reaches the pod of every InferenceService, GPU or not.
+
+### One pod per NPU by default
+
+The plugin's `-shared-dev-num` flag defaults to `1`, so a node with one NPU
+advertises one `npu.intel.com/accel`. A second NPU pod on that node stays
+Pending with `Insufficient npu.intel.com/accel` until the first one goes away.
+To let several pods share the device, start the plugin with
+`-shared-dev-num=N`, or set `sharedDevNum: N` on the `NpuDevicePlugin`
+resource when it is installed through the operator. With
+`hardware.gpu.resourceName` overridden, the pod still stays Pending, but the
+Model's waiting message does not name the resource.
+
 ## Troubleshooting
 
 ### ErrImagePull for Intel runtime

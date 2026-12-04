@@ -99,6 +99,12 @@ func gpuTolerationKeyForSpec(model *inferencev1alpha1.Model) string {
 }
 
 func resolveGPUResourceName(model *inferencev1alpha1.Model) corev1.ResourceName {
+	// First, so a GPU vendor left on the Model cannot point the readiness check
+	// at a GPU resource the pod does not request (apiutil.GPUResourceName
+	// resolves npu the same way).
+	if apiutil.IsNPU(model) {
+		return apiutil.NPUResourceName
+	}
 	if model != nil && model.Spec.Hardware != nil {
 		if strings.EqualFold(model.Spec.Hardware.Accelerator, acceleratorIntel) {
 			return resolveIntelGPUResourceName()
@@ -149,6 +155,7 @@ func detectInsufficientGPUResource(message string) (corev1.ResourceName, bool) {
 		intelGPUResourceNameI915,
 		intelGPUResourceNameXE,
 		vulkanDRIResourceName,
+		apiutil.NPUResourceName,
 	}
 
 	configuredIntelResource := resolveIntelGPUResourceName()

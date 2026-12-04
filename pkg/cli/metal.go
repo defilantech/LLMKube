@@ -35,13 +35,13 @@ import (
 
 const (
 	// metalSharedRoleName is the audited agent Role in
-	// deployment/macos/metal-agent-rbac.yaml, shared by every Mac in a
+	// deployment/macos/metal-agent-rbac.yaml, shared by every host in a
 	// namespace.
 	metalSharedRoleName = "llmkube-metal-agent"
-	// metalNamePrefix starts the names of a Mac's ServiceAccount, Role,
+	// metalNamePrefix starts the names of a host's ServiceAccount, Role,
 	// RoleBindings and join Secret.
 	metalNamePrefix = "llmkube-metal-"
-	// metalSharedBindingSuffix ends the name of the Mac's RoleBinding to the
+	// metalSharedBindingSuffix ends the name of the host's RoleBinding to the
 	// shared Role.
 	metalSharedBindingSuffix = "-shared"
 	// metalManagedBy is the app.kubernetes.io/managed-by value on everything
@@ -53,8 +53,8 @@ const (
 	metalLeaseDurationSeconds = int32(45)
 )
 
-// metalNames are the objects that make up one Mac in a namespace, all
-// derived from the Mac's name.
+// metalNames are the objects that make up one host in a namespace, all
+// derived from the host's name.
 type metalNames struct {
 	Mac            string
 	ServiceAccount string
@@ -80,20 +80,20 @@ func newMetalNames(mac string) metalNames {
 	}
 }
 
-// validateMacName checks <mac-name> before any API call. It is a DNS-1123
+// validateMacName checks <host-name> before any API call. It is a DNS-1123
 // label (it is also a label value), and it must not derive names that
-// belong to something else: "agent" would make the Mac's Role and
+// belong to something else: "agent" would make the host's Role and
 // RoleBinding the shared llmkube-metal-agent ones, and "x-shared" would make
-// them Mac x's shared RoleBinding.
+// them host x's shared RoleBinding.
 func validateMacName(mac string) error {
 	if errs := validation.IsDNS1123Label(mac); len(errs) > 0 {
-		return fmt.Errorf("invalid Mac name %q: %s", mac, strings.Join(errs, "; "))
+		return fmt.Errorf("invalid host name %q: %s", mac, strings.Join(errs, "; "))
 	}
 	if metalNamePrefix+mac == metalSharedRoleName {
-		return fmt.Errorf("invalid Mac name %q: it would reuse the shared %s Role's name", mac, metalSharedRoleName)
+		return fmt.Errorf("invalid host name %q: it would reuse the shared %s Role's name", mac, metalSharedRoleName)
 	}
 	if strings.HasSuffix(mac, metalSharedBindingSuffix) {
-		return fmt.Errorf("invalid Mac name %q: a name ending in %q collides with another Mac's shared RoleBinding",
+		return fmt.Errorf("invalid host name %q: a name ending in %q collides with another host's shared RoleBinding",
 			mac, metalSharedBindingSuffix)
 	}
 	return nil
@@ -106,7 +106,7 @@ func metalLabels(mac string) map[string]string {
 	}
 }
 
-// metalPerMacRules is the per-Mac Role: only the Mac's own objects, all by
+// metalPerMacRules is the per-host Role: only the host's own objects, all by
 // resourceNames. Minting its own token (self-renewal), reading its
 // MetalNode, renewing its Lease, and deleting its join Secret once (which
 // kills the join token). The audited shared Role carries everything else.
@@ -164,35 +164,35 @@ func metalScheme() (*runtime.Scheme, error) {
 }
 
 // errNotMetalManaged refuses to take over an object with a derived name that
-// was not created for this Mac.
+// was not created for this host.
 func errNotMetalManaged(kind string, obj client.Object, mac string) error {
 	if other := obj.GetLabels()[inferencev1alpha1.LabelMetalNode]; other != "" {
-		return fmt.Errorf("%s %s/%s already exists and belongs to Mac %q (labeled %s=%s), not %q; "+
+		return fmt.Errorf("%s %s/%s already exists and belongs to host %q (labeled %s=%s), not %q; "+
 			"llmkube will not take it over", kind, obj.GetNamespace(), obj.GetName(), other,
 			inferencev1alpha1.LabelMetalNode, other, mac)
 	}
 	return fmt.Errorf("%s %s/%s already exists and is not labeled %s=%s, so llmkube will not take it over; "+
-		"delete it, or label it if it really is this Mac's (kubectl label -n %s %s %s %s=%s)",
+		"delete it, or label it if it really is this host's (kubectl label -n %s %s %s %s=%s)",
 		kind, obj.GetNamespace(), obj.GetName(), inferencev1alpha1.LabelMetalNode, mac,
 		obj.GetNamespace(), strings.ToLower(kind), obj.GetName(), inferencev1alpha1.LabelMetalNode, mac)
 }
 
-// NewMetalCommand is `llmkube metal`: joining Macs to the cluster as Metal
+// NewMetalCommand is `llmkube metal`: joining hosts to the cluster as Metal
 // inference nodes.
 func NewMetalCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "metal",
-		Short: "Join Macs to the cluster as Metal inference nodes",
-		Long: `Manage the Macs that run the LLMKube Metal agent.
+		Short: "Join hosts to the cluster as Metal inference nodes",
+		Long: `Manage the hosts that run the LLMKube Metal agent.
 
-An admin creates a short-lived, single-use join string for a Mac with
-'llmkube metal token create <mac>'; on the Mac, 'llmkube metal join <string>'
-uses it to set up the agent. 'llmkube metal leave' undoes that on the Mac,
-and 'llmkube metal remove <mac>' revokes the Mac in the cluster.`,
+An admin creates a short-lived, single-use join string for a host with
+'llmkube metal token create <host>'; on the host, 'llmkube metal join <string>'
+uses it to set up the agent. 'llmkube metal leave' undoes that on the host,
+and 'llmkube metal remove <host>' revokes the host in the cluster.`,
 	}
 	token := &cobra.Command{
 		Use:   "token",
-		Short: "Create join strings for Macs",
+		Short: "Create join strings for hosts",
 	}
 	token.AddCommand(newMetalTokenCreateCommand())
 	cmd.AddCommand(token)

@@ -200,6 +200,11 @@ type ModelReconciler struct {
 	// flag default, DefaultInitContainerUser.
 	InitContainerUser int64
 
+	// ModelReclaimTimeout (--model-reclaim-timeout) is how long after its
+	// deletion a Model with reclaimPolicy Delete is held while its cache
+	// directory is removed (#2454). Zero means DefaultModelReclaimTimeout.
+	ModelReclaimTimeout time.Duration
+
 	// Recorder emits Warning events on the Model (a prefetch held on a
 	// missing CA ConfigMap, a prefetch skipped on an unstageable source).
 	// Nil disables events.
@@ -216,6 +221,12 @@ type ModelReconciler struct {
 	// across this controller's workers, so two Models reconciling at once
 	// cannot both find no stager and both create one (#2250).
 	stagerStartMu sync.Mutex
+
+	// localCopyLocks holds one sync.RWMutex per cache key of a local source
+	// (localCopyLock). A reconcile that reads or writes the controller's copy
+	// of the source holds it shared; the reclaim that removes the copy
+	// (spec.reclaimPolicy, #2454) takes it exclusively.
+	localCopyLocks sync.Map
 
 	// ReconcileDecorator wraps the reconciler at the point SetupWithManager
 	// hands it to the controller builder, so the wrapper is what the
@@ -267,6 +278,13 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return ctrl.Result{}, err
 	}
 
+	// spec.reclaimPolicy (#2454): keep the finalizer in step with the policy,
+	// and on a Model being deleted remove its cache directory instead of
+	// reconciling it any further.
+	if handled, result, err := r.reconcileReclaim(ctx, model); handled || err != nil {
+		return result, err
+	}
+
 	if r.StoragePath == "" {
 		r.StoragePath = DefaultModelCachePath
 	}
@@ -308,6 +326,14 @@ func (r *ModelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	}
 
 	cacheKey := computeCacheKey(model.Spec.Source)
+	// The rest of this pass reads or writes the controller's copy of the
+	// local source. A reclaim of another Model with the same source does not
+	// remove the directory meanwhile, and this pass does not start while one
+	// removes it (#2454).
+	copyLock := r.localCopyLock(cacheKey)
+	copyLock.RLock()
+	defer copyLock.RUnlock()
+
 	modelDir := filepath.Join(r.StoragePath, cacheKey)
 	// downloadPath is the path used during/after download. After GGUF metadata
 	// parsing, the file is migrated to canonicalModelPath(modelDir, model).
@@ -1328,8 +1354,8 @@ func (r *ModelReconciler) updateStatus(ctx context.Context, model *inferencev1al
 // accelerator are always available. Metal runs on an off-cluster metal-agent
 // for which the operator has no reliable in-cluster liveness signal yet, so it
 // is treated as available (probing the agent is a follow-up). GPU accelerators
-// (cuda/rocm/intel) require at least one Node advertising the matching
-// extended resource in its capacity.
+// (cuda/rocm/intel) and npu require at least one Node advertising the matching
+// extended resource in its capacity (npu.intel.com/accel for npu).
 //
 //nolint:unparam
 func (r *ModelReconciler) checkAcceleratorAvailability(ctx context.Context, model *inferencev1alpha1.Model) bool {
@@ -1365,7 +1391,7 @@ func (r *ModelReconciler) checkAcceleratorAvailability(ctx context.Context, mode
 	case acceleratorCUDA:
 		resName = nvidiaGPUResourceName
 	default:
-		// rocm, intel, and any other GPU vendor resolveGPUResourceName knows.
+		// rocm, intel, npu, and any other GPU vendor resolveGPUResourceName knows.
 		// rocm resolves to the shared devic.es/dri-render device resource (one
 		// resource per physical AMD GPU serves both the Vulkan and ROCm tiers;
 		// #701), NOT amd.com/gpu, so the readiness check validates the resource

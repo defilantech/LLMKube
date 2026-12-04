@@ -181,9 +181,9 @@ func waitLiveAgent(t *testing.T, ctx context.Context, host metalHost, ran string
 	}
 }
 
-// checkLiveDropIns reads the running unit as systemctl cat prints it: its
-// command line args and Environment drop-in, an ExecStart drop-in written
-// without a daemon-reload, and one removed without a daemon-reload.
+// checkLiveDropIns reads the running unit from the files systemd lists for
+// it: its command line args and Environment drop-in, an ExecStart drop-in
+// written without a daemon-reload, and one removed without a daemon-reload.
 func checkLiveDropIns(t *testing.T, ctx context.Context, host metalHost, paths metalAgentPaths, args []string,
 	writeDropIn func(name, body string) string) {
 	t.Helper()
@@ -192,10 +192,10 @@ func checkLiveDropIns(t *testing.T, ctx context.Context, host metalHost, paths m
 		t.Fatal(err)
 	}
 	if got, err := unit.commandLine(); err != nil || strings.Join(got, "\x00") != strings.Join(args, "\x00") {
-		t.Errorf("systemctl cat gives the command line %q (%v), want %q", got, err, args)
+		t.Errorf("the unit's files give the command line %q (%v), want %q", got, err, args)
 	}
 	if len(unit.files) != 2 || unit.fragment() != paths.Unit || unit.execStartDropIn() != "" {
-		t.Errorf("systemctl cat gives files %+v, want the unit and its Environment drop-in", unit.files)
+		t.Errorf("systemd lists files %+v, want the unit and its Environment drop-in", unit.files)
 	}
 	override := writeDropIn("exec.conf", "[Service]\nExecStart=\nExecStart=/bin/true\n")
 	if unit, err = readSystemdAgentUnit(ctx, host, paths.Unit); err != nil || unit.execStartDropIn() != override {
@@ -206,6 +206,88 @@ func checkLiveDropIns(t *testing.T, ctx context.Context, host metalHost, paths m
 	}
 	if unit, err = readSystemdAgentUnit(ctx, host, paths.Unit); err != nil || unit.execStartDropIn() != "" {
 		t.Errorf("after removing the drop-in without a daemon-reload: %q, %v; want none", unit.execStartDropIn(), err)
+	}
+}
+
+// TestSystemdEnvironmentMatchesSystemdLive: an Environment= setting with
+// specifiers, quotes and escapes reads the same through
+// splitSystemdEnvironment as through systemd's own parser
+// (systemctl show --property=Environment), the home included, spaces and
+// all. Opted into like TestSystemdAgentUnitLive.
+func TestSystemdEnvironmentMatchesSystemdLive(t *testing.T) {
+	if os.Getenv("LLMKUBE_TEST_SYSTEMD_USER") != "1" {
+		t.Skip("set LLMKUBE_TEST_SYSTEMD_USER=1 to run against this user's systemd instance")
+	}
+	if goruntime.GOOS != goosLinux {
+		t.Skipf("systemd user units are Linux only, not %s", goruntime.GOOS)
+	}
+	host, err := newMetalHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	manager, err := readSystemdManager(ctx, host)
+	if err != nil {
+		t.Fatalf("LLMKUBE_TEST_SYSTEMD_USER=1 but no systemd user instance answers: %v", err)
+	}
+	unitDir, err := systemdUnitDir(host, manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const unit = "llmkube-env-probe.service"
+	const setting = `XDG_DATA_HOME=%h/data "Q=a b" 'R=%%u\x41' S=$HOME/x`
+	path := filepath.Join(unitDir, unit)
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[Service]\nExecStart=/bin/true\nEnvironment="+setting+"\n"),
+		0o644); err != nil { //nolint:gosec // G306: a unit
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(path)
+		_, _ = host.systemctl(context.Background(), "daemon-reload")
+	})
+	if _, err := host.systemctl(ctx, "daemon-reload"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := host.systemctl(ctx, "show", "--property=Environment", unit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs := splitShowWords(strings.TrimSpace(parseSystemctlShow(out)["Environment"]))
+	ours, err := splitSystemdEnvironment(setting, systemdSpecifiers(host))
+	if err != nil || strings.Join(ours, "\x00") != strings.Join(theirs, "\x00") {
+		t.Errorf("Environment=%s: ours %q (%v), systemd's %q (home %q)", setting, ours, err, theirs, host.home)
+	}
+}
+
+// TestUserLingersByUIDLive: loginctl show-user <uid> --property=Linger
+// --value, which join asks when it knows no user name, gives the same answer
+// as logind's linger file for the user. Opted into like
+// TestSystemdAgentUnitLive; the workflow that runs it turns lingering on.
+func TestUserLingersByUIDLive(t *testing.T) {
+	if os.Getenv("LLMKUBE_TEST_SYSTEMD_USER") != "1" {
+		t.Skip("set LLMKUBE_TEST_SYSTEMD_USER=1 to run against this user's systemd instance")
+	}
+	if goruntime.GOOS != goosLinux {
+		t.Skipf("loginctl is Linux only, not %s", goruntime.GOOS)
+	}
+	name := currentUsername()
+	if name == "" {
+		t.Skip("this user has no name to read logind's linger file by")
+	}
+	byName, err := userLingers(name, os.Getuid(), nil)
+	if err != nil {
+		t.Fatalf("linger file for %s: %v", name, err)
+	}
+	byUID, err := userLingers("", os.Getuid(), func(args ...string) (string, error) {
+		return runLoginctl(context.Background(), "loginctl", args...)
+	})
+	if err != nil || byUID != byName {
+		t.Errorf("loginctl show-user %d: lingering %t, %v; want %t, as logind's linger file says",
+			os.Getuid(), byUID, err, byName)
 	}
 }
 
