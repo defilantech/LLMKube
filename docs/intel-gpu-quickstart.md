@@ -179,7 +179,8 @@ kubectl get nodes -o custom-columns=NAME:.metadata.name,NPU:.status.allocatable.
   security context.
 - With no `hardware.gpu.count` set, nothing from the GPU path applies: no GPU
   taint toleration, no render group from `--dri-render-gid`, and no `GPUQuota`
-  charge.
+  charge. A tainted node needs its toleration set by hand (see
+  [A tainted NPU node](#a-tainted-npu-node)).
 - Setting `hardware.gpu.count`, or `spec.resources.gpu` on the
   InferenceService, requests that many `npu.intel.com/accel`, adds the device
   taint toleration and charges that many to `GPUQuota`. Use it on a node with
@@ -214,15 +215,47 @@ spec:
   image: openvino/model_server:2026.4.1-gpu
   args: [--source_model, OpenVINO/Qwen3-Embedding-0.6B-int8-ov, --task, embeddings,
          --target_device, NPU, --pooling, LAST, --max_length, "4096", --truncate, "true",
-         --model_repository_path, /models, --cache_dir, /models/ov-cache, --rest_port, "8080"]
+         --model_repository_path, /tmp/models, --cache_dir, /tmp/ov-cache, --rest_port, "8080"]
 ```
 
 The scheduler places the pod on a node that advertises `npu.intel.com/accel`,
 so a `nodeSelector` is only needed to pick one NPU node out of several.
 
+OVMS runs as the image's non-root user (uid 5000), and with the device plugin
+the pod needs no `privileged` security context, so `--model_repository_path`
+and `--cache_dir` have to point at a directory that user can write. The example
+uses `/tmp`. `/models` does not work: with `skipModelInit: true` LLMKube mounts
+no model cache in the pod, so `/models` is a path in the image that user cannot
+write (`Permission denied`), and where LLMKube does stage a model, it mounts
+`/models` read-only in the serving container.
+
+Under `/tmp` the model is downloaded again whenever the container restarts. To
+keep it, mount a volume that user can write through `extraVolumes` and
+`extraVolumeMounts` (a claim may need `spec.podSecurityContext.fsGroup`), and
+point both paths at it.
+
 If the server runs as a non-root user and the node's `/dev/accel/accel0` is
 group-owned (for example `render`, mode `0660`), add that group's GID through
 `spec.podSecurityContext.supplementalGroups`.
+
+### A tainted NPU node
+
+`accelerator: npu` adds no toleration. On a node with a `NoSchedule` taint, for
+example a Core Ultra node tainted `gpu.intel.com/i915=present:NoSchedule` for
+its iGPU, the pod stays Pending, and only its `FailedScheduling` event names the
+taint. Add the toleration to the
+InferenceService:
+
+```yaml
+spec:
+  tolerations:
+    - key: gpu.intel.com/i915
+      operator: Equal
+      value: present
+      effect: NoSchedule
+```
+
+`spec.tolerations` reaches the pod of every InferenceService, GPU or not.
 
 ### One pod per NPU by default
 
