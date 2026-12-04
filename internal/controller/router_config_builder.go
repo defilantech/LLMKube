@@ -296,6 +296,14 @@ func (r *ModelRouterReconciler) resolveBackend(
 		} else if pool != nil {
 			wire.Pool = pool
 		}
+		// The proxy rewrites requests to ServedModel; a radiance id the config
+		// does not serve would 404 on every request, so the backend reports it.
+		if isvc != nil {
+			if msg := radianceUnservedModel(isvc, wire.ServedModel); msg != "" {
+				status.Healthy = false
+				status.Message = appendMsg(status.Message, msg)
+			}
+		}
 		// A non-resident ModelPool member sits at replicas 0 (`drainMember`), so
 		// a pooled backend is never hidden: `/v1/models` has to list a model
 		// the proxy can activate.

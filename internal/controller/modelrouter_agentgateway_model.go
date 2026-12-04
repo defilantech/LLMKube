@@ -286,12 +286,10 @@ func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 					"would get a 404; add \"--served-model-name=%s\" to its extraArgs", b.Name, isvc.Name, served, served),
 			}
 		}
-		if runtimeNameLabel(isvc) == RuntimeRadiance && !slices.Contains(radianceServedNames(isvc), served) {
+		if msg := radianceUnservedModel(isvc, served); msg != "" {
 			return nil, &agentGatewayRefusalError{
-				reason: modelRouterAgentGatewayReasonUnsupportedRuntime,
-				message: fmt.Sprintf("backend %q: Radiance InferenceService %q does not serve model %q, so every request "+
-					"would get a 404; add it to models.%s.aliases in spec.radianceConfig.config, or list it in "+
-					"spec.radianceConfig.additionalModels", b.Name, isvc.Name, served, radianceServedID(isvc)),
+				reason:  modelRouterAgentGatewayReasonUnsupportedRuntime,
+				message: fmt.Sprintf("backend %q: %s", b.Name, msg),
 			}
 		}
 		resolved = append(resolved, agentGatewayModelBackend{

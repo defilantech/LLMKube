@@ -181,6 +181,17 @@ func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
 	return names
 }
 
+// radianceUnservedModel explains why a router cannot address a radiance service
+// as served, or returns "" when it can (or the service is not radiance).
+func radianceUnservedModel(isvc *inferencev1alpha1.InferenceService, served string) string {
+	if runtimeNameLabel(isvc) != RuntimeRadiance || slices.Contains(radianceServedNames(isvc), served) {
+		return ""
+	}
+	return fmt.Sprintf("Radiance InferenceService %q does not serve model %q, so every request would get a 404; "+
+		"add it to models.%s.aliases in spec.radianceConfig.config, or list it in spec.radianceConfig.additionalModels",
+		isvc.Name, served, radianceServedID(isvc))
+}
+
 // validateRadianceConfig checks spec.radianceConfig and the pod fields the
 // radiance runtime claims. The webhook and the reconciler share it, so a
 // config the webhook never saw (a webhook-less install) is still never
