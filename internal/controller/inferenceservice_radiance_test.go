@@ -162,6 +162,17 @@ func (f *radianceFixture) configMaps(t *testing.T) []corev1.ConfigMap {
 	return list.Items
 }
 
+// mountedConfig is the ConfigMap the live pod template mounts.
+func (f *radianceFixture) mountedConfig(t *testing.T) corev1.ConfigMap {
+	t.Helper()
+	cm := corev1.ConfigMap{}
+	key := types.NamespacedName{Name: mountedConfigMap(t, f.deployment(t)), Namespace: f.key.Namespace}
+	if err := f.c.Get(f.ctx, key, &cm); err != nil {
+		t.Fatalf("get mounted ConfigMap: %v", err)
+	}
+	return cm
+}
+
 func (f *radianceFixture) configMapExists(t *testing.T, name string) bool {
 	t.Helper()
 	err := f.c.Get(f.ctx, types.NamespacedName{Name: name, Namespace: f.key.Namespace}, &corev1.ConfigMap{})
@@ -228,18 +239,7 @@ func stagedPrimary(c corev1.Container) string {
 	return envValue(c.Env, "CACHE_DIR") + "/" + files[0]
 }
 
-func initContainer(t *testing.T, spec *corev1.PodSpec, name string) corev1.Container {
-	t.Helper()
-	for _, c := range spec.InitContainers {
-		if c.Name == name {
-			return c
-		}
-	}
-	t.Fatalf("no init container %q; have %v", name, initContainerNames(spec))
-	return corev1.Container{}
-}
-
-// Case 1: the rendered config lands in an immutable ConfigMap the service
+// The rendered config lands in an immutable ConfigMap the service
 // controls, named by its content, and the pod reads it from a read-only
 // directory mount with the path its own downloader stages the model to.
 func TestRadianceConfigMapIsRenderedAndMounted(t *testing.T) {
@@ -266,9 +266,6 @@ func TestRadianceConfigMapIsRenderedAndMounted(t *testing.T) {
 
 	dep := f.deployment(t)
 	spec := &dep.Spec.Template.Spec
-	t.Logf("ConfigMap %s %s:\n%s", cm.Name, radianceConfigFile, cm.Data[radianceConfigFile])
-	t.Logf("pod volumes: %+v", spec.Volumes)
-	t.Logf("container %s command=%q args=%q mounts=%+v", spec.Containers[0].Name, spec.Containers[0].Command, spec.Containers[0].Args, spec.Containers[0].VolumeMounts)
 
 	cfg := parseRenderedConfig(t, cm)
 	server, _ := cfg["server"].(map[string]any)
@@ -276,7 +273,7 @@ func TestRadianceConfigMapIsRenderedAndMounted(t *testing.T) {
 		t.Errorf("server.port = %v, want 8000", server["port"])
 	}
 	// The path the downloader writes is the path Radiance must load.
-	staged := stagedPrimary(initContainer(t, spec, "model-downloader"))
+	staged := stagedPrimary(*downloaderOf(t, spec.InitContainers))
 	if got := modelEntryPath(t, cfg, "radiance-render-model"); got != staged || !strings.HasSuffix(staged, ".rad") {
 		t.Errorf("models.radiance-render-model.model = %q, want the .rad file the downloader stages, %q", got, staged)
 	}
@@ -294,18 +291,13 @@ func TestRadianceConfigMapIsRenderedAndMounted(t *testing.T) {
 	if got := mountedConfigMap(t, dep); got != cm.Name {
 		t.Errorf("config volume names ConfigMap %q, want %q", got, cm.Name)
 	}
-	var mount *corev1.VolumeMount
-	for i := range container.VolumeMounts {
-		if container.VolumeMounts[i].Name == radianceConfigVolume {
-			mount = &container.VolumeMounts[i]
-		}
-	}
-	if mount == nil || mount.MountPath != "/etc/llmkube/radiance" || !mount.ReadOnly || mount.SubPath != "" {
-		t.Errorf("config mount = %+v, want a read-only directory mount at /etc/llmkube/radiance", mount)
+	mount := singleMountAt(t, container.VolumeMounts, "/etc/llmkube/radiance")
+	if mount.Name != radianceConfigVolume || !mount.ReadOnly || mount.SubPath != "" {
+		t.Errorf("config mount = %+v, want a read-only directory mount of the config volume", mount)
 	}
 }
 
-// Case 2: an edit renders a new ConfigMap and the template moves to it; the
+// An edit renders a new ConfigMap and the template moves to it; the
 // old one stays while the rollout runs and is collected once it completes.
 func TestRadianceConfigEditRollsToANewConfigMapAndCollectsTheOld(t *testing.T) {
 	f := newRadianceFixture(t, "radiance-edit", nil)
@@ -337,7 +329,7 @@ func TestRadianceConfigEditRollsToANewConfigMapAndCollectsTheOld(t *testing.T) {
 	}
 }
 
-// Case 3: while drain-before-roll holds the template update, the live
+// While drain-before-roll holds the template update, the live
 // template keeps naming the old ConfigMap, whose data never changes, and the
 // collection keeps it even though the live Deployment reports a finished
 // rollout.
@@ -418,7 +410,7 @@ func downloaderCount(spec *corev1.PodSpec) int {
 	return n
 }
 
-// Case 4: an additional Model prefetched into its own claim is mounted
+// An additional Model prefetched into its own claim is mounted
 // read-only from that claim with no downloader, and its models: entry points
 // into that mount. Until its prefetch has landed the roll is held: the live
 // template gains neither the claim nor a downloader.
@@ -492,23 +484,13 @@ func TestRadianceAdditionalModelFromItsOwnPrefetchedClaim(t *testing.T) {
 		t.Errorf("found %d downloader init containers %v, want only the primary's", n, initContainerNames(&spec))
 	}
 
-	cms := f.configMaps(t)
-	var current corev1.ConfigMap
-	for _, cm := range cms {
-		if cm.Name == mountedConfigMap(t, f.deployment(t)) {
-			current = cm
-		}
-	}
-	if current.Name == "" {
-		t.Fatalf("the ConfigMap the template names is missing")
-	}
-	got := modelEntryPath(t, parseRenderedConfig(t, current), "second")
+	got := modelEntryPath(t, parseRenderedConfig(t, f.mountedConfig(t)), "second")
 	if !strings.HasPrefix(got, mountPath+"/") || !strings.HasSuffix(got, "/radiance-extra-second.rad") {
 		t.Errorf("models.second.model = %q, want the .rad file under the claim's mount %s", got, mountPath)
 	}
 }
 
-// Case 5: an additional Model that does not exist holds the service; the
+// An additional Model that does not exist holds the service; the
 // Model watch maps the Model back to it once it appears, and a Ready Model
 // lets the Deployment through.
 func TestRadianceMissingAdditionalModelHoldsUntilItIsReady(t *testing.T) {
@@ -554,7 +536,7 @@ func TestRadianceMissingAdditionalModelHoldsUntilItIsReady(t *testing.T) {
 	}
 }
 
-// Case 6: a config the webhook would have refused (envtest has no webhook)
+// A config the webhook would have refused (envtest has no webhook)
 // is reported and never reaches a ConfigMap or the pod template.
 func TestRadianceInvalidConfigIsHeld(t *testing.T) {
 	f := newRadianceFixture(t, "radiance-invalid", nil)
@@ -586,7 +568,7 @@ func TestRadianceInvalidConfigIsHeld(t *testing.T) {
 	}
 }
 
-// Case 7: an object this service does not control at the rendered name is
+// An object this service does not control at the rendered name is
 // refused, left untouched, and no Deployment is written against it.
 func TestRadianceConfigMapNameTakenIsRefused(t *testing.T) {
 	f := newRadianceFixture(t, "radiance-taken", nil)
@@ -625,7 +607,7 @@ func TestRadianceConfigMapNameTakenIsRefused(t *testing.T) {
 	}
 }
 
-// Case 8: once a service leaves radiance, its ConfigMaps are collected after
+// Once a service leaves radiance, its ConfigMaps are collected after
 // the roll to the new runtime completes.
 func TestRadianceConfigMapsAreCollectedAfterARuntimeSwitch(t *testing.T) {
 	f := newRadianceFixture(t, "radiance-switch", nil)
@@ -665,11 +647,7 @@ func TestRadianceServesTwoFilesOfOneModel(t *testing.T) {
 	})
 	f.reconcile(t)
 
-	cm := &corev1.ConfigMap{}
-	if err := f.c.Get(f.ctx, types.NamespacedName{Name: mountedConfigMap(t, f.deployment(t)), Namespace: f.key.Namespace}, cm); err != nil {
-		t.Fatalf("get mounted ConfigMap: %v", err)
-	}
-	cfg := parseRenderedConfig(t, *cm)
+	cfg := parseRenderedConfig(t, f.mountedConfig(t))
 	base, pro := modelEntryPath(t, cfg, "qwen"), modelEntryPath(t, cfg, "qwen-pro")
 	if path.Base(base) != "qwen-iq4r.rad" || pro != path.Join(path.Dir(base), "qwen-iq5r.rad") {
 		t.Errorf("models.qwen.model = %q, models.qwen-pro.model = %q; want the primary and the iq5r file of one staged directory", base, pro)

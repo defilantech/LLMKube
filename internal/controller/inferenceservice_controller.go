@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -517,36 +518,45 @@ func draftWeightsRefFor(isvc *inferencev1alpha1.InferenceService) (string, strin
 func (r *InferenceServiceReconciler) getDraftModelForInferenceService(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService,
 ) (*inferencev1alpha1.Model, bool, *ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	ref, field := draftWeightsRefFor(isvc)
 	if ref == "" {
 		return nil, true, nil, nil
 	}
+	draft, result, err := r.getRequiredModel(ctx, isvc, "Draft", ref, field)
+	if draft == nil {
+		return nil, false, result, err
+	}
+	return draft, true, nil, nil
+}
 
-	draft := &inferencev1alpha1.Model{}
-	name := types.NamespacedName{Name: ref, Namespace: isvc.Namespace}
-	if err := r.Get(ctx, name, draft); err != nil {
+// getRequiredModel gets a Model the pod serves besides spec.modelRef, in the
+// service's namespace, and fails closed: a Model that is missing or not Ready
+// holds the pass. role ("Draft", "Additional") and field name it in the status.
+// The Model is nil when the pass must stop; the result then carries the hold,
+// or is nil when the Get itself failed.
+func (r *InferenceServiceReconciler) getRequiredModel(
+	ctx context.Context, isvc *inferencev1alpha1.InferenceService, role, ref, field string,
+) (*inferencev1alpha1.Model, *ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	m := &inferencev1alpha1.Model{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ref, Namespace: isvc.Namespace}, m); err != nil {
 		if apierrors.IsNotFound(err) {
-			log.Info("Referenced draft Model not found", "draftModel", ref, "field", field)
+			log.Info("Referenced Model not found", "role", role, "model", ref, "field", field)
 			result, updateErr := r.updateStatusWithSchedulingInfo(
 				ctx, isvc, PhaseFailed, false, 0, isvc.Status.Replicas, 0, "",
-				fmt.Sprintf("Draft model %q not found (%s)", ref, field), nil)
-			return nil, false, &result, updateErr
+				fmt.Sprintf("%s model %q not found (%s)", role, ref, field), nil)
+			return nil, &result, updateErr
 		}
-		log.Error(err, "Failed to get draft Model")
-		return nil, false, nil, err
+		return nil, nil, fmt.Errorf("get %s Model %q: %w", strings.ToLower(role), ref, err)
 	}
-
-	if draft.Status.Phase != PhaseReady {
-		log.Info("Draft Model not ready yet", "draftModel", draft.Name, "phase", draft.Status.Phase)
+	if m.Status.Phase != PhaseReady {
+		log.Info("Model not ready yet", "role", role, "model", m.Name, "phase", m.Status.Phase)
 		result, updateErr := r.updateStatusWithSchedulingInfo(
 			ctx, isvc, "Pending", false, 0, isvc.Status.Replicas, 0, "",
-			fmt.Sprintf("Waiting for draft model %q to be Ready (%s)", draft.Name, field), nil)
-		return nil, false, &result, updateErr
+			fmt.Sprintf("Waiting for %s model %q to be Ready (%s)", strings.ToLower(role), m.Name, field), nil)
+		return nil, &result, updateErr
 	}
-
-	return draft, true, nil, nil
+	return m, nil, nil
 }
 
 // resolveExtraModels runs the gates between spec.modelRef and the workload for
@@ -578,40 +588,28 @@ func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isv
 }
 
 // getRadianceAdditionalModels resolves spec.radianceConfig.additionalModels in
-// spec order, in the service's namespace, the way
-// getDraftModelForInferenceService resolves the draft, and fails closed the
-// same way: a Model that is missing or not Ready holds the pass rather than
-// serve without it. So does a Model staged from its own prefetch whose entry is
-// not Succeeded and current (prefetchEntryCurrent): its pod mounts the claim
-// with no downloader, so rolling it before the files land would only fail the
-// pod's verify step. A non-nil result stops the pass with it (and err).
+// spec order, each failing closed as a draft Model does (getRequiredModel)
+// rather than serve without it. So does a Model staged from its own prefetch
+// whose entry is not Succeeded and current (prefetchEntryCurrent): its pod
+// mounts the claim with no downloader, so rolling it before the files land
+// would only fail the pod's verify step. A non-nil result stops the pass with
+// it (and err).
 func (r *InferenceServiceReconciler) getRadianceAdditionalModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService) ([]*inferencev1alpha1.Model, *ctrl.Result, error) {
 	if isvc.Spec.RadianceConfig == nil {
 		return nil, nil, nil
 	}
-	log := logf.FromContext(ctx)
-	hold := func(phase, msg string) ([]*inferencev1alpha1.Model, *ctrl.Result, error) {
-		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, phase, false, 0, isvc.Status.Replicas, 0, "", msg, nil)
-		return nil, &res, err
-	}
 	models := make([]*inferencev1alpha1.Model, 0, len(isvc.Spec.RadianceConfig.AdditionalModels))
 	for _, am := range isvc.Spec.RadianceConfig.AdditionalModels {
 		field := fmt.Sprintf("spec.radianceConfig.additionalModels[%s].modelRef", am.Name)
-		m := &inferencev1alpha1.Model{}
-		if err := r.Get(ctx, types.NamespacedName{Name: am.ModelRef, Namespace: isvc.Namespace}, m); err != nil {
-			if apierrors.IsNotFound(err) {
-				log.Info("Referenced additional Model not found", "model", am.ModelRef, "field", field)
-				return hold(PhaseFailed, fmt.Sprintf("Additional model %q not found (%s)", am.ModelRef, field))
-			}
-			return nil, &ctrl.Result{}, fmt.Errorf("get additional Model %q: %w", am.ModelRef, err)
+		m, result, err := r.getRequiredModel(ctx, isvc, "Additional", am.ModelRef, field)
+		if m == nil {
+			return nil, cmp.Or(result, &ctrl.Result{}), err
 		}
-		if m.Status.Phase != PhaseReady {
-			log.Info("Additional Model not ready yet", "model", m.Name, "phase", m.Status.Phase)
-			return hold("Pending", fmt.Sprintf("Waiting for additional model %q to be Ready (%s)", m.Name, field))
-		}
-		if claim := modelCacheClaimName(m); prefetchEligible(m) && claim != "" && !prefetchEntryCurrent(m, findPrefetchStatus(m, claim)) {
-			log.Info("Additional Model's prefetch has not landed yet", "model", m.Name, "claim", claim)
-			return hold("Pending", fmt.Sprintf("Waiting for additional model %q to be prefetched into cache claim %q (%s)", m.Name, claim, field))
+		if claim := ownPrefetchClaim(m); claim != "" && !prefetchEntryCurrent(m, findPrefetchStatus(m, claim)) {
+			logf.FromContext(ctx).Info("Additional Model's prefetch has not landed yet", "model", m.Name, "claim", claim)
+			res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, "Pending", false, 0, isvc.Status.Replicas, 0, "",
+				fmt.Sprintf("Waiting for additional model %q to be prefetched into cache claim %q (%s)", m.Name, claim, field), nil)
+			return nil, &res, err
 		}
 		models = append(models, m)
 	}
@@ -1180,12 +1178,8 @@ func radianceConfigMapIn(spec *corev1.PodSpec) string {
 // template named. Unlike stableDeployment it ignores readiness: which template
 // the pods run, not whether they serve, decides what they can mount.
 func deploymentRolledOut(d *appsv1.Deployment) bool {
-	want := int32(1)
-	if d.Spec.Replicas != nil {
-		want = *d.Spec.Replicas
-	}
 	return d.Status.ObservedGeneration >= d.Generation &&
-		d.Status.UpdatedReplicas == d.Status.Replicas && d.Status.Replicas == want
+		d.Status.UpdatedReplicas == d.Status.Replicas && d.Status.Replicas == ptr.Deref(d.Spec.Replicas, 1)
 }
 
 // gcRadianceConfigMaps deletes the radiance ConfigMaps this service controls

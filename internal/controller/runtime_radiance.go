@@ -150,42 +150,34 @@ func radianceOperatorNames(isvc *inferencev1alpha1.InferenceService) []string {
 	return names
 }
 
-// radianceServedNames is every model id the Radiance process answers to:
-// spec.modelRef and each additional model, then each models: key in the user
-// config (sorted) with its aliases, deduplicated. A config that
-// fails validateRadianceConfig is never rendered, so it contributes nothing.
-func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
-	var names []string
-	add := func(n string) {
-		if !slices.Contains(names, n) {
-			names = append(names, n)
-		}
-	}
-	for _, n := range radianceOperatorNames(isvc) {
-		add(n)
+// radianceServes reports whether the Radiance process answers to model id:
+// spec.modelRef, an additional model, or a models: key or alias in the user
+// config. A config that fails validateRadianceConfig is never rendered, so it
+// adds no id.
+func radianceServes(isvc *inferencev1alpha1.InferenceService, id string) bool {
+	// The common case, answered without parsing the config.
+	if slices.Contains(radianceOperatorNames(isvc), id) {
+		return true
 	}
 	_, cfg, err := parseRadianceConfig(isvc)
 	if err != nil {
-		return names
+		return false
 	}
 	models, _ := cfg["models"].(map[string]any)
-	for _, id := range slices.Sorted(maps.Keys(models)) {
-		add(id)
-		entry, _ := models[id].(map[string]any)
+	for key, v := range models {
+		entry, _ := v.(map[string]any)
 		aliases, _ := entry["aliases"].([]any)
-		for _, a := range aliases {
-			if a, ok := a.(string); ok {
-				add(a)
-			}
+		if key == id || slices.Contains(aliases, any(id)) {
+			return true
 		}
 	}
-	return names
+	return false
 }
 
 // radianceUnservedModel explains why a router cannot address a radiance service
 // as served, or returns "" when it can (or the service is not radiance).
 func radianceUnservedModel(isvc *inferencev1alpha1.InferenceService, served string) string {
-	if runtimeNameLabel(isvc) != RuntimeRadiance || slices.Contains(radianceServedNames(isvc), served) {
+	if runtimeNameLabel(isvc) != RuntimeRadiance || radianceServes(isvc, served) {
 		return ""
 	}
 	return fmt.Sprintf("Radiance InferenceService %q does not serve model %q, so every request would get a 404; "+
@@ -260,7 +252,7 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 		return fmt.Errorf("config expands to more than %d values once its aliases are expanded", radianceMaxExpandedNodes)
 	}
 	if depth > radianceMaxConfigDepth {
-		return fmt.Errorf("%s: nested deeper than %d levels", yamlPathOrRoot(at), radianceMaxConfigDepth)
+		return fmt.Errorf("%s: nested deeper than %d levels", cmp.Or(at, "config"), radianceMaxConfigDepth)
 	}
 	switch n.Kind {
 	case yaml.AliasNode:
@@ -279,7 +271,7 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 				continue
 			}
 			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" {
-				return fmt.Errorf("%s: key %q is not a string; quote it", yamlPathOrRoot(at), k.Value)
+				return fmt.Errorf("%s: key %q is not a string; quote it", cmp.Or(at, "config"), k.Value)
 			}
 			if seen[k.Value] {
 				return fmt.Errorf("%s: key is set twice", yamlPath(at, k.Value))
@@ -291,7 +283,7 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 		}
 	case yaml.SequenceNode:
 		for i, c := range n.Content {
-			if err := checkRadianceYAML(c, fmt.Sprintf("%s[%d]", yamlPathOrRoot(at), i), depth+1, budget); err != nil {
+			if err := checkRadianceYAML(c, fmt.Sprintf("%s[%d]", cmp.Or(at, "config"), i), depth+1, budget); err != nil {
 				return err
 			}
 		}
@@ -508,11 +500,4 @@ func yamlPath(at, key string) string {
 		return key
 	}
 	return at + "." + key
-}
-
-func yamlPathOrRoot(at string) string {
-	if at == "" {
-		return "config"
-	}
-	return at
 }

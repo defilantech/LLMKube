@@ -816,7 +816,6 @@ func TestModelRouterAgentGateway_ModelRoutingRadianceServedNames(t *testing.T) {
 	}
 	for _, b := range backends {
 		m := getUnstructuredInNamespace(t, c, agentGatewayModelGVK(), ns, "llm-router-"+b.name)
-		t.Logf("%s spec: %v", m.GetName(), m.Object["spec"])
 		if got, _, _ := unstructured.NestedString(m.Object, "spec", "match", "model"); got != b.served {
 			t.Errorf("%s match.model = %q, want %q", m.GetName(), got, b.served)
 		}

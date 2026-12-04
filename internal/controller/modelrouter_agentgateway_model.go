@@ -95,9 +95,6 @@ func agentGatewayModelProvider(isvc *inferencev1alpha1.InferenceService) (provid
 	switch runtimeNameLabel(isvc) {
 	case "llamacpp":
 		provider, chat = "llamacpp", []string{"Completions"}
-	case RuntimeVLLM:
-		// vLLM serves Messages and Responses itself.
-		provider, chat = "vllm", []string{"Completions", "Messages", "AnthropicTokenCount", "Responses"}
 	case RuntimeRadiance:
 		// Radiance answers vLLM's chat surface; hand-written AgentgatewayModels
 		// already run against it as provider vllm. Its embedding and rerank
@@ -105,6 +102,9 @@ func agentGatewayModelProvider(isvc *inferencev1alpha1.InferenceService) (provid
 		if resolveServingMode(isvc) != servingModeChat {
 			return "", nil, false
 		}
+		fallthrough
+	case RuntimeVLLM:
+		// vLLM serves Messages and Responses itself.
 		provider, chat = "vllm", []string{"Completions", "Messages", "AnthropicTokenCount", "Responses"}
 	default:
 		return "", nil, false

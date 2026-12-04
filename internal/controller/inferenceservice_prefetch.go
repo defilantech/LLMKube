@@ -152,6 +152,16 @@ func (r *InferenceServiceReconciler) prefetchGate(isvc *inferencev1alpha1.Infere
 	return g
 }
 
+// ownPrefetchClaim is the claim a radiance additional Model is mounted from
+// read-only, with no downloader, after its own prefetch; "" when the pod
+// downloads it. The gate and the deployment builder both decide with it.
+func ownPrefetchClaim(model *inferencev1alpha1.Model) string {
+	if !prefetchEligible(model) {
+		return ""
+	}
+	return modelCacheClaimName(model)
+}
+
 // prefetchEntryCurrent reports whether entry records a prefetch the pods can
 // consume as it is: Succeeded, for the Model's current generation and cache
 // key, with the staged file set recorded. prefetchGate and the radiance

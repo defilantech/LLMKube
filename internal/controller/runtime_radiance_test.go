@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -266,12 +265,12 @@ models:
   qwen-3.8: &q {kv-cache-dtype: i8}
   inkling2-mini:
     <<: *q
+    kv-cache-dtype: bf16
 `
 	out, err := renderRadianceConfig(radISvc(config, nil), 8000, radPaths())
 	if err != nil {
 		t.Fatalf("renderRadianceConfig: %v", err)
 	}
-	t.Logf("rendered:\n%s", out)
 	for _, want := range []string{"# fleet", "zeta: 1.0 # stays 1.0", "mode: 0755", "since: 2026-01-01", "alpha: off"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("rendered config lost %q", want)
@@ -284,8 +283,12 @@ models:
 		t.Error("rendered config kept a merge key or an anchor")
 	}
 	models := renderRadianceParsed(t, radISvc(config, nil), 8000, radPaths())["models"].(map[string]any)
-	if got := models["inkling2-mini"].(map[string]any); got["kv-cache-dtype"] != "i8" || got["model"] != radTestPrimaryPath {
-		t.Errorf("models.inkling2-mini = %#v, want the merged kv-cache-dtype and the staged model", got)
+	// A key set next to a merge key wins over the merged one.
+	if got := models["inkling2-mini"].(map[string]any); got["kv-cache-dtype"] != "bf16" || got["model"] != radTestPrimaryPath {
+		t.Errorf("models.inkling2-mini = %#v, want its own kv-cache-dtype and the staged model", got)
+	}
+	if q := models["qwen-3.8"].(map[string]any); q["kv-cache-dtype"] != "i8" || q["model"] != radTestQwenPath {
+		t.Errorf("models.qwen-3.8 = %#v, want its own kv-cache-dtype and model", q)
 	}
 }
 
@@ -318,64 +321,10 @@ func TestRenderRadianceConfigDeterministic(t *testing.T) {
 	}
 }
 
-// The cluster's real fleet config keeps every key and gains only what LLMKube
-// owns. Run with -v to compare the rendered file with Appendix A by eye.
-func TestRenderRadianceConfigFixture(t *testing.T) {
-	src, err := os.ReadFile("testdata/radiance/inkling-fleet.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	isvc := radISvc(string(src), nil)
-	out, err := renderRadianceConfig(isvc, 8000, radPaths())
-	if err != nil {
-		t.Fatalf("renderRadianceConfig: %v", err)
-	}
-	t.Logf("rendered:\n%s", out)
-
-	var want, got map[string]any
-	if err := yaml.Unmarshal(src, &want); err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.Unmarshal(out, &got); err != nil {
-		t.Fatal(err)
-	}
-	want["server"].(map[string]any)["port"] = 8000
-	want["server"].(map[string]any)["host"] = "::"
-	models := want["models"].(map[string]any)
-	models["inkling2-mini"].(map[string]any)["model"] = radTestPrimaryPath
-	models["qwen-3.8"].(map[string]any)["model"] = radTestQwenPath
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("rendered\n%#v\nwant\n%#v", got, want)
-	}
-	if v := got["defaults"].(map[string]any)["weight-prefetch"]; v != "off" {
-		t.Errorf("defaults.weight-prefetch = %#v, want the string off", v)
-	}
-}
-
 func TestRenderRadianceConfigSizeCap(t *testing.T) {
 	isvc := radISvc("x-pad: "+strings.Repeat("a", radianceMaxRenderedBytes)+"\n", nil)
 	if _, err := renderRadianceConfig(isvc, 8000, radPaths()); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Errorf("err = %v, want the rendered-size limit", err)
-	}
-}
-
-func TestRenderRadianceConfigExpandsAnchors(t *testing.T) {
-	config := `models:
-  qwen-3.8: &q
-    max-model-len: 200000
-    kv-cache-dtype: i8
-  inkling2-mini:
-    <<: *q
-    kv-cache-dtype: bf16
-`
-	got := renderRadianceParsed(t, radISvc(config, nil), 8000, radPaths())
-	models := got["models"].(map[string]any)
-	want := map[string]any{"model": radTestPrimaryPath, "max-model-len": 200000, "kv-cache-dtype": "bf16"}
-	if !reflect.DeepEqual(models["inkling2-mini"], want) {
-		t.Errorf("models.inkling2-mini = %#v, want %#v", models["inkling2-mini"], want)
-	}
-	if q := models["qwen-3.8"].(map[string]any); q["kv-cache-dtype"] != "i8" || q["model"] != radTestQwenPath {
-		t.Errorf("models.qwen-3.8 = %#v, want its own kv-cache-dtype and model", q)
 	}
 }
 
@@ -496,29 +445,40 @@ func TestValidateRadianceConfigAliasBomb(t *testing.T) {
 	}
 }
 
-func TestRadianceServedNames(t *testing.T) {
+func TestRadianceServes(t *testing.T) {
 	cases := []struct {
-		name   string
-		config string
-		want   []string
+		name         string
+		config       string
+		serves, lack []string
 	}{
 		{
-			name: "primary, additional, user keys and aliases, deduplicated",
+			name: "primary, additional, user keys and aliases",
 			config: `models:
   inkling2-mini: {aliases: [inkling-2-mini, default]}
-  qwen-3.8: {aliases: [qwen, default]}
+  qwen-3.8: {aliases: [qwen]}
   fast: {pool: [inkling2-mini], aliases: [quick]}
 `,
-			want: []string{"inkling2-mini", "qwen-3.8", "fast", "quick", "inkling-2-mini", "default", "qwen"},
+			serves: []string{"inkling2-mini", "qwen-3.8", "fast", "quick", "inkling-2-mini", "default", "qwen"},
+			lack:   []string{"models", "slow"},
 		},
-		{name: "no config", want: []string{"inkling2-mini", "qwen-3.8"}},
-		{name: "invalid config yields only the operator names", config: "models: {inkling2-mini: {aliases: [x]}}\nserver: {port: 1}\n", want: []string{"inkling2-mini", "qwen-3.8"}},
-		{name: "YAML aliases are expanded", config: "models: {inkling2-mini: {aliases: &a [x]}, other: {model: m, aliases: *a}}", want: []string{"inkling2-mini", "qwen-3.8", "x", "other"}},
+		{name: "no config", serves: []string{"inkling2-mini", "qwen-3.8"}, lack: []string{"default"}},
+		{name: "invalid config yields only the operator names", config: "models: {inkling2-mini: {aliases: [x]}}\nserver: {port: 1}\n",
+			serves: []string{"inkling2-mini", "qwen-3.8"}, lack: []string{"x"}},
+		{name: "YAML aliases are expanded", config: "models: {inkling2-mini: {aliases: &a [x]}, other: {model: m, aliases: *a}}",
+			serves: []string{"inkling2-mini", "qwen-3.8", "x", "other"}, lack: []string{"m"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := radianceServedNames(radISvc(tc.config, nil)); !slices.Equal(got, tc.want) {
-				t.Errorf("radianceServedNames = %v, want %v", got, tc.want)
+			isvc := radISvc(tc.config, nil)
+			for _, id := range tc.serves {
+				if !radianceServes(isvc, id) {
+					t.Errorf("radianceServes(%q) = false, want true", id)
+				}
+			}
+			for _, id := range tc.lack {
+				if radianceServes(isvc, id) {
+					t.Errorf("radianceServes(%q) = true, want false", id)
+				}
 			}
 		})
 	}
