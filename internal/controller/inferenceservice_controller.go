@@ -2289,9 +2289,9 @@ func (r *InferenceServiceReconciler) findInferenceServicesForModel(ctx context.C
 		// only thing that eventually would (#1528). A radiance service's
 		// additional Models fail closed the same way
 		// (getRadianceAdditionalModels), including on a prefetch that has
-		// not landed, which only a Model status update reports.
-		if isvc.Spec.ModelRef == model.Name || draftModelRefFor(&isvc) == model.Name ||
-			radianceServesAdditional(&isvc, model.Name) {
+		// not landed, which only a Model status update reports. A draft that
+		// is switched off enqueues a pass that changes nothing.
+		if referencesModel(&isvc, model.Name) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Name:      isvc.Name,

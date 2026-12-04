@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -193,22 +194,31 @@ func describeTargets(targets []reclaimTarget, why string) []string {
 	return out
 }
 
-// referencesModel reports whether the service names the Model through any of
-// the three fields that resolve to a Model: spec.modelRef,
-// spec.speculativeDecoding.draftModelRef and spec.vllmConfig.speculative.model.
-// The draft fields count whenever they are set, also when the block is
-// switched off: a reference that is one edit away from live keeps the files.
+// referencedModels lists every Model the service names: spec.modelRef,
+// spec.speculativeDecoding.draftModelRef, spec.vllmConfig.speculative.model and
+// each spec.radianceConfig.additionalModels modelRef. The Model watch and the
+// reclaim check both read it, so a new field that resolves to a Model is added
+// here once. The draft fields count whenever they are set, also when the block
+// is switched off: a reference that is one edit away from live keeps the files.
+func referencedModels(svc *inferencev1alpha1.InferenceService) []string {
+	refs := []string{svc.Spec.ModelRef}
+	if sd := svc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModelRef != "" {
+		refs = append(refs, sd.DraftModelRef)
+	}
+	if cfg := svc.Spec.VLLMConfig; cfg != nil && cfg.Speculative != nil && cfg.Speculative.Model != "" {
+		refs = append(refs, cfg.Speculative.Model)
+	}
+	if cfg := svc.Spec.RadianceConfig; cfg != nil {
+		for _, m := range cfg.AdditionalModels {
+			refs = append(refs, m.ModelRef)
+		}
+	}
+	return refs
+}
+
+// referencesModel reports whether the service names the Model named name.
 func referencesModel(svc *inferencev1alpha1.InferenceService, name string) bool {
-	if svc.Spec.ModelRef == name {
-		return true
-	}
-	if sd := svc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModelRef == name {
-		return true
-	}
-	if cfg := svc.Spec.VLLMConfig; cfg != nil && cfg.Speculative != nil && cfg.Speculative.Model == name {
-		return true
-	}
-	return false
+	return slices.Contains(referencedModels(svc), name)
 }
 
 // sharesCacheKey reports whether other can hold files under one of keys: by

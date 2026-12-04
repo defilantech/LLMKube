@@ -505,17 +505,3 @@ func TestRadianceServedNames(t *testing.T) {
 		})
 	}
 }
-
-func TestRadianceServesAdditional(t *testing.T) {
-	isvc := radISvc("", nil)
-	if !radianceServesAdditional(isvc, "qwen38-27b") {
-		t.Error("qwen38-27b is an additional Model but was not reported")
-	}
-	if radianceServesAdditional(isvc, "inkling2-mini") {
-		t.Error("spec.modelRef was reported as an additional Model")
-	}
-	isvc = radISvc("", func(s *inferencev1alpha1.InferenceServiceSpec) { s.RadianceConfig = nil })
-	if radianceServesAdditional(isvc, "qwen38-27b") {
-		t.Error("a service without radianceConfig reported an additional Model")
-	}
-}

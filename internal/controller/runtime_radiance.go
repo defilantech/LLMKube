@@ -138,13 +138,6 @@ func radianceServedID(isvc *inferencev1alpha1.InferenceService) string {
 	return isvc.Spec.ModelRef
 }
 
-// radianceServesAdditional reports whether a Radiance service serves the Model
-// named model beside spec.modelRef, for the Model watch mapping.
-func radianceServesAdditional(isvc *inferencev1alpha1.InferenceService, model string) bool {
-	return isvc.Spec.RadianceConfig != nil && slices.ContainsFunc(isvc.Spec.RadianceConfig.AdditionalModels,
-		func(m inferencev1alpha1.RadianceModel) bool { return m.ModelRef == model })
-}
-
 // radianceOperatorNames are the models: entries LLMKube writes a model: into.
 func radianceOperatorNames(isvc *inferencev1alpha1.InferenceService) []string {
 	names := []string{radianceServedID(isvc)}
