@@ -174,44 +174,15 @@ func repoPath(token string, top map[string]bool) (string, bool) {
 }
 
 // topLevel is the set of entries in the repo root, the gate that decides which
-// backticked tokens are treated as repo paths. An entry .gitignore names is a
-// local artifact, not part of the repo: a reference into it
-// resolves only on some checkouts, so it is not checked.
+// backticked tokens are treated as repo paths.
 func topLevel(root string) (map[string]bool, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
-	ignored, err := ignoredTopLevel(filepath.Join(root, ".gitignore"))
-	if err != nil {
-		return nil, err
-	}
 	out := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if !ignored[e.Name()] {
-			out[e.Name()] = true
-		}
-	}
-	return out, nil
-}
-
-// ignoredTopLevel is the set of plain names .gitignore lists (`dist/`,
-// `/third_party_licenses`). Patterns with wildcards or inner slashes are skipped: they never
-// name a whole top-level entry the check could mistake for a repo path.
-func ignoredTopLevel(path string) (map[string]bool, error) {
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]bool{}
-	for _, line := range strings.Split(string(b), "\n") {
-		name := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(line), "/"), "/")
-		if name != "" && !strings.ContainsAny(name, "#!*?[/") {
-			out[name] = true
-		}
+		out[e.Name()] = true
 	}
 	return out, nil
 }
