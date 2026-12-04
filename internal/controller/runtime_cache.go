@@ -92,6 +92,31 @@ type runtimeCachePlan struct {
 // whole feature there, and the user points the runtime at it (#2636).
 func (p runtimeCachePlan) applied() bool { return p.root != "" }
 
+// runtimeCacheReservedDirs are directories the per-service cache directory
+// must never hide (#2636): the read-only weights mount, the device directory
+// and pseudo filesystems the container runtime populates, the runtime
+// directory that holds the shared-memory convention and the SGLang
+// endpoint-key tmpfs, and the prefix a clashing draft model's weights are
+// remounted under.
+var runtimeCacheReservedDirs = []string{
+	DefaultModelCachePath, "/dev", "/proc", "/sys", "/run", draftMountPathPrefix,
+}
+
+// runtimeCacheRootBlocked reports whether a cleaned root is a reserved
+// directory or sits under one, and names what the serving container keeps
+// there. Admission already refuses the dirty shapes that would clean onto
+// these; this check covers a direct write to a cluster still running the
+// previous schema, where declining with an event beats rendering a
+// Deployment the API server then rejects for duplicate mount paths.
+func runtimeCacheRootBlocked(root string) (what string, blocked bool) {
+	for _, dir := range runtimeCacheReservedDirs {
+		if root == dir || strings.HasPrefix(root, dir+"/") {
+			return "a mount of its own at " + dir, true
+		}
+	}
+	return "", false
+}
+
 // runtimeCachePlanFor decides the feature for one render, reading the claim it
 // would write once. The read happens only for a request that would otherwise be
 // applied, so a service without the field costs no API call.
@@ -166,7 +191,9 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	// mountPath is where the user says the image keeps its state; the empty
 	// mountPath leaves the operator's own root (#2636). The CRD schema
 	// rejects the shapes below, but a direct API write to a cluster still
-	// running the previous schema must not render a relative mount path.
+	// running the previous schema must not render a mount that hides the
+	// Pod filesystem or collides with a mount the serving container owns:
+	// admission compares the raw string, the kubelet mounts the cleaned one.
 	mountPath := cache.runtimeCacheMountPath()
 	root := runtimeCacheMountPath
 	if mountPath != "" {
@@ -176,6 +203,11 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
 			"spec.modelCache.runtimeCache.mountPath %q is ignored: it must be an absolute path, so the serving container can mount the per-service cache directory there",
 			mountPath)}
+	}
+	if what, blocked := runtimeCacheRootBlocked(root); blocked {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			"spec.modelCache.runtimeCache.mountPath %q is ignored: it is %s after cleaning, and the serving container has %s; the per-service cache directory cannot be mounted there",
+			mountPath, root, what)}
 	}
 	dirs := runtimeCacheDirsFor(backend)
 	if len(dirs) == 0 && mountPath == "" {
@@ -192,8 +224,16 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 		return runtimeCachePlan{}
 	}
 	switch {
-	case !operatorStagesModel(isvc, backend):
+	case isvc.Spec.SkipModelInit != nil && *isvc.Spec.SkipModelInit:
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: "spec.modelCache.runtimeCache.enabled is ignored: spec.skipModelInit stages no model, so the Pod mounts no cache claim to keep the runtime's caches on"}
+	case !operatorStagesModel(isvc, backend):
+		// A runtime that stages nothing by itself (generic) reaches here when
+		// the user set a mountPath without stageModel: there is no claim in
+		// the Pod, but blaming skipModelInit would point at a field they
+		// never set (#2636 review).
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			"spec.modelCache.runtimeCache.mountPath is ignored: runtime %q stages no model by itself, so set spec.stageModel: true to mount the cache claim the per-service cache directory lives on",
+			runtimeNameLabel(isvc))}
 	case isPVCSource(model.Spec.Source), isOCISource(model.Spec.Source):
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
 			"spec.modelCache.runtimeCache.enabled is ignored: model source %q is pre-staged read-only, so no cache claim is mounted",

@@ -968,7 +968,9 @@ image — opts in with `mountPath` (#2636), the path its image already keeps
 state at, or one it is configured to use. The operator mounts the per-service
 directory there and creates it, but injects no variables, because it cannot
 know which ones the image reads: point the runtime at the path with `spec.env`
-or the image's own configuration.
+or the image's own configuration. A `generic` service needs `stageModel: true`
+beside it: without staging the pod mounts no cache claim, and the operator
+declines the request with a warning naming `spec.stageModel`.
 
 ```yaml
 spec:
@@ -983,9 +985,13 @@ spec:
       mountPath: /state
 ```
 
-`mountPath` must be absolute, defaults to `/runtime-cache`, and may not be
-`/`, `/dev/shm`, `/models` or anything under `/models`. vLLM and SGLang may
-set it too; their variables then name paths under it.
+`mountPath` defaults to `/runtime-cache`, must be a clean absolute path (no
+empty, `.` or `..` segments, no trailing slash), and may not be `/`,
+`/dev/shm`, `/models` or anything under `/models`. The reconciler
+additionally declines a path that names or lands
+under a directory the pod owns: `/dev`, `/proc`, `/sys`, `/run` and the
+`/draft` remount. vLLM and SGLang may set it too; their variables then name
+paths under it.
 
 - Where the runtime cache is applied, the pod mounts
   `_runtime-cache/<namespace>/<name>` from the cache claim, read-write, at

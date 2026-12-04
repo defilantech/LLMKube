@@ -211,14 +211,18 @@ type RuntimeCacheSpec struct {
 	// spec.env or the image's own configuration. Without a mountPath such a
 	// runtime is still declined with a RuntimeCacheUnsupported warning event.
 	//
-	// The path must be absolute, and it must not be /, /dev/shm, /models or
-	// under /models: the first would hide the Pod filesystem, the second is
-	// the operator's shared-memory mount, and /models is the read-only
-	// weights mount. As with the default, the directory stays per service,
+	// The path must be a clean absolute path: no empty, . or .. segments
+	// and no trailing slash, so what admission checks is what the Pod
+	// mounts. It must not be /, and not /models or anything under it: that
+	// is the read-only weights mount. The reconciler additionally declines
+	// a path that names, after cleaning, or lands under a directory the
+	// Pod owns: /dev (device nodes), /proc, /sys, /run (including the
+	// shared-memory and endpoint-key mounts), and /draft (the draft-model
+	// remount). As with the default, the directory stays per service,
 	// and a volume in extraVolumeMounts mounted exactly at MountPath takes
 	// the feature over.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="self.startsWith('/') && self != '/' && self != '/dev/shm' && self != '/models' && !self.startsWith('/models/')",message="mountPath must be an absolute path other than /, /dev/shm, /models and anything under /models: the first would hide the Pod filesystem, /dev/shm is the operator's shared-memory mount, and /models is the read-only weights mount"
+	// +kubebuilder:validation:XValidation:rule="self.matches('^/([^./][^/]*|[.][^./][^/]*|[.][.][^./][^/]*)(/([^./][^/]*|[.][^./][^/]*|[.][.][^./][^/]*))*$') && self != '/' && self != '/dev/shm' && self != '/models' && !self.startsWith('/models/')",message="mountPath must be a clean absolute path without empty, . or .. segments and without a trailing slash, and it cannot be /, /dev/shm, /models or anything under /models: a dirty path would mount somewhere other than what admission checked, and those paths hide the Pod filesystem, the operator's shared-memory mount, or the read-only weights mount"
 	MountPath string `json:"mountPath,omitempty"`
 }
 

@@ -114,6 +114,10 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 		reconciler    *InferenceServiceReconciler
 		wantApplied   bool
 		wantReason    string
+		// wantMessage, when set, is a substring the decline message must
+		// carry: the event is the user's only diagnosis, so the rows that
+		// exist to keep a message blaming the wrong field cannot regress.
+		wantMessage string
 	}{
 		{
 			name:        "field not set",
@@ -188,6 +192,71 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			},
 			wantApplied: false,
 			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "absolute path",
+		},
+		{
+			// Admission rejects these shapes on the new schema; the plan's
+			// check is what keeps a cluster still on the previous schema from
+			// rendering a pod with a second mount at /models, which the API
+			// server would then reject on every sync.
+			name:    "a mountPath that cleans onto the weights mount is declined",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "//models"},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "after cleaning",
+		},
+		{
+			name:    "a mountPath under a directory the Pod owns is declined",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/run/llmkube-endpoint-key"},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "after cleaning",
+		},
+		{
+			// generic stages nothing without stageModel, so the Pod mounts no
+			// claim; the message must name stageModel, not skipModelInit.
+			name:    "generic with a mountPath but no stageModel is declined",
+			runtime: "generic",
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "spec.stageModel",
+		},
+		{
+			name:    "a generic service with a mountPath and a pvc:// source is declined",
+			runtime: "generic",
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			model: newModel(func(m *inferencev1alpha1.Model) { m.Spec.Source = "pvc://weights/llama.gguf" }),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				stage := true
+				s.Spec.StageModel = &stage
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+		},
+		{
+			name:    "a generic service with a mountPath and skipModelInit is declined",
+			runtime: "generic",
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				skip := true
+				s.Spec.SkipModelInit = &skip
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "skipModelInit",
 		},
 		{
 			name:    "the user already mounts the mountPath",
@@ -372,6 +441,9 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			}
 			if plan.reason != "" && plan.message == "" {
 				t.Errorf("reason %q carries no message for the warning event", plan.reason)
+			}
+			if tc.wantMessage != "" && !strings.Contains(plan.message, tc.wantMessage) {
+				t.Errorf("message = %q, want it to mention %q", plan.message, tc.wantMessage)
 			}
 			render := r.deploymentFor(isvc, model, cache, nil, 1, "", "").Spec.Template.Spec
 			if plan.applied() != (prepInitContainer(render) != nil) {

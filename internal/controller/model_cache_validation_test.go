@@ -181,20 +181,40 @@ var _ = Describe("InferenceService modelCache CRD validation", func() {
 		})
 		err := k8sClient.Create(ctx, isvc)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("mountPath must be an absolute path"))
+		Expect(err.Error()).To(ContainSubstring("mountPath must be a clean absolute path"))
 	})
 
 	It("rejects a runtimeCache mountPath that hides a mount the operator owns", func() {
 		// /models is the read-only weights mount and /dev/shm the operator's
 		// shared-memory mount; the per-service cache directory cannot land on
-		// either, nor anywhere under /models.
-		for i, mountPath := range []string{"/models", "/models/cache", "/dev/shm", "/"} {
+		// either, nor anywhere under /models. The dirty shapes must be
+		// refused at admission too: admission compares the raw string while
+		// the kubelet mounts the cleaned one, so "/./models" would otherwise
+		// pass here and collide with the weights mount in the Deployment,
+		// which the API server then rejects on every sync (#2636 review).
+		for i, mountPath := range []string{
+			"/models", "/models/cache", "/dev/shm", "/",
+			"//models", "/./models", "/x/../models", "/dev/shm/", "/state/", "//",
+		} {
 			isvc := newISvc(fmt.Sprintf("mc-invalid-runtime-cache-mount-path-%d", i), &inferencev1alpha1.ModelCacheSpec{
 				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: mountPath},
 			})
 			err := k8sClient.Create(ctx, isvc)
 			Expect(err).To(HaveOccurred(), "mountPath %q must be refused", mountPath)
-			Expect(err.Error()).To(ContainSubstring("mountPath must be an absolute path"))
+			Expect(err.Error()).To(ContainSubstring("mountPath must be a clean absolute path"))
+		}
+	})
+
+	It("admits a runtimeCache mountPath that only looks dirty", func() {
+		// Dots inside a segment are ordinary characters: path.Clean keeps
+		// these paths unchanged, so they must not be swept up with the
+		// "." and ".." segments the clean-path rule rejects.
+		for i, mountPath := range []string{"/.state", "/data.d/cache", "/state..dir"} {
+			isvc := newISvc(fmt.Sprintf("mc-valid-runtime-cache-mount-path-%d", i), &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: mountPath},
+			})
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "mountPath %q must be admitted", mountPath)
+			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
 		}
 	})
 
