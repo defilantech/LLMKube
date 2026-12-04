@@ -164,7 +164,7 @@ func radianceServedNames(isvc *inferencev1alpha1.InferenceService) []string {
 	for _, n := range radianceOperatorNames(isvc) {
 		add(n)
 	}
-	cfg, err := parseRadianceConfig(isvc)
+	_, cfg, err := parseRadianceConfig(isvc)
 	if err != nil {
 		return names
 	}
@@ -201,50 +201,52 @@ func validateRadianceConfig(isvc *inferencev1alpha1.InferenceService) error {
 	if isvc.Spec.Runtime != RuntimeRadiance {
 		return nil
 	}
-	_, err := parseRadianceConfig(isvc)
+	_, _, err := parseRadianceConfig(isvc)
 	return err
 }
 
-// parseRadianceConfig validates the service and returns its config decoded,
-// with anchors, aliases and merge keys expanded, or nil for an empty config.
+// parseRadianceConfig validates the service and returns its config, with
+// anchors, aliases and merge keys expanded, as nodes (for rendering) and
+// decoded (for the checks), or nils for an empty config.
 // The config is untrusted input parsed by the shared operator, so it is
 // walked as a yaml.Node first (checkRadianceYAML), which bounds its expanded
 // size and depth before the decoder expands anything.
-func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (map[string]any, error) {
+func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, map[string]any, error) {
 	if err := validateRadiancePodFields(isvc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if isvc.Spec.RadianceConfig == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	dec := yaml.NewDecoder(strings.NewReader(isvc.Spec.RadianceConfig.Config))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, nil // empty or comments only
+			return nil, nil, nil // empty or comments only
 		}
-		return nil, fmt.Errorf("parse config: %w", err)
+		return nil, nil, fmt.Errorf("parse config: %w", err)
 	}
 	var next yaml.Node
 	if err := dec.Decode(&next); !errors.Is(err, io.EOF) {
-		return nil, errors.New("config must be one YAML document")
+		return nil, nil, errors.New("config must be one YAML document")
 	}
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode {
-		return nil, errors.New("config must be a YAML mapping")
+		return nil, nil, errors.New("config must be a YAML mapping")
 	}
 	budget := radianceMaxExpandedNodes
 	if err := checkRadianceYAML(root, "", 0, &budget); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	root = expandRadianceYAML(root)
 	cfg := map[string]any{}
 	if err := root.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
+		return nil, nil, fmt.Errorf("decode config: %w", err)
 	}
 	if err := checkRadianceOwnedKeys(isvc, cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return cfg, nil
+	return root, cfg, nil
 }
 
 // checkRadianceYAML refuses what the decoded value would hide from the
@@ -370,11 +372,11 @@ func validateRadiancePodFields(isvc *inferencev1alpha1.InferenceService) error {
 // renderRadianceConfig is the file Radiance reads: the user's config merged
 // over what LLMKube generates (models[0] is spec.modelRef). Mappings merge key
 // by key and any other user value replaces the generated one; the owned-key
-// checks keep a user value from replacing a generated mapping. yaml.v3 sorts
-// map keys, so equal input gives equal bytes and so an equal ConfigMap name.
-// Comments in the user's YAML are not carried over.
+// checks keep a user value from replacing a generated mapping. The user's
+// YAML is kept as written (mergeRadianceYAML); equal input gives equal bytes
+// and so an equal ConfigMap name.
 func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, models []radianceModelPath) ([]byte, error) {
-	user, err := parseRadianceConfig(isvc)
+	user, _, err := parseRadianceConfig(isvc)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +405,11 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 	}
 	base["models"] = served
 
-	out, err := yaml.Marshal(mergeRadianceYAML(base, user))
+	var doc yaml.Node
+	if err := doc.Encode(base); err != nil {
+		return nil, fmt.Errorf("render radiance config: %w", err)
+	}
+	out, err := yaml.Marshal(mergeRadianceYAML(&doc, user))
 	if err != nil {
 		return nil, fmt.Errorf("render radiance config: %w", err)
 	}
@@ -413,20 +419,88 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 	return out, nil
 }
 
-// mergeRadianceYAML returns base with over merged in: a key in both merges
-// two mappings and otherwise takes over's value. Neither input is mutated.
-func mergeRadianceYAML(base, over map[string]any) map[string]any {
-	out := maps.Clone(base)
-	for k, v := range over {
-		bm, bok := out[k].(map[string]any)
-		om, ook := v.(map[string]any)
-		if bok && ook {
-			out[k] = mergeRadianceYAML(bm, om)
+// mergeRadianceYAML returns over merged onto base: a key in both merges two
+// mappings and otherwise takes over's node. over's keys keep their order and
+// base-only keys follow. over's nodes are reused as they are, so the user's
+// scalars (1.0, 0755, a date), styles and comments reach Radiance as written.
+func mergeRadianceYAML(base, over *yaml.Node) *yaml.Node {
+	if over == nil {
+		return base
+	}
+	if base.Kind != yaml.MappingNode || over.Kind != yaml.MappingNode {
+		return over
+	}
+	out := *over
+	out.Content = nil
+	for i := 0; i < len(over.Content); i += 2 {
+		k, v := over.Content[i], over.Content[i+1]
+		if b := radianceMapValue(base, k.Value); b != nil {
+			v = mergeRadianceYAML(b, v)
+		}
+		out.Content = append(out.Content, k, v)
+	}
+	for i := 0; i < len(base.Content); i += 2 {
+		if radianceMapValue(over, base.Content[i].Value) == nil {
+			out.Content = append(out.Content, base.Content[i], base.Content[i+1])
+		}
+	}
+	return &out
+}
+
+// radianceMapValue is the value of key in mapping m, or nil.
+func radianceMapValue(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// expandRadianceYAML returns a copy of n with aliases replaced by what they
+// name and merge keys (<<) replaced by the keys they pull in, so the encoder
+// writes plain YAML (a node round-trip would write "!!merge <<:"). A key set
+// next to a merge key wins over it, and among merged mappings the first wins.
+// checkRadianceYAML has already bounded the expanded size.
+func expandRadianceYAML(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.AliasNode {
+		return expandRadianceYAML(n.Alias)
+	}
+	out := *n
+	out.Anchor = ""
+	out.Content = nil
+	if n.Kind != yaml.MappingNode {
+		for _, c := range n.Content {
+			out.Content = append(out.Content, expandRadianceYAML(c))
+		}
+		return &out
+	}
+	set := map[string]bool{}
+	for i := 0; i < len(n.Content); i += 2 {
+		if n.Content[i].ShortTag() != "!!merge" {
+			set[n.Content[i].Value] = true
+		}
+	}
+	for i := 0; i < len(n.Content); i += 2 {
+		k, v := n.Content[i], expandRadianceYAML(n.Content[i+1])
+		if k.ShortTag() != "!!merge" {
+			out.Content = append(out.Content, expandRadianceYAML(k), v)
 			continue
 		}
-		out[k] = v
+		sources := []*yaml.Node{v}
+		if v.Kind == yaml.SequenceNode {
+			sources = v.Content
+		}
+		for _, src := range sources {
+			for j := 0; j+1 < len(src.Content); j += 2 {
+				if key := src.Content[j].Value; !set[key] {
+					set[key] = true
+					out.Content = append(out.Content, src.Content[j], src.Content[j+1])
+				}
+			}
+		}
 	}
-	return out
+	return &out
 }
 
 func yamlPath(at, key string) string {

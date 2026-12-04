@@ -349,10 +349,10 @@ Mappings merge key by key; any other value you set replaces the generated
 one. Because `contextSize` and `parallelSlots` land under `defaults:`, which
 Radiance merges under every model, a per-model value in your config still
 wins. The primary model is served under `spec.modelRef`; give it other public
-names with `models.<modelRef>.aliases`. The rendered file has sorted keys and
-4-space indentation, keeps YAML 1.1 words as strings (`weight-prefetch: off`
-is written as `"off"`, not `false`), and drops your comments (they stay in the
-CR).
+names with `models.<modelRef>.aliases`. The rendered file keeps your YAML
+as written: values (`off`, `1.0`, `0755`), key order and comments are copied,
+anchors and `<<` are written out as plain keys, and LLMKube's keys follow
+yours. Indentation is 4 spaces.
 
 LLMKube owns these keys and rejects them in your config:
 

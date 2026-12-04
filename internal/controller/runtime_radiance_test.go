@@ -253,19 +253,39 @@ models:
 	}
 }
 
-func TestMergeRadianceYAML(t *testing.T) {
-	base := map[string]any{"a": map[string]any{"x": 1, "y": []any{1, 2}}, "s": 1}
-	over := map[string]any{"a": map[string]any{"y": []any{3}}, "s": 2, "n": 3}
-	got := mergeRadianceYAML(base, over)
-	want := map[string]any{"a": map[string]any{"x": 1, "y": []any{3}}, "s": 2, "n": 3}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("merge = %v, want %v", got, want)
+// The user's YAML reaches Radiance as written: scalars keep their text, keys
+// their order, comments stay, and merge keys are written out as plain keys.
+func TestRenderRadianceConfigKeepsTheUserYAML(t *testing.T) {
+	config := `# fleet
+scheduler:
+  zeta: 1.0 # stays 1.0
+  mode: 0755
+  since: 2026-01-01
+  alpha: off
+models:
+  qwen-3.8: &q {kv-cache-dtype: i8}
+  inkling2-mini:
+    <<: *q
+`
+	out, err := renderRadianceConfig(radISvc(config, nil), 8000, radPaths())
+	if err != nil {
+		t.Fatalf("renderRadianceConfig: %v", err)
 	}
-	if !reflect.DeepEqual(base, map[string]any{"a": map[string]any{"x": 1, "y": []any{1, 2}}, "s": 1}) {
-		t.Errorf("base was mutated: %v", base)
+	t.Logf("rendered:\n%s", out)
+	for _, want := range []string{"# fleet", "zeta: 1.0 # stays 1.0", "mode: 0755", "since: 2026-01-01", "alpha: off"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("rendered config lost %q", want)
+		}
 	}
-	if !reflect.DeepEqual(over, map[string]any{"a": map[string]any{"y": []any{3}}, "s": 2, "n": 3}) {
-		t.Errorf("over was mutated: %v", over)
+	if strings.Index(string(out), "zeta") > strings.Index(string(out), "alpha") {
+		t.Error("rendered config reordered the user's keys")
+	}
+	if strings.Contains(string(out), "<<") || strings.Contains(string(out), "&q") {
+		t.Error("rendered config kept a merge key or an anchor")
+	}
+	models := renderRadianceParsed(t, radISvc(config, nil), 8000, radPaths())["models"].(map[string]any)
+	if got := models["inkling2-mini"].(map[string]any); got["kv-cache-dtype"] != "i8" || got["model"] != radTestPrimaryPath {
+		t.Errorf("models.inkling2-mini = %#v, want the merged kv-cache-dtype and the staged model", got)
 	}
 }
 
@@ -281,9 +301,6 @@ func TestRenderRadianceConfigDeterministic(t *testing.T) {
 	a := render("memory: {gpu-headroom-mib: 2048}\ndefaults: {kv-cache-dtype: i8, park: {ram: never}}\n")
 	if b := render("memory: {gpu-headroom-mib: 2048}\ndefaults: {kv-cache-dtype: i8, park: {ram: never}}\n"); string(a) != string(b) {
 		t.Errorf("two renders differ:\n%s\n---\n%s", a, b)
-	}
-	if b := render("defaults: {park: {ram: never}, kv-cache-dtype: i8}\nmemory: {gpu-headroom-mib: 2048}\n"); string(a) != string(b) {
-		t.Errorf("reordered keys render differently:\n%s\n---\n%s", a, b)
 	}
 	c := render("memory: {gpu-headroom-mib: 4096}\ndefaults: {kv-cache-dtype: i8, park: {ram: never}}\n")
 
