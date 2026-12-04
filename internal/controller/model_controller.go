@@ -1328,8 +1328,8 @@ func (r *ModelReconciler) updateStatus(ctx context.Context, model *inferencev1al
 // accelerator are always available. Metal runs on an off-cluster metal-agent
 // for which the operator has no reliable in-cluster liveness signal yet, so it
 // is treated as available (probing the agent is a follow-up). GPU accelerators
-// (cuda/rocm/intel) require at least one Node advertising the matching
-// extended resource in its capacity.
+// (cuda/rocm/intel) and npu require at least one Node advertising the matching
+// extended resource in its capacity (npu.intel.com/accel for npu).
 //
 //nolint:unparam
 func (r *ModelReconciler) checkAcceleratorAvailability(ctx context.Context, model *inferencev1alpha1.Model) bool {
@@ -1365,7 +1365,7 @@ func (r *ModelReconciler) checkAcceleratorAvailability(ctx context.Context, mode
 	case acceleratorCUDA:
 		resName = nvidiaGPUResourceName
 	default:
-		// rocm, intel, and any other GPU vendor resolveGPUResourceName knows.
+		// rocm, intel, npu, and any other GPU vendor resolveGPUResourceName knows.
 		// rocm resolves to the shared devic.es/dri-render device resource (one
 		// resource per physical AMD GPU serves both the Vulkan and ROCm tiers;
 		// #701), NOT amd.com/gpu, so the readiness check validates the resource

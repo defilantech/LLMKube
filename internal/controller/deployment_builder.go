@@ -960,6 +960,12 @@ func buildContainerResources(isvc *inferencev1alpha1.InferenceService, model *in
 		res.Limits = corev1.ResourceList{
 			gpuResourceName: resource.MustParse(fmt.Sprintf("%d", gpuCount)),
 		}
+	} else if gpuCount == 0 && apiutil.IsNPU(model) && !apiutil.UsesDRAClaims(model) {
+		// An npu Model asks for one device and no GPU count, so the device
+		// plugin mounts /dev/accel instead of a hand-wired hostPath. The GPU
+		// count stays 0, so nothing GPU-only (runtime GPU flags, the GPU
+		// toleration, the Vulkan render group, GPU quota) applies to it.
+		res.Limits = corev1.ResourceList{gpuResourceName: resource.MustParse("1")}
 	}
 
 	for _, claim := range modelResourceClaims(model) {

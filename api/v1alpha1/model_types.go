@@ -320,7 +320,14 @@ type HardwareSpec struct {
 	// it resolves to devic.es/dri-render rather than amd.com/gpu, since
 	// the two runtimes share the same physical device on single-GPU AMD
 	// nodes. The tiers differ only in the container image they select.
-	// +kubebuilder:validation:Enum=cpu;metal;cuda;rocm;intel;vulkan
+	// "npu" is a neural processing unit, such as the Intel NPU in Core Ultra
+	// processors, reached through /dev/accel. It resolves to
+	// npu.intel.com/accel, the resource Intel's NPU device plugin advertises
+	// (gpu.resourceName overrides it for another vendor's plugin): the
+	// readiness check looks for a node advertising it, and the pod requests
+	// one, so the plugin mounts the device. It currently pairs with the
+	// generic runtime.
+	// +kubebuilder:validation:Enum=cpu;metal;cuda;rocm;intel;vulkan;npu
 	// +kubebuilder:default=cpu
 	// +optional
 	Accelerator string `json:"accelerator,omitempty"`

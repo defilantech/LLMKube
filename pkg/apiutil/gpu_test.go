@@ -39,6 +39,48 @@ func TestGPUResourceName(t *testing.T) {
 	}
 }
 
+func TestGPUResourceNameNPU(t *testing.T) {
+	npu := func(gpu *inferencev1alpha1.GPUSpec) *inferencev1alpha1.Model {
+		return &inferencev1alpha1.Model{Spec: inferencev1alpha1.ModelSpec{
+			Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "npu", GPU: gpu},
+		}}
+	}
+	cases := []struct {
+		name  string
+		model *inferencev1alpha1.Model
+		want  corev1.ResourceName
+	}{
+		{"npu without a gpu block", npu(nil), NPUResourceName},
+		{"npu ignores a gpu vendor", npu(&inferencev1alpha1.GPUSpec{Vendor: "intel"}), NPUResourceName},
+		{"npu ignores an amd vulkan runtime", npu(&inferencev1alpha1.GPUSpec{Vendor: "amd", Runtime: "vulkan"}), NPUResourceName},
+		{"override still wins over npu", npu(&inferencev1alpha1.GPUSpec{ResourceName: "example.com/npu"}), corev1.ResourceName("example.com/npu")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := GPUResourceName(tc.model); got != tc.want {
+				t.Fatalf("GPUResourceName() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if NPUResourceName != corev1.ResourceName("npu.intel.com/accel") {
+		t.Fatalf("NPUResourceName = %q, want npu.intel.com/accel", NPUResourceName)
+	}
+}
+
+func TestIsNPU(t *testing.T) {
+	with := func(accel string) *inferencev1alpha1.Model {
+		return &inferencev1alpha1.Model{Spec: inferencev1alpha1.ModelSpec{
+			Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: accel},
+		}}
+	}
+	if !IsNPU(with("npu")) || !IsNPU(with(" NPU ")) {
+		t.Fatal("IsNPU(npu) = false, want true")
+	}
+	if IsNPU(with("cpu")) || IsNPU(with("intel")) || IsNPU(nil) || IsNPU(&inferencev1alpha1.Model{}) {
+		t.Fatal("IsNPU() = true for a non-npu Model")
+	}
+}
+
 func TestGPUCount(t *testing.T) {
 	isvcWith := func(gpu int32) *inferencev1alpha1.InferenceService {
 		return &inferencev1alpha1.InferenceService{
