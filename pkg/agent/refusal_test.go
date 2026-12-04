@@ -55,6 +55,8 @@ type recordingExecutor struct {
 	// stopErr is what StopProcess returns when set, e.g. a
 	// *KilledAfterGraceError standing in for the grace-period SIGKILL path.
 	stopErr error
+	// onStop runs inside StopProcess, while the engine is stopping.
+	onStop func()
 }
 
 func (e *recordingExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) (*ManagedProcess, error) {
@@ -71,6 +73,9 @@ func (e *recordingExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) 
 
 func (e *recordingExecutor) StopProcess(pid int) error {
 	e.stopped = append(e.stopped, pid)
+	if e.onStop != nil {
+		e.onStop()
+	}
 	if e.stopErr != nil {
 		return e.stopErr
 	}

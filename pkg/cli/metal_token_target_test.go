@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -161,6 +162,36 @@ func TestMetalTokenCreateContextSelectsTheCluster(t *testing.T) {
 	}
 }
 
+// TestMetalRemoveContextSelectsTheCluster: remove --context acts on the
+// context it names, not the current one, and an unknown one fails.
+func TestMetalRemoveContextSelectsTheCluster(t *testing.T) {
+	cfg, c, ns := metalEnvtest(t)
+	ctx := context.Background()
+	nsA, nsB := ns+"-a", ns+"-b"
+	for _, name := range []string{nsA, nsB} {
+		if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeKubeconfigWithNamespaces(t, cfg, map[string]string{"ctx-a": nsA, "ctx-b": nsB}, "ctx-a", "ctx-a", "ctx-b")
+	if _, stderr, err := runMetal(t, "token", "create", "pi5", "--context", "ctx-b"); err != nil {
+		t.Fatalf("token create --context ctx-b: %v\n%s", err, stderr)
+	}
+	n := newMetalNames("pi5")
+
+	if _, _, err := runMetal(t, "remove", "pi5", "--context", "ctx-missing"); err == nil ||
+		!strings.Contains(err.Error(), "ctx-missing") {
+		t.Fatalf("remove --context ctx-missing: err = %v, want a refusal naming ctx-missing", err)
+	}
+	if _, stderr, err := runMetal(t, "remove", "pi5", "--context", "ctx-b"); err != nil {
+		t.Fatalf("remove --context ctx-b: %v\n%s", err, stderr)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: nsB, Name: n.ServiceAccount},
+		&corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Errorf("remove --context ctx-b left pi5's ServiceAccount in ctx-b's namespace %s: %v", nsB, err)
+	}
+}
+
 // TestMetalTokenCreateWarnsOnALoopbackServer: a server only a Mac on this
 // machine could reach is named as such, and --server is the fix.
 func TestMetalTokenCreateWarnsOnALoopbackServer(t *testing.T) {
@@ -178,7 +209,7 @@ func TestMetalTokenCreateWarnsOnALoopbackServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token create: %v\n%s", err, stderr)
 	}
-	if !strings.Contains(stderr, "only a Mac on this machine") {
+	if !strings.Contains(stderr, "only a host on this machine") {
 		t.Errorf("stderr does not warn that the join string works only here: %q", stderr)
 	}
 	if !strings.Contains(stderr, "--server") {
@@ -191,7 +222,7 @@ func TestMetalTokenCreateWarnsOnALoopbackServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token create --server: %v\n%s", err, stderr)
 	}
-	if !strings.Contains(stderr, "only a Mac on this machine") {
+	if !strings.Contains(stderr, "only a host on this machine") {
 		t.Errorf("--server was itself loopback, but nothing warned: %q", stderr)
 	}
 	if !strings.Contains(stderr, "--server "+cfg.Host+" is a loopback address") {
@@ -223,7 +254,7 @@ func TestMetalTokenCreateWarnsAboutAnotherMacInTheNamespace(t *testing.T) {
 	if !strings.Contains(stderr, "mac-a") {
 		t.Errorf("stderr does not name the Mac already in the namespace: %q", stderr)
 	}
-	if !strings.Contains(stderr, "namespace per Mac") || !strings.Contains(stderr, "--inference-service-allowlist") ||
+	if !strings.Contains(stderr, "namespace per host") || !strings.Contains(stderr, "--inference-service-allowlist") ||
 		!strings.Contains(stderr, "--allowlist") {
 		t.Errorf("the warning does not name the two fixes: %q", stderr)
 	}
@@ -253,7 +284,7 @@ func TestMetalTokenCreateWarnsAboutAnotherMacInTheNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("token create mac-d: %v\n%s", err, stderr)
 	}
-	if strings.Contains(stderr, "namespace per Mac") {
+	if strings.Contains(stderr, "namespace per host") {
 		t.Errorf("token create in a namespace with no other Mac warned anyway: %q", stderr)
 	}
 
@@ -272,7 +303,7 @@ func TestMetalTokenCreateWarnsAboutAnotherMacInTheNamespace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: %v\n%s", run, err, stderr)
 		}
-		if strings.Contains(stderr, "namespace per Mac") {
+		if strings.Contains(stderr, "namespace per host") {
 			t.Errorf("%v warned about another Mac with only mac-c's own MetalNode present: %q", run, stderr)
 		}
 	}

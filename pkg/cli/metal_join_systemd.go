@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,10 @@ const (
 	metalJoinUnitMarker = "# Written by llmkube metal join; llmkube metal leave removes it."
 	// systemdStartHint starts the unit by hand once what failed is fixed.
 	systemdStartHint = "systemctl --user daemon-reload && systemctl --user enable --now " + systemdAgentUnit
+	// systemdRestartHint replaces a previous agent still running: enable
+	// --now would leave it running with its old arguments.
+	systemdRestartHint = "systemctl --user daemon-reload && systemctl --user enable " + systemdAgentUnit +
+		" && systemctl --user restart " + systemdAgentUnit
 )
 
 var systemdUnitFile = agentServiceFile{marker: metalJoinUnitMarker, kind: "unit", argsKey: "ExecStart",
@@ -157,7 +162,7 @@ func runSystemdJoin(ctx context.Context, host metalHost, p metaljoin.Payload, op
 	if err != nil {
 		return err
 	}
-	switch lingering, err := host.lingering(); {
+	switch lingering, err := host.lingering(ctx); {
 	case err != nil:
 		_, _ = fmt.Fprintf(log, "could not tell whether lingering is on for this user (%v); without it the agent "+
 			"runs only while this user is logged in. To keep it running after logout and start it at boot, an "+
@@ -195,7 +200,7 @@ func checkSystemdAgentRuntimes(plan metalJoinArgPlan) error {
 		strings.Join(refused, ", "))
 }
 
-// systemdUnitFileText is one file of a unit as systemctl cat prints it.
+// systemdUnitFileText is one file systemd reads for a unit.
 type systemdUnitFileText struct {
 	path string
 	body []byte
@@ -242,9 +247,10 @@ func (u systemdAgentUnitState) commandLine() ([]string, error) {
 }
 
 // readSystemdAgentUnit reads the unit file at path once, then has systemd
-// reload units from disk and print the files it reads for the unit
-// (systemctl cat), so a drop-in added or removed without a daemon-reload
-// counts as systemd will count it at join's own daemon-reload.
+// reload units from disk, so a drop-in added or removed without a
+// daemon-reload counts as systemd will count it at join's own daemon-reload,
+// and reads the files systemd reads for the unit: the FragmentPath and
+// DropInPaths it reports, as systemctl cat does.
 func readSystemdAgentUnit(ctx context.Context, host metalHost, path string) (systemdAgentUnitState, error) {
 	file, err := readAgentService(path, metalJoinUnitMarker)
 	if err != nil {
@@ -254,42 +260,23 @@ func readSystemdAgentUnit(ctx context.Context, host metalHost, path string) (sys
 	if _, err := host.systemctl(ctx, "daemon-reload"); err != nil {
 		return systemdAgentUnitState{}, fmt.Errorf("reload this user's systemd units: %w", err)
 	}
-	out, err := host.systemctl(ctx, "cat", systemdAgentUnit)
-	switch {
-	case err != nil && strings.Contains(err.Error(), "No files found"):
-		return u, nil
-	case err != nil:
-		return systemdAgentUnitState{}, fmt.Errorf("read %s as systemd does: %w", systemdAgentUnit, err)
+	props, err := showSystemdAgentUnit(ctx, host, "FragmentPath", "DropInPaths")
+	if err != nil {
+		return systemdAgentUnitState{}, fmt.Errorf("read which files systemd loads %s from: %w", systemdAgentUnit, err)
 	}
-	u.files = splitSystemctlCat(out)
+	var paths []string
+	if f := strings.TrimSpace(props["FragmentPath"]); f != "" {
+		paths = append(paths, f)
+	}
+	paths = append(paths, splitShowWords(strings.TrimSpace(props["DropInPaths"]))...)
+	for _, p := range paths {
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return systemdAgentUnitState{}, fmt.Errorf("read %s as systemd does: %w", systemdAgentUnit, err)
+		}
+		u.files = append(u.files, systemdUnitFileText{path: p, body: body})
+	}
 	return u, nil
-}
-
-// splitSystemctlCat splits systemctl cat's output into the files it prints,
-// each after a "# <path>" line at the start or after a blank line.
-func splitSystemctlCat(out string) []systemdUnitFileText {
-	var files []systemdUnitFileText
-	var body bytes.Buffer
-	flush := func() {
-		if len(files) > 0 {
-			files[len(files)-1].body = append([]byte(nil), body.Bytes()...)
-		}
-		body.Reset()
-	}
-	prevBlank := true
-	for _, line := range strings.Split(out, "\n") {
-		if p, ok := strings.CutPrefix(line, "# "); ok && prevBlank && filepath.IsAbs(p) &&
-			(strings.HasSuffix(p, ".service") || strings.HasSuffix(p, ".conf")) {
-			flush()
-			files = append(files, systemdUnitFileText{path: p})
-			prevBlank = false
-			continue
-		}
-		body.WriteString(line + "\n")
-		prevBlank = strings.TrimSpace(line) == ""
-	}
-	flush()
-	return files
 }
 
 // checkSystemdAgentUnit refuses, before join changes anything: a unit file
@@ -297,7 +284,7 @@ func splitSystemctlCat(out string) []systemdUnitFileText {
 // (unitPath), a unit whose ExecStart a drop-in overrides, since systemd
 // would not run the command line join writes in either case, and a unit join
 // did not write, unless force.
-func checkSystemdAgentUnit(paths metalAgentPaths, unitPath string, unit systemdAgentUnitState, force bool) error {
+func checkSystemdAgentUnit(paths metalAgentPaths, unitPath []string, unit systemdAgentUnitState, force bool) error {
 	if f := unit.fragment(); f != "" && f != paths.Unit &&
 		unitPathBefore(unitPath, filepath.Dir(f), filepath.Dir(paths.Unit)) {
 		return fmt.Errorf("systemd loads %s from %s, ahead of %s where join writes it; remove that file and run "+
@@ -316,19 +303,19 @@ func checkSystemdAgentUnit(paths metalAgentPaths, unitPath string, unit systemdA
 		paths.Unit, paths.UnitBackup)
 }
 
-// unitPathBefore reports whether dir comes before other on the
-// space-separated unitPath, or other is not on it.
-func unitPathBefore(unitPath, dir, other string) bool {
-	searched := " " + strings.TrimSpace(unitPath) + " "
-	i, j := strings.Index(searched, " "+dir+" "), strings.Index(searched, " "+other+" ")
+// unitPathBefore reports whether dir comes before other on unitPath, or
+// other is not on it.
+func unitPathBefore(unitPath []string, dir, other string) bool {
+	i, j := slices.Index(unitPath, dir), slices.Index(unitPath, other)
 	return j < 0 || i >= 0 && i < j
 }
 
 // systemdManager is what join and leave read from this user's systemd
 // instance in one call.
 type systemdManager struct {
-	// unitPath is the directories it loads units from, space-separated.
-	unitPath string
+	// unitPath is the directories it loads units from, in order. systemctl
+	// show quotes one with a space, such as a home with a space in it.
+	unitPath []string
 	// env is its environment.
 	env map[string]string
 }
@@ -341,7 +328,7 @@ func readSystemdManager(ctx context.Context, host metalHost) (systemdManager, er
 		return systemdManager{}, err
 	}
 	props := parseSystemctlShow(out)
-	m := systemdManager{unitPath: props["UnitPath"], env: map[string]string{}}
+	m := systemdManager{unitPath: splitShowWords(strings.TrimSpace(props["UnitPath"])), env: map[string]string{}}
 	for _, w := range splitShowWords(props["Environment"]) {
 		if k, v, ok := strings.Cut(w, "="); ok {
 			m.env[k] = v
@@ -431,15 +418,14 @@ func systemdUnitDir(host metalHost, manager systemdManager) (string, error) {
 		candidates = append(candidates, filepath.Join(v, ".config", "systemd", "user"))
 	}
 	candidates = append(candidates, filepath.Join(host.home, ".config", "systemd", "user"))
-	searched := " " + strings.TrimSpace(manager.unitPath) + " "
 	for _, c := range candidates {
-		if strings.Contains(searched, " "+c+" ") {
+		if slices.Contains(manager.unitPath, c) {
 			return c, nil
 		}
 	}
 	return "", fmt.Errorf("this user's systemd instance loads units from %s, which includes none of %s; "+
 		"join would write a unit systemd never loads. The join string has not been used",
-		strings.TrimSpace(manager.unitPath), strings.Join(candidates, ", "))
+		strings.Join(manager.unitPath, " "), strings.Join(candidates, ", "))
 }
 
 // showSystemdAgentUnit reads properties of the agent's unit in one call.
@@ -491,16 +477,21 @@ func installSystemdAgent(ctx context.Context, host metalHost, paths metalAgentPa
 	if err := writeFileAtomic(paths.Unit, unit, 0o644); err != nil {
 		return time.Time{}, fmt.Errorf("write %s: %w", paths.Unit, err)
 	}
-	startErr := func(err error) error {
+	startErrWith := func(err error, hint string) error {
 		return fmt.Errorf("start the agent: %w; the join string is used up but the agent's credentials are in "+
-			"place, so once that is fixed start it with: %s", err, systemdStartHint)
+			"place, so once that is fixed start it with: %s", err, hint)
 	}
+	startErr := func(err error) error { return startErrWith(err, systemdStartHint) }
 	if _, err := host.systemctl(ctx, "daemon-reload"); err != nil {
 		return time.Time{}, startErr(err)
 	}
 	// stop returns once the previous agent has exited; a unit that is not
-	// running is not an error.
-	_, _ = host.systemctl(ctx, "stop", systemdAgentUnit)
+	// running is not an error. One still active would make enable --now a
+	// no-op, leaving the old agent running with its old arguments, so after
+	// a failed stop the hint restarts it.
+	if _, err := host.systemctl(ctx, "stop", systemdAgentUnit); err != nil {
+		return time.Time{}, startErrWith(err, systemdRestartHint)
+	}
 	// Truncated to the Lease's renewTime precision, so a renewal in the
 	// same microsecond still counts as the new agent's.
 	started := time.Now().Truncate(time.Microsecond)
@@ -605,7 +596,7 @@ func systemdServiceValues(raw []byte, key string) []string {
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
-		for strings.HasSuffix(line, `\`) && i+1 < len(lines) {
+		for continuesLine(line) && i+1 < len(lines) {
 			i++
 			next := strings.TrimSpace(lines[i])
 			if strings.HasPrefix(next, "#") || strings.HasPrefix(next, ";") {
@@ -626,25 +617,18 @@ func systemdServiceValues(raw []byte, key string) []string {
 	return values
 }
 
-// splitSystemdCommandLine splits an ExecStart value into its words.
-func splitSystemdCommandLine(s string) ([]string, error) {
-	s = strings.TrimLeft(s, "-:+!|")
-	if strings.HasPrefix(s, "@") {
-		return nil, errors.New("ExecStart with @ names argv[0] apart from the binary, which join does not read")
-	}
-	var expanded strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] != '%' {
-			expanded.WriteByte(s[i])
-			continue
-		}
-		if i+1 >= len(s) || s[i+1] != '%' {
-			return nil, fmt.Errorf("ExecStart uses a %% specifier (%.2q), which join does not expand", s[i:])
-		}
-		expanded.WriteByte('%')
-		i++
-	}
-	t := expanded.String()
+// continuesLine reports whether a unit file line continues on the next one:
+// it ends in an odd number of backslashes, as systemd counts them, since an
+// even run is escaped backslashes.
+func continuesLine(line string) bool {
+	n := len(line) - len(strings.TrimRight(line, `\`))
+	return n%2 == 1
+}
+
+// splitSystemdWords splits a unit setting's value, after its specifiers are
+// expanded, into words: separated by spaces or tabs, with single and double
+// quotes removed and C escapes undone. key names the setting in errors.
+func splitSystemdWords(t, key string) ([]string, error) {
 	var (
 		words  []string
 		word   strings.Builder
@@ -667,7 +651,7 @@ func splitSystemdCommandLine(s string) ([]string, error) {
 		case c == '\\':
 			r, n, err := systemdUnescape(t[i+1:])
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s has %w", key, err)
 			}
 			word.WriteString(r)
 			i += n
@@ -678,10 +662,35 @@ func splitSystemdCommandLine(s string) ([]string, error) {
 		}
 	}
 	if quote != 0 {
-		return nil, errors.New("ExecStart has an unterminated quote")
+		return nil, fmt.Errorf("%s has an unterminated quote", key)
 	}
 	if inWord {
 		words = append(words, word.String())
+	}
+	return words, nil
+}
+
+// splitSystemdCommandLine splits an ExecStart value into its words.
+func splitSystemdCommandLine(s string) ([]string, error) {
+	s = strings.TrimLeft(s, "-:+!|")
+	if strings.HasPrefix(s, "@") {
+		return nil, errors.New("ExecStart with @ names argv[0] apart from the binary, which join does not read")
+	}
+	var expanded strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			expanded.WriteByte(s[i])
+			continue
+		}
+		if i+1 >= len(s) || s[i+1] != '%' {
+			return nil, fmt.Errorf("ExecStart uses a %% specifier (%.2q), which join does not expand", s[i:])
+		}
+		expanded.WriteByte('%')
+		i++
+	}
+	words, err := splitSystemdWords(expanded.String(), "ExecStart")
+	if err != nil {
+		return nil, err
 	}
 	for i, w := range words {
 		v, err := systemdUnescapeDollars(w)
@@ -697,7 +706,7 @@ func splitSystemdCommandLine(s string) ([]string, error) {
 // backslash, and returns its value and how many bytes of rest it took.
 func systemdUnescape(rest string) (string, int, error) {
 	if rest == "" {
-		return "", 0, errors.New("ExecStart ends in a backslash")
+		return "", 0, errors.New("a trailing backslash")
 	}
 	simple := map[byte]string{'a': "\a", 'b': "\b", 'f': "\f", 'n': "\n", 'r': "\r", 't': "\t", 'v': "\v",
 		'\\': `\`, '"': `"`, '\'': "'", 's': " "}
@@ -707,7 +716,7 @@ func systemdUnescape(rest string) (string, int, error) {
 	// parse reads n digits in base (8 or 16) from digits.
 	parse := func(digits string, base rune, n int) (rune, error) {
 		if len(digits) < n {
-			return 0, fmt.Errorf("ExecStart has a short escape \\%.9s", rest)
+			return 0, fmt.Errorf("a short escape \\%.9s", rest)
 		}
 		var v rune
 		for _, d := range digits[:n] {
@@ -723,7 +732,7 @@ func systemdUnescape(rest string) (string, int, error) {
 				x = base
 			}
 			if x >= base {
-				return 0, fmt.Errorf("ExecStart has an invalid escape \\%.9s", rest)
+				return 0, fmt.Errorf("an invalid escape \\%.9s", rest)
 			}
 			v = v*base + x
 		}
@@ -740,7 +749,7 @@ func systemdUnescape(rest string) (string, int, error) {
 	case '0', '1', '2', '3', '4', '5', '6', '7':
 		n, base = 3, 8
 	default:
-		return "", 0, fmt.Errorf("ExecStart has an unknown escape \\%c", rest[0])
+		return "", 0, fmt.Errorf("an unknown escape \\%c", rest[0])
 	}
 	digits, took := rest[1:], n+1
 	if base == 8 {
@@ -751,11 +760,11 @@ func systemdUnescape(rest string) (string, int, error) {
 	case err != nil:
 		return "", 0, err
 	case n <= 3 && v > 0xff:
-		return "", 0, fmt.Errorf("ExecStart has an out of range escape \\%.3s", rest)
+		return "", 0, fmt.Errorf("an out of range escape \\%.3s", rest)
 	case n <= 3:
 		return string([]byte{byte(v)}), took, nil //nolint:gosec // G115: v is at most 0xff
 	case !utf8.ValidRune(v):
-		return "", 0, fmt.Errorf("ExecStart has an invalid escape \\%.9s", rest)
+		return "", 0, fmt.Errorf("an invalid escape \\%.9s", rest)
 	}
 	return string(v), took, nil
 }
@@ -785,7 +794,8 @@ func systemdUnescapeDollars(w string) (string, error) {
 // removes the unit join installed, stops the agent's engines, and removes the
 // agent's kubeconfig and token. It finds the unit as join does, so it removes
 // nothing while this user's systemd instance cannot be reached, and finds the
-// credentials and state directory on the agent's command line.
+// credentials and state directory on the agent's command line. A unit join
+// did not write is left running, with the credentials at the default paths.
 func runSystemdLeave(ctx context.Context, host metalHost, out, errOut io.Writer) error {
 	manager, err := readSystemdManager(ctx, host)
 	if err != nil {
@@ -808,6 +818,11 @@ func runSystemdLeave(ctx context.Context, host metalHost, out, errOut io.Writer)
 		if err != nil {
 			return fmt.Errorf("%w; nothing was stopped or removed", err)
 		}
+		if agent.pinnedDataHome != "" {
+			_, _ = fmt.Fprintf(out, "the agent's command line names no --state-dir and the agent is not running; "+
+				"using the state directory %s, the default under the unit's XDG_DATA_HOME=%s\n",
+				agent.stateDir, agent.pinnedDataHome)
+		}
 		paths = joinedSystemdAgentPaths(paths, agent.args)
 	}
 	// Read which host this was before the kubeconfig goes, for the hint.
@@ -815,15 +830,24 @@ func runSystemdLeave(ctx context.Context, host metalHost, out, errOut io.Writer)
 	files := []string{paths.Kubeconfig, paths.Token}
 	switch {
 	case unit.joined:
-		if _, err := host.systemctl(ctx, "disable", "--now", systemdAgentUnit); err != nil {
-			_, _ = fmt.Fprintf(errOut, "the agent was not running (%v)\n", err)
+		_, disableErr := host.systemctl(ctx, "disable", "--now", systemdAgentUnit)
+		if disableErr != nil {
+			_, _ = fmt.Fprintf(errOut, "the agent was not running (%v)\n", disableErr)
 		}
-		if err := stopSystemdAgentEngines(ctx, host, paths, agent, out, errOut); err != nil {
+		if err := stopSystemdAgentEngines(ctx, host, paths, agent, disableErr == nil, out, errOut); err != nil {
 			return err
 		}
 		files = append([]string{paths.Unit}, files...)
 	case unit.exists:
+		// The agent that unit runs may keep its credentials in the default
+		// state directory, so leave removes neither.
 		_, _ = fmt.Fprintf(out, "left %s running: llmkube metal join did not install it\n", paths.Unit)
+		for _, f := range files {
+			if _, err := os.Stat(f); err == nil {
+				_, _ = fmt.Fprintf(out, "left %s, which the agent that unit runs may use\n", f)
+			}
+		}
+		return nil
 	}
 	removed, removeErr := removeMetalJoinFiles(files, out)
 	if _, err := os.Stat(paths.Unit); unit.joined && errors.Is(err, os.ErrNotExist) {
@@ -849,13 +873,104 @@ func runSystemdLeave(ctx context.Context, host metalHost, out, errOut io.Writer)
 type systemdRunningAgent struct {
 	args     []string
 	stateDir string
+	// pinnedDataHome is the unit's XDG_DATA_HOME when stateDir is the
+	// default under it, taken with neither --state-dir nor a running agent.
+	pinnedDataHome string
+}
+
+// systemdSpecifiers are the specifiers leave expands in a user unit's
+// Environment=, with the values the user's systemd instance gives them: %h
+// the user's home, %u its name, %U its uid, %t its runtime directory, and %%
+// a percent sign. One whose value leave does not know is left out.
+func systemdSpecifiers(host metalHost) map[byte]string {
+	specs := map[byte]string{'%': "%", 'U': strconv.Itoa(host.uid), 't': "/run/user/" + strconv.Itoa(host.uid)}
+	if host.home != "" {
+		specs['h'] = host.home
+	}
+	if host.username != "" {
+		specs['u'] = host.username
+	}
+	return specs
+}
+
+// splitSystemdEnvironment splits an Environment= value as systemd does
+// (config_parse_environ): into words with quotes removed and C escapes
+// undone, then each word's specifiers expanded from specs, so an expansion
+// with a space stays in its word. $ is taken literally. A specifier not in
+// specs is an error: leave cannot tell what systemd makes of it.
+func splitSystemdEnvironment(value string, specs map[byte]string) ([]string, error) {
+	words, err := splitSystemdWords(value, "Environment=")
+	if err != nil {
+		return nil, err
+	}
+	for i, w := range words {
+		if words[i], err = expandSystemdSpecifiers(w, specs); err != nil {
+			return nil, err
+		}
+	}
+	return words, nil
+}
+
+// expandSystemdSpecifiers expands the specifiers in one word from specs.
+func expandSystemdSpecifiers(word string, specs map[byte]string) (string, error) {
+	var expanded strings.Builder
+	for i := 0; i < len(word); i++ {
+		if word[i] != '%' {
+			expanded.WriteByte(word[i])
+			continue
+		}
+		if i+1 >= len(word) {
+			return "", errors.New("Environment= ends in a lone %")
+		}
+		v, ok := specs[word[i+1]]
+		if !ok {
+			return "", fmt.Errorf("Environment= uses the specifier %%%c, which leave does not expand", word[i+1])
+		}
+		expanded.WriteString(v)
+		i++
+	}
+	return expanded.String(), nil
+}
+
+// dataHome is the absolute XDG_DATA_HOME the unit's Environment= settings
+// give the agent, in systemd's order: the last assignment wins and an empty
+// Environment= clears the earlier ones. It is "" when none sets an absolute
+// one, and an error names the setting leave cannot read.
+func (u systemdAgentUnitState) dataHome(specs map[byte]string) (string, error) {
+	v := ""
+	for _, f := range u.files {
+		for _, setting := range systemdServiceValues(f.body, "Environment") {
+			if setting == "" {
+				v = ""
+				continue
+			}
+			words, err := splitSystemdEnvironment(setting, specs)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", f.path, err)
+			}
+			for _, w := range words {
+				if k, x, ok := strings.Cut(w, "="); ok && k == "XDG_DATA_HOME" {
+					v = x
+				}
+			}
+		}
+	}
+	if !filepath.IsAbs(v) {
+		return "", nil
+	}
+	return v, nil
 }
 
 // readSystemdRunningAgent reads the joined agent's command line from the unit
 // as systemd reads it, drop-ins included, and its state directory: the
-// command line's --state-dir, which join writes, else the running agent's
-// default from its environment in /proc. Without either, leave cannot tell
-// which engines the agent started, so it refuses.
+// command line's --state-dir, which join writes; else, while the agent runs,
+// its default from its environment in /proc; else, while it does not, the
+// default under the XDG_DATA_HOME the unit sets, which join pins and which the
+// agent's default follows. A running agent whose environment it cannot read
+// is refused rather than given the unit's: a unit edited since the agent
+// started gives another directory, and leave would miss its engines. Without
+// any of them, leave cannot tell which engines the agent started, so it
+// refuses.
 func readSystemdRunningAgent(ctx context.Context, host metalHost, unit systemdAgentUnitState) (
 	systemdRunningAgent, error) {
 	var agent systemdRunningAgent
@@ -868,26 +983,52 @@ func readSystemdRunningAgent(ctx context.Context, host metalHost, unit systemdAg
 	if agent.stateDir != "" {
 		return agent, nil
 	}
-	env := map[string]string{}
 	if pid := systemdAgentMainPID(ctx, host); pid > 0 {
-		if environ, err := host.procFile(pid, "environ"); err == nil {
-			for _, kv := range splitProcList(environ) {
-				if k, v, ok := strings.Cut(kv, "="); ok {
-					env[k] = v
-				}
-			}
+		dir, err := runningAgentStateDir(host, pid)
+		if err != nil {
+			return agent, fmt.Errorf("the agent's command line in %s names no --state-dir and the agent is running "+
+				"(PID %d), but %v, so leave cannot tell where the records of the engines it started are; stop it "+
+				"(systemctl --user stop %s) and run llmkube metal leave again, which then uses the XDG_DATA_HOME "+
+				"the unit sets", systemdAgentUnit, pid, err, systemdAgentUnit)
+		}
+		agent.stateDir = dir
+		return agent, nil
+	}
+	dataHome, err := unit.dataHome(systemdSpecifiers(host))
+	if err != nil {
+		return agent, fmt.Errorf("the agent's command line in %s names no --state-dir and the agent is not "+
+			"running, and leave cannot read the XDG_DATA_HOME the unit sets (%v), so it cannot tell where the "+
+			"records of the engines it started are; add --state-dir to its ExecStart and run llmkube metal leave "+
+			"again", systemdAgentUnit, err)
+	}
+	if dataHome != "" {
+		agent.stateDir = filepath.Join(datadir.DirFor(goosLinux, "", dataHome), "metal-agent")
+		agent.pinnedDataHome = dataHome
+		return agent, nil
+	}
+	return agent, fmt.Errorf("the agent's command line in %s names no --state-dir, the unit pins no "+
+		"XDG_DATA_HOME and the agent is not running, so leave cannot tell where the records of the engines it "+
+		"started are; add --state-dir to its ExecStart, or start it (systemctl --user start %s), and run "+
+		"llmkube metal leave again", systemdAgentUnit, systemdAgentUnit)
+}
+
+// runningAgentStateDir is the default state directory of the running agent
+// pid, from the HOME and XDG_DATA_HOME in its environment.
+func runningAgentStateDir(host metalHost, pid int) (string, error) {
+	environ, err := host.procFile(pid, "environ")
+	if err != nil {
+		return "", fmt.Errorf("its environment cannot be read (%w)", err)
+	}
+	env := map[string]string{}
+	for _, kv := range splitProcList(environ) {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
 		}
 	}
-	if filepath.IsAbs(env["XDG_DATA_HOME"]) || filepath.IsAbs(env["HOME"]) {
-		agent.stateDir = filepath.Join(datadir.DirFor(goosLinux, env["HOME"], env["XDG_DATA_HOME"]), "metal-agent")
+	if !filepath.IsAbs(env["XDG_DATA_HOME"]) && !filepath.IsAbs(env["HOME"]) {
+		return "", errors.New("its environment sets neither XDG_DATA_HOME nor HOME")
 	}
-	if agent.stateDir == "" {
-		return agent, fmt.Errorf("the agent's command line in %s names no --state-dir and the agent is not "+
-			"running, so leave cannot tell where the records of the engines it started are; add --state-dir to "+
-			"its ExecStart, or start it (systemctl --user start %s), and run llmkube metal leave again",
-			systemdAgentUnit, systemdAgentUnit)
-	}
-	return agent, nil
+	return filepath.Join(datadir.DirFor(goosLinux, env["HOME"], env["XDG_DATA_HOME"]), "metal-agent"), nil
 }
 
 // splitProcList splits a NUL-separated /proc list, such as environ.
@@ -899,21 +1040,35 @@ func splitProcList(raw []byte) []string {
 	return strings.Split(string(raw), "\x00")
 }
 
-// stopSystemdAgentEngines is stopMetalEngines for the unit: it refuses
-// unless the agent has stopped, then runs the agent's stop-engines with its
-// state directory.
+// stopSystemdAgentEngines is stopMetalEngines for the unit, after leave's
+// disable --now (disabled: whether it succeeded): it refuses unless the agent
+// has stopped, then runs the agent's stop-engines with its state directory.
+// Its errors say what the disable did and that the engines and files were
+// left alone.
 func stopSystemdAgentEngines(ctx context.Context, host metalHost, paths metalAgentPaths, agent systemdRunningAgent,
-	out, errOut io.Writer) error {
+	disabled bool, out, errOut io.Writer) error {
+	unitState := "the agent is stopped"
+	if disabled {
+		unitState += " and " + systemdAgentUnit + " disabled"
+	}
 	props, err := showSystemdAgentUnit(ctx, host, "ActiveState")
 	state := strings.TrimSpace(props["ActiveState"])
 	if err != nil {
 		state = err.Error()
 	}
 	if state != "inactive" && state != "failed" {
-		return fmt.Errorf("the agent is not stopped after systemctl --user disable --now (%s), so its engines were "+
-			"not stopped and nothing was removed; run llmkube metal leave again once systemctl --user is-active %s "+
-			"says inactive", state, systemdAgentUnit)
+		did := "systemctl --user disable --now failed"
+		if disabled {
+			did = "systemctl --user disable --now disabled " + systemdAgentUnit
+		}
+		return fmt.Errorf("%s, but the agent is not stopped (%s), so leave left its engines running and the unit, "+
+			"kubeconfig and token in place; run llmkube metal leave again once systemctl --user is-active %s "+
+			"says inactive", did, state, systemdAgentUnit)
 	}
 	args := append(append([]string(nil), agent.args...), "--state-dir", agent.stateDir)
-	return runAgentStopEngines(ctx, host, paths, args, out, errOut)
+	if err := runAgentStopEngines(ctx, host, paths, args, out, errOut); err != nil {
+		return fmt.Errorf("%s, but leave could not stop all its engines and left the unit, kubeconfig and token "+
+			"in place: %w", unitState, err)
+	}
+	return nil
 }

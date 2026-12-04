@@ -229,7 +229,7 @@ func TestWriteMetalTokenText(t *testing.T) {
 	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
 	want := []string{
 		"llmkube metal join llmkube://abc",
-		"valid for 30 minutes (until 2026-10-24 15:30 PDT), single use, Mac mac-a in namespace default",
+		"valid for 30 minutes (until 2026-10-24 15:30 PDT), single use, host mac-a in namespace default",
 		"CA pin: sha256:00ff",
 	}
 	if !reflect.DeepEqual(lines, want) {

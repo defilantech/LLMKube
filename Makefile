@@ -593,6 +593,13 @@ HAILO_SIM_PLATFORM ?= linux/$(shell go env GOARCH)
 docker-build-hailo-sim: ## Build the Hailo-10H simulator image for agent e2e (HAILO_SIM_PLATFORM, default the host's arch).
 	$(CONTAINER_TOOL) build --platform $(HAILO_SIM_PLATFORM) -t ${HAILO_SIM_IMG} test/hailosim
 
+# E2E_SUITE picks the engine suite in hack/e2e-host-agent/ (hailo: the Hailo-10H
+# simulator).
+E2E_SUITE ?= hailo
+.PHONY: test-e2e-host-agent
+test-e2e-host-agent: kustomize ## Run the Linux host agent e2e in kind with the engine suite E2E_SUITE (hack/e2e-host-agent.sh).
+	KUSTOMIZE=$(KUSTOMIZE) SUITE=$(E2E_SUITE) hack/e2e-host-agent.sh
+
 # PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
 # - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/

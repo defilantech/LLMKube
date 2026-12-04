@@ -76,7 +76,10 @@ sections:
         file: guides/macos-metal.md
       - label: Linux Host Agent (experimental)
         slug: guides/linux-host-agent
-        file: guides/linux-host-agent.md
+        file: guides/linux-host-agent/index.md
+      - label: "Linux Host Agent: Hailo-10H"
+        slug: guides/linux-host-agent/hailo
+        file: guides/linux-host-agent/hailo.md
       - label: Multi-GPU sharding
         slug: guides/multi-gpu
         file: guides/multi-gpu.md

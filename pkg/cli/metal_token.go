@@ -83,29 +83,30 @@ type metalTokenOutput struct {
 func newMetalTokenCreateCommand() *cobra.Command {
 	opts := &metalTokenOptions{}
 	cmd := &cobra.Command{
-		Use:   "create <mac-name>",
-		Short: "Create a Mac's identity and print a single-use join string",
-		Long: `Create everything a Mac needs to join the cluster and print the join command
-to run on that Mac.
+		Use:   "create <host-name>",
+		Short: "Create a host's identity and print a single-use join string",
+		Long: `Create everything a host needs to join the cluster and print the join command
+to run on that host.
 
-In the namespace it creates (or updates) the Mac's ServiceAccount, a per-Mac
-Role scoped to the Mac's own objects, RoleBindings to that Role and to the
+In the namespace it creates (or updates) the host's ServiceAccount, a per-host
+Role scoped to the host's own objects, RoleBindings to that Role and to the
 shared llmkube-metal-agent Role (created from deployment/macos/metal-agent-rbac.yaml
-if missing), the Mac's Lease and MetalNode, and a join Secret. The join token
-is bound to that Secret, which the Mac deletes when it joins, so the string
+if missing), the host's Lease and MetalNode, and a join Secret. The join token
+is bound to that Secret, which the host deletes when it joins, so the string
 works once, and only until it expires (--ttl, 30 minutes by default). It
-refuses, before writing anything, when an object with one of the Mac's names
-exists and is not labeled for this Mac. The Lease is the exception: the Mac
-can change its labels, so it counts as the Mac's (and gets its label back)
-when the Mac's MetalNode, labeled for the Mac, names it as its Lease.
+refuses, before writing anything, when an object with one of the host's names
+exists and is not labeled for this host. The Lease is the exception: the host
+can change its labels, so it counts as the host's (and gets its label back)
+when the host's MetalNode, labeled for the host, names it as its Lease.
 
-Until it is used or expires, the string is a credential for the Mac's
-identity: whoever redeems it can mint the Mac's own tokens. Running this
-again for the same Mac kills an unused previous string (within ~10 seconds
+Until it is used or expires, the string is a credential for the host's
+identity: whoever redeems it can mint the host's own tokens. Running this
+again for the same host kills an unused previous string (within ~10 seconds
 if it was just used), but not a string that was already redeemed. If a
-string may have leaked, run 'llmkube metal remove <mac>' and then create a
-new one. The Mac never sees your credentials.`,
+string may have leaked, run 'llmkube metal remove <host>' and then create a
+new one. The host never sees your credentials.`,
 		Example: `  llmkube metal token create mac-studio
+  llmkube metal token create pi5 -n edge
   llmkube metal token create mac-studio -n inference --server https://100.64.0.1:6443`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -113,19 +114,19 @@ new one. The Mac never sees your credentials.`,
 		},
 	}
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "",
-		"Namespace for the Mac's objects (default: the kubeconfig context's namespace, else default)")
+		"Namespace for the host's objects (default: the kubeconfig context's namespace, else default)")
 	cmd.Flags().DurationVar(&opts.ttl, "ttl", metalTokenTTLDefault, "How long the join string works (10m to 24h)")
 	cmd.Flags().StringVar(&opts.server, "server", "",
-		"API server URL the Mac connects to (default: the current context's server)")
+		"API server URL the host connects to (default: the current context's server)")
 	cmd.Flags().StringVar(&opts.context, "context", "",
 		"Kubeconfig context to write to and name in the output (default: the current context)")
 	cmd.Flags().StringVar(&opts.tlsServerName, "tls-server-name", "",
-		"Name the Mac verifies the API server's certificate against (default: set automatically when the "+
+		"Name the host verifies the API server's certificate against (default: set automatically when the "+
 			"server's address is not in the certificate)")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "text", "Output format: text or json")
 	cmd.Flags().BoolVar(&opts.assumeSameServer, "assume-same-server", false,
 		"When --server cannot be reached from here, check the certificate the kubeconfig's server presents "+
-			"instead, assuming --server is the same API server (the Mac still verifies it when it joins)")
+			"instead, assuming --server is the same API server (the host still verifies it when it joins)")
 	return cmd
 }
 
@@ -171,7 +172,7 @@ func runMetalTokenCreate(cmd *cobra.Command, mac string, opts *metalTokenOptions
 	}
 	_, _ = fmt.Fprintf(log, "target: context %s, API server %s\n",
 		metalTargetContextName(target.Context), target.Config.Host)
-	// Settle what the Mac will trust before creating anything, so a join
+	// Settle what the host will trust before creating anything, so a join
 	// string that could not work leaves nothing behind.
 	ca, tlsServerName, err := resolveJoinTLS(ctx, target, opts.tlsServerName, opts.assumeSameServer, log)
 	if err != nil {
@@ -251,7 +252,7 @@ func metalTargetContextName(name string) string {
 }
 
 // warnLoopbackJoinServer warns when the join string's server is a loopback
-// address, which only a Mac on the same machine can reach. fromFlag says the
+// address, which only a host on the same machine can reach. fromFlag says the
 // address came from --server, so the warning cannot ask for it again.
 func warnLoopbackJoinServer(log io.Writer, server string, fromFlag bool) {
 	u, err := url.Parse(server)
@@ -262,12 +263,12 @@ func warnLoopbackJoinServer(log io.Writer, server string, fromFlag bool) {
 		return
 	}
 	if fromFlag {
-		_, _ = fmt.Fprintf(log, "warning: --server %s is a loopback address, so only a Mac on this machine can "+
-			"use this join string; pass a --server address the Mac reaches\n", server)
+		_, _ = fmt.Fprintf(log, "warning: --server %s is a loopback address, so only a host on this machine can "+
+			"use this join string; pass a --server address the host reaches\n", server)
 		return
 	}
-	_, _ = fmt.Fprintf(log, "warning: %s is a loopback address, so only a Mac on this machine can use this "+
-		"join string; pass --server with an address the Mac reaches\n", server)
+	_, _ = fmt.Fprintf(log, "warning: %s is a loopback address, so only a host on this machine can use this "+
+		"join string; pass --server with an address the host reaches\n", server)
 }
 
 // isLoopbackHost reports whether host is a loopback address a remote machine
@@ -287,7 +288,7 @@ func isLoopbackHost(host string) bool {
 }
 
 // warnAboutOtherMacs warns when the namespace already has a MetalNode for a
-// Mac other than mac: two Macs in one namespace both claim every Metal
+// host other than mac: two hosts in one namespace both claim every Metal
 // InferenceService there, so traffic switches between them and the relay
 // restarts. The list is advisory, so a cluster without the MetalNode CRD, or
 // an admin who cannot list them, warns about nothing and does not fail.
@@ -308,16 +309,16 @@ func warnAboutOtherMacs(ctx context.Context, c client.Reader, namespace, mac str
 		return
 	}
 	slices.Sort(others)
-	_, _ = fmt.Fprintf(log, "warning: namespace %s already has %s; two Macs in one namespace both claim every "+
-		"Metal InferenceService there, so traffic switches between them. Use one namespace per Mac, or set "+
-		"the agent's --inference-service-allowlist (metal join --allowlist) on every Mac\n",
+	_, _ = fmt.Fprintf(log, "warning: namespace %s already has %s; two hosts in one namespace both claim every "+
+		"Metal InferenceService there, so traffic switches between them. Use one namespace per host, or set "+
+		"the agent's --inference-service-allowlist (metal join --allowlist) on every host\n",
 		namespace, strings.Join(others, ", "))
 }
 
 // writeMetalTokenText prints the join command alone on the first line, so it
-// copies cleanly, then its validity and the CA pin to compare on the Mac.
+// copies cleanly, then its validity and the CA pin to compare on the host.
 func writeMetalTokenText(w io.Writer, out metalTokenOutput, loc *time.Location) error {
-	_, err := fmt.Fprintf(w, "%s\nvalid for %s (until %s), single use, Mac %s in namespace %s\nCA pin: %s\n",
+	_, err := fmt.Fprintf(w, "%s\nvalid for %s (until %s), single use, host %s in namespace %s\nCA pin: %s\n",
 		out.JoinCommand, formatMetalLifetime(out.lifetime), out.ExpiresAt.In(loc).Format("2006-01-02 15:04 MST"),
 		out.Mac, out.Namespace, out.CAPin)
 	return err
@@ -370,7 +371,7 @@ type metalIssuedToken struct {
 	lifetime  time.Duration
 }
 
-// metalTokenCreate creates or updates the Mac's objects in namespace and
+// metalTokenCreate creates or updates the host's objects in namespace and
 // mints a join token bound to a fresh join Secret. Progress goes to log.
 func metalTokenCreate(ctx context.Context, c client.Client, namespace, mac string, ttl time.Duration,
 	log io.Writer) (*metalIssuedToken, error) {
@@ -410,7 +411,7 @@ func metalTokenCreate(ctx context.Context, c client.Client, namespace, mac strin
 	return mintJoinToken(ctx, c, namespace, n, secret, ttl)
 }
 
-// metalDerivedObjects are the Mac's objects whose ownership label decides
+// metalDerivedObjects are the host's objects whose ownership label decides
 // whether llmkube may write (or remove may delete) them, the MetalNode
 // included: a hand-applied, unlabeled one is refused like the rest.
 func metalDerivedObjects(namespace string, n metalNames) []struct {
@@ -433,7 +434,7 @@ func metalDerivedObjects(namespace string, n metalNames) []struct {
 }
 
 // preflightMetalOwnership refuses, before anything is written, when an
-// object with one of the Mac's names exists and is not labeled for this Mac.
+// object with one of the host's names exists and is not labeled for this host.
 // A refusal must leave the cluster as it was: a half-made identity (a
 // ServiceAccount bound to a Role on someone else's Lease) is worse than none.
 // The steps check again when they write, for objects created in between.
@@ -462,9 +463,9 @@ func checkMetalOwnership(kind string, obj client.Object, mac string) error {
 }
 
 // checkMetalLeaseOwnership is checkMetalOwnership for the Lease that was
-// read. The Mac may update its Lease, labels included, so a label that no
-// longer says mac does not make the Lease someone else's when the Mac's
-// MetalNode, labeled for the Mac, names it in spec.leaseName: the Mac cannot
+// read. The host may update its Lease, labels included, so a label that no
+// longer says mac does not make the Lease someone else's when the host's
+// MetalNode, labeled for the host, names it in spec.leaseName: the host cannot
 // write its MetalNode. The MetalNode is read only when the label refuses.
 // claimed reports that the MetalNode, not the label, decided.
 func checkMetalLeaseOwnership(ctx context.Context, c client.Client, lease client.Object, n metalNames) (
@@ -483,8 +484,8 @@ func checkMetalLeaseOwnership(ctx context.Context, c client.Client, lease client
 	return true, nil
 }
 
-// metalNodeClaimsLease reports whether the Mac's MetalNode exists, is
-// labeled for the Mac and names the Mac's Lease as its own. A cluster
+// metalNodeClaimsLease reports whether the host's MetalNode exists, is
+// labeled for the host and names the host's Lease as its own. A cluster
 // without the MetalNode resource has no claim.
 func metalNodeClaimsLease(ctx context.Context, c client.Client, namespace string, n metalNames) (bool, error) {
 	mn := &inferencev1alpha1.MetalNode{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: n.MetalNode}}
@@ -584,7 +585,7 @@ func sameRules(a, b []rbacv1.PolicyRule) bool {
 }
 
 // adoptCheck returns a mutate prelude for controllerutil.CreateOrUpdate that
-// refuses an existing object not labeled for this Mac, then sets the labels.
+// refuses an existing object not labeled for this host, then sets the labels.
 func adoptCheck(kind string, obj client.Object, mac string) error {
 	if err := checkMetalOwnership(kind, obj, mac); err != nil {
 		return err
@@ -593,7 +594,7 @@ func adoptCheck(kind string, obj client.Object, mac string) error {
 	return nil
 }
 
-// setMetalLabels adds the Mac's labels to obj's, overwriting the ownership
+// setMetalLabels adds the host's labels to obj's, overwriting the ownership
 // label.
 func setMetalLabels(obj client.Object, mac string) {
 	labels := obj.GetLabels()
@@ -641,7 +642,7 @@ func ensureMetalRole(ctx context.Context, a metalApply) error {
 	return nil
 }
 
-// ensureMetalRoleBindings binds the Mac's ServiceAccount to its own Role and
+// ensureMetalRoleBindings binds the host's ServiceAccount to its own Role and
 // to the shared Role. roleRef is immutable, so a binding of ours that points
 // elsewhere is deleted and recreated.
 func ensureMetalRoleBindings(ctx context.Context, a metalApply) error {
@@ -681,8 +682,8 @@ func ensureMetalRoleBindings(ctx context.Context, a metalApply) error {
 
 // ensureMetalLease creates the Lease the agent renews. An existing Lease is
 // the agent's heartbeat and report, so only its labels are touched. The
-// label is what lets the MetalNode controller watch it, and the Mac can
-// change it: a Lease the Mac's MetalNode claims gets it back.
+// label is what lets the MetalNode controller watch it, and the host can
+// change it: a Lease the host's MetalNode claims gets it back.
 func ensureMetalLease(ctx context.Context, a metalApply) error {
 	c, namespace, n, log := a.c, a.namespace, a.names, a.log
 	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: n.Lease}}
@@ -711,9 +712,9 @@ func ensureMetalLease(ctx context.Context, a metalApply) error {
 }
 
 // ensureMetalNode creates the MetalNode or points an existing one at the
-// Mac's ServiceAccount and Lease, keeping the admin's hostIP and verifier
-// placement. Like every other object of the Mac's, an existing one must be
-// labeled for this Mac.
+// host's ServiceAccount and Lease, keeping the admin's hostIP and verifier
+// placement. Like every other object of the host's, an existing one must be
+// labeled for this host.
 func ensureMetalNode(ctx context.Context, a metalApply) error {
 	c, namespace, n, log := a.c, a.namespace, a.names, a.log
 	mn := &inferencev1alpha1.MetalNode{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: n.MetalNode}}
@@ -732,7 +733,7 @@ func ensureMetalNode(ctx context.Context, a metalApply) error {
 	return nil
 }
 
-// recreateJoinSecret deletes the Mac's join Secret if it exists, which kills
+// recreateJoinSecret deletes the host's join Secret if it exists, which kills
 // every token bound to it, and creates a new one. It only exists as the join
 // token's bound object; `llmkube metal join` deletes it to make the string
 // single use.
@@ -788,7 +789,7 @@ func waitGone(ctx context.Context, c client.Client, obj client.Object) error {
 	return nil
 }
 
-// mintJoinToken asks for a token for the Mac's ServiceAccount, bound to the
+// mintJoinToken asks for a token for the host's ServiceAccount, bound to the
 // join Secret so deleting the Secret revokes it. Audiences are left to the
 // API server's default. It uses the serviceaccounts/token subresource, as
 // llmkube metal join and the agent's renewal do.
@@ -822,7 +823,7 @@ func mintJoinToken(ctx context.Context, c client.Client, namespace string, n met
 	return &metalIssuedToken{token: tr.Status.Token, expiresAt: expires, lifetime: lifetime}, nil
 }
 
-// metalLabelState describes an object's Mac label for a message: its value, or
+// metalLabelState describes an object's host label for a message: its value, or
 // that there is none (an empty value would print as "").
 func metalLabelState(owner string) string {
 	if owner == "" {

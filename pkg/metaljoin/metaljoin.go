@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package metaljoin is the join string a Mac uses to join a cluster: the
+// Package metaljoin is the join string a host uses to join a cluster: the
 // contract between `llmkube metal token create`, which runs where the admin
 // has cluster access and prints it, and `llmkube metal join`, which runs on
-// the Mac and consumes it. The two may be different CLI versions, so the
+// the host and consumes it. The two may be different CLI versions, so the
 // format is versioned and both sides import this package.
 //
 // A join string is Prefix followed by the unpadded base64url encoding of
@@ -30,7 +30,7 @@ limitations under the License.
 // The API server presents only its leaf certificate, so the CA travels in
 // the string. The pin (kubeadm's --discovery-token-ca-cert-hash: SHA-256 of
 // the CA's SubjectPublicKeyInfo) is an integrity check printed on both
-// sides, so the admin can compare what the Mac received with what was sent.
+// sides, so the admin can compare what the host received with what was sent.
 package metaljoin
 
 import (
@@ -81,18 +81,18 @@ var pinPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 type Payload struct {
 	// V is the payload version; Encode always writes Version.
 	V int `json:"v"`
-	// Server is the API server URL the Mac connects to (https only).
+	// Server is the API server URL the host connects to (https only).
 	Server string `json:"server"`
-	// CA is the DER of the one certificate the Mac trusts for Server; no
+	// CA is the DER of the one certificate the host trusts for Server; no
 	// system roots are used.
 	CA []byte `json:"ca"`
 	// Pin is CAPin(CA).
 	Pin string `json:"pin"`
-	// TLSServerName, when set, is the name the Mac verifies the server's
+	// TLSServerName, when set, is the name the host verifies the server's
 	// certificate against instead of Server's host (kubeconfig
 	// tls-server-name), for an address the certificate does not cover.
 	TLSServerName string `json:"tlsServerName,omitempty"`
-	// Namespace holds the Mac's MetalNode, Lease and ServiceAccount.
+	// Namespace holds the host's MetalNode, Lease and ServiceAccount.
 	Namespace string `json:"namespace"`
 	// Mac is the MetalNode name.
 	Mac string `json:"mac"`

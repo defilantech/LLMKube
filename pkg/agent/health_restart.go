@@ -211,13 +211,16 @@ func (a *MetalAgent) deferToPendingRestart(key, specHash string) bool {
 
 // dropRestart cancels key's restart. When no engine is tracked for key it
 // also removes the endpoint, which the health monitor's stop left withdrawn:
-// nothing else removes it once nothing is tracked. A key with no restart
-// state is left alone.
+// nothing else removes it once nothing is tracked, and gives up the Hailo
+// device the restart kept. A key with no restart state is left alone.
 func (a *MetalAgent) dropRestart(ctx context.Context, key string) error {
 	a.mu.Lock()
 	_, had := a.restarts[key]
 	a.cancelRestartLocked(key)
 	_, tracked := a.processes[key]
+	if had && !tracked && a.hailoOwner == key {
+		a.hailoOwner = ""
+	}
 	a.mu.Unlock()
 	if !had || tracked {
 		return nil

@@ -189,7 +189,7 @@ llmkube metal token create mac-studio -n metal
 ```
 target: context my-cluster, API server https://192.168.1.10:6443
 llmkube metal join llmkube://eyJ2IjoxLCJzZXJ2ZXIiOi...
-valid for 30 minutes (until 2026-11-04 15:04 PST), single use, Mac mac-studio in namespace metal
+valid for 30 minutes (until 2026-11-04 15:04 PST), single use, host mac-studio in namespace metal
 CA pin: sha256:a5fee586b3b05aaff494d200d4c072e2e37126eaef344e2f295ad87479272655
 ```
 

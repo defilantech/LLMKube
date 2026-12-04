@@ -403,6 +403,14 @@ type MetalAgent struct {
 	// twice, enough to exhaust host memory.
 	starting map[string]bool
 
+	// hailoOwner is the key of the InferenceService that owns the host's
+	// Hailo device, "" when none does (see claimHailoDevice). Guarded by mu.
+	hailoOwner string
+	// hailoDaemon reports whether the Ollama daemon on a port is
+	// hailo-ollama; adoption asks it of a record that does not say whether
+	// its engine serves a hailo:// source.
+	hailoDaemon func(ctx context.Context, port int) bool
+
 	// reservedMemory holds the admitted estimate of each start that
 	// passed memory admission and has not yet stored its process, keyed like
 	// processes. Admission counts it next to running processes, so two
@@ -527,6 +535,10 @@ type ManagedProcess struct {
 	// fit next to them, not just on its own (#2080). Zero when admission did
 	// not size the process (memory-check-mode=warn after a failed estimate).
 	AdmittedBytes uint64
+
+	// Hailo is set when the process serves a hailo:// source. The engine
+	// record keeps it, so adoption restores the device's owner.
+	Hailo bool
 
 	// PGID and StartToken are the engine's process group and kernel start
 	// token, as its record holds them (#2079).
@@ -684,6 +696,7 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 		engineRecords:       records,
 		inspect:             inspect,
 		healthChecker:       NewDefaultProcessHealthChecker(5 * time.Second),
+		hailoDaemon:         probeHailoDaemon,
 		executors:           make(map[string]ProcessExecutor),
 		processes:           make(map[string]*ManagedProcess),
 		logger:              logger.With("component", "metal-agent"),
@@ -1372,13 +1385,14 @@ func (a *MetalAgent) fetchModelForReconcile(
 // returns with the old process still serving: stopping it first would leave
 // the service down until the InferenceService changes again, because nothing
 // else retries (#2076). A NotFound Model can never be started, so the old
-// process is stopped as before. Split out of reconcileProcess to keep its
-// cyclomatic complexity under the linter's threshold.
+// process is stopped as before. The stop keeps the service's Hailo device,
+// since its new engine starts at once. Split out of reconcileProcess to keep
+// its cyclomatic complexity under the linter's threshold.
 //
 // The Model reference is recorded (digestMismatchMemo.noteRef, so deleting
 // the InferenceService later clears its Model's memo entry; a
 // persistently-refused one never reaches a.processes, so this is the only
-// place the association is available) only after the stop: deleteProcess
+// place the association is available) only after the stop: teardownProcess
 // forgets the previous reference with forgetISVC, and noting the new one
 // first would have it forgotten, along with that Model's memo entry, at once.
 func (a *MetalAgent) fetchModelThenStopStale(
@@ -1393,7 +1407,7 @@ func (a *MetalAgent) fetchModelThenStopStale(
 		a.logger.Infow("spec changed; restarting process to pick up new flags",
 			"namespace", isvc.Namespace, "name", isvc.Name,
 			"oldSpecHash", existing.SpecHash, "newSpecHash", desiredHash)
-		if err := a.deleteProcess(ctx, key); err != nil {
+		if err := a.teardownProcess(ctx, key); err != nil {
 			return nil, fmt.Errorf("failed to stop process before respawn: %w", err)
 		}
 	}
@@ -1494,6 +1508,10 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		return a.refuseStart(ctx, isvc, EventReasonRuntimeNotAvailable, runtimeNotAvailableMessage(goruntime.GOOS, runtime))
 	}
 
+	// From here the start either stores a process or leaves none, so a Hailo
+	// device it owns (claimed now or before a restart) is given up when it
+	// leaves none.
+	defer a.releaseUnstoredHailoStart(key)
 	model, err := a.fetchModelThenStopStale(ctx, isvc, key, existing, desiredHash)
 	if err != nil {
 		return err
@@ -1548,11 +1566,11 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		return err
 	}
 
-	// A hailo:// source on another runtime is refused before memory
-	// admission, for the same reason; the llama.cpp path would try to
-	// download it.
-	if err := inferencev1alpha1.HailoSourceRuntimeError(model, runtime); err != nil {
-		return a.refuseStart(ctx, isvc, EventReasonRuntimeCannotServeSource, err.Error())
+	// A hailo:// source on another runtime, or while another service owns
+	// the host's Hailo device, is refused before memory admission, for the
+	// same reason; the llama.cpp path would try to download it.
+	if err := a.checkHailoSource(ctx, isvc, key, model, runtime); err != nil {
+		return err
 	}
 	if err := a.validateRuntimeFormat(model, runtime); err != nil {
 		return err
@@ -1638,6 +1656,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// The served model name lets the client proxy route a request that names
 	// it when several engines run (#2412).
 	process.ServedModel = engineServedName(runtime, cfg)
+	process.Hailo = inferencev1alpha1.IsHailoSource(model.Spec.Source)
 
 	// Store process and update metrics. The admission reservation moves onto
 	// the record in the same critical section, so the budget it holds is
@@ -1715,8 +1734,16 @@ func engineStopped(err error) bool {
 // backend (#525). An error it returns either carries errStopFailed (the
 // engine may still be running) or is a teardown that completed with a
 // non-fatal residue: a SIGKILL after the grace period, an engine already
-// gone, or a failed endpoint unregister (#2091).
+// gone, or a failed endpoint unregister (#2091). The service gives up the
+// host's Hailo device once the teardown is done.
 func (a *MetalAgent) deleteProcess(ctx context.Context, key string) error {
+	defer a.releaseHailoDevice(key)
+	return a.teardownProcess(ctx, key)
+}
+
+// teardownProcess is deleteProcess without giving up the Hailo device, for a
+// spec change whose new engine starts at once.
+func (a *MetalAgent) teardownProcess(ctx context.Context, key string) error {
 	// Clear any remembered digest mismatch for the Model this InferenceService
 	// referenced, before the early-return below: a persistently-refused
 	// InferenceService (the exact case a digest-mismatch memo exists for)
