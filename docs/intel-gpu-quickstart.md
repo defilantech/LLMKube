@@ -240,11 +240,12 @@ group-owned (for example `render`, mode `0660`), add that group's GID through
 
 ### A tainted NPU node
 
-`accelerator: npu` adds no toleration. On a node with a `NoSchedule` taint, for
-example a Core Ultra node tainted `gpu.intel.com/i915=present:NoSchedule` for
-its iGPU, the pod stays Pending, and only its `FailedScheduling` event names the
-taint. Add the toleration to the
-InferenceService:
+With no `hardware.gpu.count` set, `accelerator: npu` adds no toleration, and a
+count adds only the device taint toleration (`npu.intel.com/accel`). On a node
+with a `NoSchedule` taint the pod does not tolerate, for example a Core Ultra
+node tainted `gpu.intel.com/i915=present:NoSchedule` for its iGPU, the pod
+stays Pending, and only its `FailedScheduling` event names the taint. Add the
+toleration to the InferenceService:
 
 ```yaml
 spec:
@@ -266,7 +267,7 @@ To let several pods share the device, start the plugin with
 `-shared-dev-num=N`, or set `sharedDevNum: N` on the `NpuDevicePlugin`
 resource when it is installed through the operator. With
 `hardware.gpu.resourceName` overridden, the pod still stays Pending, but the
-Model's waiting message does not name the resource.
+InferenceService's `status.waitingFor` does not name the resource.
 
 ## Troubleshooting
 
