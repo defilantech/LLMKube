@@ -334,7 +334,7 @@ generates, writes the result into a ConfigMap, and starts the container with
 ```yaml
 server:
     port: <container port>
-    host: <spec.bindAddress>            # only when set
+    host: <spec.bindAddress, default "::">
 defaults:
     max-model-len: <spec.contextSize>   # only when set
     max-num-seqs: <spec.parallelSlots>  # only when set
@@ -359,7 +359,7 @@ LLMKube owns these keys and rejects them in your config:
 | Key | Why |
 |---|---|
 | `server.port` | Set to the container port, which the Service and the probes use. |
-| `server.host` | Set from `spec.bindAddress`. |
+| `server.host` | Set from `spec.bindAddress`, else `::` (dual-stack, like vLLM). |
 | `server.api-key` | It would put the key in a ConfigMap. Keep the key in a Secret, expose it through `spec.env`, and name that variable in `server.api-key-env` (but read the security notes below first). |
 | `models.<served id>.model`, `models.<served id>.pool` | Each served id (`spec.modelRef` and every additional model name) points at its staged file. |
 
@@ -490,5 +490,7 @@ series.
   container runtime's default limit is raised.
 - The image runs as root. To run it as another user, add the groups that own
   the GPU device nodes (`video`, `render`) as `supplementalGroups`.
-- Radiance binds `0.0.0.0` when `server.host` is unset, which is IPv4 only. On
-  an IPv6-only cluster set `spec.bindAddress: "::"`.
+- LLMKube sets `server.host` to `::` by default, which serves IPv4 and IPv6.
+  With it, Radiance sees IPv4 clients as `::ffff:a.b.c.d`, so an IPv4
+  `server.trusted-proxy` CIDR may not match; set `spec.bindAddress: "0.0.0.0"`
+  if you use one.

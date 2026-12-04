@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -378,10 +379,10 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 		return nil, err
 	}
 
-	server := map[string]any{"port": port}
-	if isvc.Spec.BindAddress != "" {
-		server["host"] = isvc.Spec.BindAddress
-	}
+	// Radiance binds 0.0.0.0 (IPv4 only) when host is unset, which an
+	// IPv6-only cluster cannot reach. "::" is dual-stack there, as for vLLM
+	// (#972): cpp-httplib clears IPV6_V6ONLY.
+	server := map[string]any{"port": port, "host": cmp.Or(isvc.Spec.BindAddress, "::")}
 	base := map[string]any{"server": server}
 	// Under defaults:, which Radiance merges under every model, so a user's
 	// per-model value still wins. Nothing is emitted when unset: Radiance's

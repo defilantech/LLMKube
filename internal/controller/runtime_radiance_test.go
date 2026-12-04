@@ -179,7 +179,7 @@ func TestRenderRadianceConfig(t *testing.T) {
 			}),
 			models: primaryOnly,
 			want: map[string]any{
-				"server": map[string]any{"port": 8000},
+				"server": map[string]any{"port": 8000, "host": "::"},
 				"models": map[string]any{"inkling2-mini": map[string]any{"model": radTestPrimaryPath}},
 			},
 		},
@@ -189,12 +189,12 @@ func TestRenderRadianceConfig(t *testing.T) {
 				s.RadianceConfig = nil
 				s.ContextSize = ptrInt32(65536)
 				s.ParallelSlots = ptrInt32(4)
-				s.BindAddress = "::"
+				s.BindAddress = "0.0.0.0"
 			}),
 			port:   9000,
 			models: primaryOnly,
 			want: map[string]any{
-				"server":   map[string]any{"port": 9000, "host": "::"},
+				"server":   map[string]any{"port": 9000, "host": "0.0.0.0"},
 				"defaults": map[string]any{"max-model-len": 65536, "max-num-seqs": 4},
 				"models":   map[string]any{"inkling2-mini": map[string]any{"model": radTestPrimaryPath}},
 			},
@@ -216,7 +216,7 @@ models:
 			}),
 			models: radPaths(),
 			want: map[string]any{
-				"server":    map[string]any{"port": 8000, "kernels": "libr4d", "api-key-env": "RADIANCE_KEY"},
+				"server":    map[string]any{"port": 8000, "host": "::", "kernels": "libr4d", "api-key-env": "RADIANCE_KEY"},
 				"defaults":  map[string]any{"kv-cache-dtype": "i8", "max-model-len": 262144, "max-num-seqs": 2},
 				"memory":    map[string]any{"gpu-headroom-mib": 2048},
 				"scheduler": map[string]any{"warm-up": false},
@@ -233,7 +233,7 @@ models:
 			isvc:   radISvc("defaults: {weight-prefetch: off}\nx: yes\n", nil),
 			models: radPaths(),
 			want: map[string]any{
-				"server":   map[string]any{"port": 8000},
+				"server":   map[string]any{"port": 8000, "host": "::"},
 				"defaults": map[string]any{"weight-prefetch": "off"},
 				"x":        "yes",
 				"models": map[string]any{
@@ -323,6 +323,7 @@ func TestRenderRadianceConfigFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	want["server"].(map[string]any)["port"] = 8000
+	want["server"].(map[string]any)["host"] = "::"
 	models := want["models"].(map[string]any)
 	models["inkling2-mini"].(map[string]any)["model"] = radTestPrimaryPath
 	models["qwen-3.8"].(map[string]any)["model"] = radTestQwenPath
