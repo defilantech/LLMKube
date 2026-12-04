@@ -3,7 +3,7 @@
 # options: LLMKube renders spec.radianceConfig.config, merged with the keys it
 # owns (server.port, server.host and each served entry's model path), into an
 # immutable ConfigMap and starts the container with --config pointing at it.
-# See docs/site/guides/model-matrix.md ("radiance") for the owned keys, the
+# See docs/site/guides/radiance.md for the owned keys, the
 # validation rules and the security notes.
 #
 # A .rad Model is format: custom and names its file in spec.files. Without

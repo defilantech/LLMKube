@@ -107,6 +107,9 @@ sections:
       - label: SGLang on Blackwell
         slug: guides/sglang-blackwell
         file: guides/sglang-blackwell.md
+      - label: Radiance runtime
+        slug: guides/radiance
+        file: guides/radiance.md
       - label: APISIX in front of LLMKube
         slug: guides/apisix
         file: guides/apisix.md
