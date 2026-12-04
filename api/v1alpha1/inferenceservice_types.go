@@ -2009,7 +2009,7 @@ type TensorFoldConfig struct {
 	DropPageCacheBeforeBoot bool `json:"dropPageCacheBeforeBoot,omitempty"`
 }
 
-// RadianceConfig configures Radiance (codeberg.org/Perire/radiance), which
+// RadianceConfig configures Radiance (codeberg.org/StillDeadcode/radiance), which
 // reads one YAML file and takes no other command-line options.
 type RadianceConfig struct {
 	// Config is Radiance YAML (server, cards, memory, scheduler, defaults,

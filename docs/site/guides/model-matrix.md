@@ -294,7 +294,7 @@ for the full picture.
 
 ### radiance
 
-[Radiance](https://codeberg.org/Perire/radiance) is an inference server for
+[Radiance](https://codeberg.org/StillDeadcode/radiance) is an inference server for
 AMD GPUs (C++/HIP on ROCm) that serves `.rad` model files. One process serves
 several models from one port: it loads a model when a request names it and
 swaps it onto the GPU. LLMKube pins

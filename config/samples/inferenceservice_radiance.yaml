@@ -1,4 +1,4 @@
-# Radiance (codeberg.org/Perire/radiance) serving two .rad models from one pod
+# Radiance (codeberg.org/StillDeadcode/radiance) serving two .rad models from one pod
 # on an AMD GPU. Radiance reads one YAML file and takes no other command-line
 # options: LLMKube renders spec.radianceConfig.config, merged with the keys it
 # owns (server.port, server.host and each served entry's model path), into an

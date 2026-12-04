@@ -79,7 +79,7 @@ func radianceConfigMapName(isvc *inferencev1alpha1.InferenceService, data []byte
 	return sanitizeDNSName(isvc.Name) + "-radiance-" + hex.EncodeToString(sum[:])[:10]
 }
 
-// RadianceBackend runs Radiance (codeberg.org/Perire/radiance), an AMD GPU
+// RadianceBackend runs Radiance (codeberg.org/StillDeadcode/radiance), an AMD GPU
 // server for .rad model files. It reads one YAML file and takes no other
 // command-line options, so everything the operator decides goes into the
 // config LLMKube renders into a ConfigMap (renderRadianceConfig).
