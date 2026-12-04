@@ -352,6 +352,13 @@ func main() {
 			"never returns (to the API server or to a pod endpoint) cannot hold a worker forever (#2069). "+
 			"On expiry the reconcile is cancelled and returned as an error, so the workqueue requeues the "+
 			"object with backoff and the controller's error metric moves. 0 disables the deadline.")
+	var modelReclaimTimeout time.Duration
+	flag.DurationVar(&modelReclaimTimeout, "model-reclaim-timeout", controller.DefaultModelReclaimTimeout,
+		"How long after its deletion a Model with spec.reclaimPolicy Delete is held while its cache "+
+			"directory is removed (#2454). The Model waits while an InferenceService references it or another "+
+			"Model shares its cache directory, and while the cleanup Job of a claim has not finished. When the "+
+			"time is up the Model is released and a Warning event names the directories left behind. "+
+			"0 means the default, 10m.")
 	var enablePyrraSLO bool
 	flag.BoolVar(&enablePyrraSLO, "enable-pyrra-slo", false,
 		"Enable rendering Pyrra ServiceLevelObjective resources for InferenceServices with spec.slo. "+
@@ -757,6 +764,7 @@ func main() {
 		ModelCachePath:       modelCachePath,
 		ModelCachePrep:       modelCachePrep,
 		InitContainerUser:    initContainerUser,
+		ModelReclaimTimeout:  modelReclaimTimeout,
 	}
 	if reconcileTimeout > 0 {
 		modelReconciler.ReconcileDecorator = controller.WithReconcileDeadline(reconcileTimeout, ctrl.Log.WithName("model"))

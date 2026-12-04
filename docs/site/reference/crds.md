@@ -889,6 +889,7 @@ spec defines the desired state of Model
 | `spec.prefetchTolerations[].tolerationSeconds` | integer (int64) |  |  |  | TolerationSeconds represents the period of time the toleration (which must be of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default, it is not set, which means tolerate the taint forever (do not evict). Zero and negative values will be treated as 0 (evict immediately) by the system. |
 | `spec.prefetchTolerations[].value` | string |  |  |  | Value is the taint value the toleration matches to. If the operator is Exists, the value should be empty, otherwise just a regular string. |
 | `spec.quantization` | string |  |  |  | Quantization describes the quantization level (e.g., Q4_0, Q5_K_M, F16) |
+| `spec.reclaimPolicy` | string |  | `"Retain"` | one of `"Retain"`, `"Delete"` | ReclaimPolicy says what happens to this Model's cached files when the Model is deleted, like a PersistentVolume's reclaim policy. |
 | `spec.refreshPolicy` | string |  | `"IfNotPresent"` | one of `"IfNotPresent"`, `"OnChange"` | RefreshPolicy controls whether a cached model file is re-fetched when the upstream source changes. |
 | `spec.resources` | object |  |  |  | Resources defines resource requirements for running the model |
 | `spec.resources.cpu` | string |  |  |  | CPU specifies CPU requirements (e.g., "2" or "2000m") |

@@ -151,6 +151,38 @@ type ModelSpec struct {
 	// +optional
 	RefreshPolicy string `json:"refreshPolicy,omitempty"`
 
+	// ReclaimPolicy says what happens to this Model's cached files when the
+	// Model is deleted, like a PersistentVolume's reclaim policy.
+	//
+	// - "Retain" (default): the files stay in the cache. Remove them with
+	//   `llmkube cache clear`.
+	// - "Delete": the controller holds the Model with a finalizer and removes
+	//   its cache directory from each cache claim that can hold it (the claim
+	//   spec.modelCache.claimName names, the claims in status.prefetch, else
+	//   the shared cache), with a short Job per claim. The directory is kept
+	//   while an InferenceService in the namespace still references this
+	//   Model, while a pod of this Model still mounts the claim, or while
+	//   another Model has the same cache key: two Models with the same source
+	//   share one directory. A Model that is itself being deleted with
+	//   Delete does not count, so two such Models do not wait on each other.
+	//   The controller then waits, and
+	//   after the operator's --model-reclaim-timeout it lets the Model go and
+	//   records a Warning event naming what was left behind.
+	//
+	// For a local source (file:// or an absolute path) the controller also
+	// removes the copy it keeps on its own cache volume, unless another
+	// Model, in any namespace, has the same source and is not itself being
+	// deleted with Delete.
+	//
+	// Delete removes nothing for a Model with no cache directory of its own:
+	// a metal or hailo:// Model, a pvc:// or oci:// source, a Hugging
+	// Face repository ID without spec.files, which the runtime downloads
+	// itself.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default=Retain
+	// +optional
+	ReclaimPolicy string `json:"reclaimPolicy,omitempty"`
+
 	// Prefetch, when true on a remote (http/https/hf) source, makes the
 	// operator download the artifact into a model cache PVC ahead of any
 	// InferenceService, via an owner-ref'd Job that reuses the serving

@@ -64,6 +64,7 @@
           }
         },
         "reconcileTimeout": { "type": "string" },
+        "modelReclaimTimeout": { "type": "string" },
         "resources": {
           "type": "object",
           "additionalProperties": false,
