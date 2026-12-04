@@ -597,10 +597,12 @@ type GGUFMetadata struct {
 	// llamacpp InferenceService on such a Model gets --pooling last unless
 	// spec.extraArgs sets --pooling or spec.metadataOverrides sets
 	// <arch>.pooling_type for the Model's architecture.
-	// Empty means unknown: an unrecognized value, metadata written by an older
-	// controller, or a source whose header the controller never reads
-	// (pvc://, oci://). Pooling is then left to llama.cpp, and spec.extraArgs
-	// is the way to set it.
+	// Empty means unknown: an unrecognized value, or a source whose header
+	// the controller never reads (pvc://, oci://, a HuggingFace repo). Pooling
+	// is then left to llama.cpp, and spec.extraArgs is the way to set it. A
+	// Ready Model whose status.gguf was written before this field existed, on
+	// a cached local file or an http(s) or s3 source, has its GGUF header read
+	// again once and the value recorded.
 	// +kubebuilder:validation:Enum=none;mean;cls;last;rank;unspecified
 	// +optional
 	PoolingType string `json:"poolingType,omitempty"`

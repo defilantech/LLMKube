@@ -18,11 +18,24 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
+
+// poolingBackfillRetryAfter is how long backfillGGUFPoolingType waits before
+// reading a header again after a failed read. A var so tests can shorten it.
+var poolingBackfillRetryAfter = 10 * time.Minute
+
+// poolingBackfillAttempt is what backfillGGUFPoolingType remembers about one
+// Model and source: done once a read succeeded (whatever it learned), or the
+// time of the last failed read.
+type poolingBackfillAttempt struct {
+	done     bool
+	failedAt time.Time
+}
 
 // backfillGGUFPoolingType records status.gguf.poolingType on a Ready Model
 // whose GGUF metadata was written by a controller older than the field
@@ -32,14 +45,19 @@ import (
 // GGUF with no pooling_type, llama.cpp then uses pooling none and
 // /v1/embeddings fails.
 //
-// read returns the metadata parsed from the Model's GGUF header. It runs at
-// most once per Model and source per controller process, because a remote
-// header read is a network request and a Ready Model is reconciled on every
-// event and resync; a header that still reads as "" (an unrecognized pooling
-// value) would otherwise be fetched forever. The status is written only when
-// the read learned a pooling type, so a Model it cannot help stays unchanged.
-// A failed status write clears the attempt and returns the error, so the
-// reconcile is retried.
+// read returns the metadata parsed from the Model's GGUF header. A Ready Model
+// is reconciled on every event and resync, and a remote read is a network
+// request, so per Model and source per controller process:
+//   - a read that succeeds is never repeated, even when it learned nothing
+//     (an unrecognized pooling value reads as ""), and
+//   - a read that fails is repeated, but not within
+//     poolingBackfillRetryAfter of the last failure, so a transient failure
+//     recovers without a controller restart and an unreachable host is not
+//     asked on every reconcile.
+//
+// The status is written only when the read learned a pooling type. A failed
+// status write forgets the read and returns the error, so the reconcile is
+// retried.
 func (r *ModelReconciler) backfillGGUFPoolingType(
 	ctx context.Context, model *inferencev1alpha1.Model, read func() (*inferencev1alpha1.GGUFMetadata, error),
 ) error {
@@ -47,16 +65,22 @@ func (r *ModelReconciler) backfillGGUFPoolingType(
 		return nil
 	}
 	key := string(model.UID) + "/" + model.Status.CacheKey
-	if _, tried := r.poolingBackfillTried.LoadOrStore(key, struct{}{}); tried {
-		return nil
+	if v, seen := r.poolingBackfillTried.Load(key); seen {
+		last := v.(poolingBackfillAttempt)
+		if last.done || time.Since(last.failedAt) < poolingBackfillRetryAfter {
+			return nil
+		}
 	}
 
 	logger := log.FromContext(ctx)
 	meta, err := read()
 	if err != nil {
-		logger.Info("Could not re-read GGUF metadata to record its pooling type (non-fatal)", "error", err)
+		r.poolingBackfillTried.Store(key, poolingBackfillAttempt{failedAt: time.Now()})
+		logger.Info("Could not re-read GGUF metadata to record its pooling type; will retry (non-fatal)",
+			"retryAfter", poolingBackfillRetryAfter, "error", err)
 		return nil
 	}
+	r.poolingBackfillTried.Store(key, poolingBackfillAttempt{done: true})
 	if meta == nil || meta.PoolingType == "" {
 		return nil
 	}
