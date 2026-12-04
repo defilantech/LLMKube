@@ -22,12 +22,14 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -165,15 +167,22 @@ func TestReconcileDecoratorReachesTheController(t *testing.T) {
 	expectDecoratorHit(t, hits, types.NamespacedName{Namespace: ns, Name: model.Name})
 }
 
+// TestInferenceServiceDecoratorReachesTheController also pins the controller's
+// ConfigMap sources: with a CA ConfigMap configured the controller both owns
+// the radiance config ConfigMaps and watches ConfigMaps by name, so the
+// manager must start with the pair, and an owned ConfigMap's event must reach
+// its InferenceService (a deleted config is recreated). Controller names are
+// unique per process, so the InferenceService controller is set up once, here.
 func TestInferenceServiceDecoratorReachesTheController(t *testing.T) {
 	mgr, stop := startWiringManager(t)
 	defer stop()
 	ns := testNS
 	hits := make(chan reconcile.Request, 1024)
 	rec := &InferenceServiceReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorder("decorator-wiring-test"),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		Recorder:        mgr.GetEventRecorder("decorator-wiring-test"),
+		CACertConfigMap: "wiring-ca",
 	}
 	rec.ReconcileDecorator = recordingDecorator(hits)
 	if err := rec.SetupWithManager(mgr); err != nil {
@@ -188,7 +197,21 @@ func TestInferenceServiceDecoratorReachesTheController(t *testing.T) {
 		t.Fatalf("create inferenceservice: %v", err)
 	}
 
-	expectDecoratorHit(t, hits, types.NamespacedName{Namespace: ns, Name: isvc.Name})
+	want := types.NamespacedName{Namespace: ns, Name: isvc.Name}
+	expectDecoratorHit(t, hits, want)
+
+	// The decorator short-circuits the reconcile, so nothing else writes the
+	// service: another hit can only come from the owned ConfigMap.
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "decorator-wiring-radiance-0123456789", Namespace: ns}}
+	if err := controllerutil.SetControllerReference(isvc, cm, mgr.GetScheme()); err != nil {
+		t.Fatalf("set owner: %v", err)
+	}
+	if err := mgr.GetClient().Create(context.Background(), cm); err != nil {
+		t.Fatalf("create configmap: %v", err)
+	}
+	if !drainUntilWanted(hits, want, 10*time.Second) {
+		t.Fatalf("an owned ConfigMap's event never reached %s: Owns(&corev1.ConfigMap{}) is not wired", want)
+	}
 }
 
 // TestExpectDecoratorHitIgnoresAnotherObjectsReconcile pins the filter

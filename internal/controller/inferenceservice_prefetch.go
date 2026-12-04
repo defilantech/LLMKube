@@ -136,10 +136,11 @@ func (r *InferenceServiceReconciler) prefetchGate(isvc *inferencev1alpha1.Infere
 		g.reason = ReasonWaitingForPrefetch
 		g.message = fmt.Sprintf("prefetch of Model %q into cache claim %q was confirmed for generation %d; waiting for generation %d", model.Name, g.claim, entry.ObservedGeneration, model.Generation)
 	default:
-		// The pods stage the recorded expansion of a glob; a Model whose
-		// expansion is not current for its generation is not ready to be
-		// consumed even though its entry is.
-		if _, err := modelStagingPlan(model); err != nil {
+		// Every other term of prefetchEntryCurrent held above, so only the
+		// staged file set can fail it here. The pods stage the recorded
+		// expansion of a glob; a Model whose expansion is not current for its
+		// generation is not ready to be consumed even though its entry is.
+		if !prefetchEntryCurrent(model, entry) {
 			g.reason = ReasonWaitingForPrefetch
 			g.message = fmt.Sprintf("Model %q has not recorded its staged file set for generation %d yet", model.Name, model.Generation)
 			return g
@@ -149,6 +150,29 @@ func (r *InferenceServiceReconciler) prefetchGate(isvc *inferencev1alpha1.Infere
 		g.message = fmt.Sprintf("Model %q is prefetched into cache claim %q (job %q); pods mount it read-only at /models", model.Name, g.claim, entry.JobName)
 	}
 	return g
+}
+
+// ownPrefetchClaim is the claim a radiance additional Model is mounted from
+// read-only, with no downloader, after its own prefetch; "" when the pod
+// downloads it. The gate and the deployment builder both decide with it.
+func ownPrefetchClaim(model *inferencev1alpha1.Model) string {
+	if !prefetchEligible(model) {
+		return ""
+	}
+	return modelCacheClaimName(model)
+}
+
+// prefetchEntryCurrent reports whether entry records a prefetch the pods can
+// consume as it is: Succeeded, for the Model's current generation and cache
+// key, with the staged file set recorded. prefetchGate and the radiance
+// additional-model gate (getRadianceAdditionalModels) both decide with it.
+func prefetchEntryCurrent(model *inferencev1alpha1.Model, entry *inferencev1alpha1.PrefetchStatus) bool {
+	if entry == nil || entry.Phase != inferencev1alpha1.PrefetchPhaseSucceeded ||
+		entry.ObservedGeneration != model.Generation || entry.CacheKey != effectiveModelCacheKey(model) {
+		return false
+	}
+	_, err := modelStagingPlan(model)
+	return err == nil
 }
 
 // setModelPrefetchedCondition records the gate on the service. The condition

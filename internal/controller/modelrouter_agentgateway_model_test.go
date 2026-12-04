@@ -59,6 +59,10 @@ func TestAgentGatewayModelProvider(t *testing.T) {
 		{"vllm chat", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeVLLM}, "vllm", chatVLLM, true},
 		{"vllm embedding", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeVLLM, Mode: "embedding"}, "vllm", []string{"Embeddings"}, true},
 		{"vllm rerank", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeVLLM, Mode: "rerank"}, "vllm", []string{"Rerank"}, true},
+		{"radiance chat", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance}, "vllm", chatVLLM, true},
+		// Radiance's embedding and rerank paths are unverified, so only chat maps.
+		{"radiance embedding is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance, Mode: "embedding"}, "", nil, false},
+		{"radiance rerank is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance, Mode: "rerank"}, "", nil, false},
 		{"sglang is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeSGLANG}, "", nil, false},
 		{"tgi is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: "tgi"}, "", nil, false},
 		{"llamacpp-router is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeLlamaCppRouter}, "", nil, false},
@@ -351,6 +355,9 @@ func makeModelISvc(t *testing.T, c client.Client, ns, name, rt, mode string, por
 			Endpoint:  &inferencev1alpha1.EndpointSpec{Port: port},
 			ExtraArgs: extraArgs,
 		},
+	}
+	if rt == RuntimeRadiance {
+		isvc.Spec.Image = "example.com/radiance:test"
 	}
 	if err := c.Create(context.Background(), isvc); err != nil {
 		t.Fatalf("create isvc %s: %v", name, err)
@@ -691,6 +698,7 @@ func TestModelRouterAgentGateway_ModelRoutingRefusals(t *testing.T) {
 	makeBackendISvcInNamespace(t, c, ns, "llama")
 	makeModelISvc(t, c, ns, "sglang", RuntimeSGLANG, "", 8080)
 	makeModelISvc(t, c, ns, "bare-vllm", RuntimeVLLM, "", 8000)
+	makeModelISvc(t, c, ns, "radiance", RuntimeRadiance, "", 8000)
 	r := newModelRouterAgentGatewayReconciler(t, cfg)
 
 	tests := []struct {
@@ -705,6 +713,10 @@ func TestModelRouterAgentGateway_ModelRoutingRefusals(t *testing.T) {
 		// refused (#1988).
 		{"vllm-serves-another-name", "bare-vllm", modelRouterAgentGatewayReasonUnsupportedRuntime,
 			`"--served-model-name=chat-large"`,
+			func(mr *inferencev1alpha1.ModelRouter) { mr.Spec.Backends[0].DisplayName = "chat-large" }},
+		// Radiance serves its modelRef, radiance, and nothing else here.
+		{"radiance-serves-another-name", "radiance", modelRouterAgentGatewayReasonUnsupportedRuntime,
+			`does not serve model "chat-large", so every request would get a 404; add it to models.radiance.aliases`,
 			func(mr *inferencev1alpha1.ModelRouter) { mr.Spec.Backends[0].DisplayName = "chat-large" }},
 		{"unknown-listener", "llama", modelRouterAgentGatewayReasonNotAllowed, `no listener named "models"`,
 			func(mr *inferencev1alpha1.ModelRouter) { mr.Spec.AgentGatewayRef.SectionName = "models" }},
@@ -747,6 +759,73 @@ func TestModelRouterAgentGateway_ModelRoutingVLLMServesModelRef(t *testing.T) {
 	m := getUnstructuredInNamespace(t, c, agentGatewayModelGVK(), ns, "by-ref-bare-vllm")
 	if got, _, _ := unstructured.NestedString(m.Object, "spec", "match", "model"); got != "bare-vllm" {
 		t.Errorf("match.model = %q, want bare-vllm", got)
+	}
+}
+
+// One Radiance process serves its primary model under an alias and an
+// additional model, so two backends on one InferenceService compile to two
+// AgentgatewayModels behind the same Service: the hand-written objects this
+// replaces.
+func TestModelRouterAgentGateway_ModelRoutingRadianceServedNames(t *testing.T) {
+	c, cfg, stop := startAgentGatewayTestEnv(t, true)
+	defer stop()
+	ns := newTestNamespace(t, c)
+
+	makeGateway(t, c, ns, "ai-gateway", nil, nil)
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "inkling2-mini", Namespace: ns},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			ModelRef: "inkling2-mini",
+			Runtime:  RuntimeRadiance,
+			Image:    "example.com/radiance:test",
+			Endpoint: &inferencev1alpha1.EndpointSpec{Port: 8000},
+			RadianceConfig: &inferencev1alpha1.RadianceConfig{
+				Config:           "models:\n  inkling2-mini:\n    aliases: [inkling-2-mini]\n",
+				AdditionalModels: []inferencev1alpha1.RadianceModel{{Name: "qwen-3.8", ModelRef: "qwen38-27b"}},
+			},
+		},
+	}
+	if err := c.Create(context.Background(), isvc); err != nil {
+		t.Fatalf("create isvc: %v", err)
+	}
+	setISvcReadyReplicasInNamespace(t, c, ns, isvc.Name, 1)
+
+	backends := []struct{ name, served string }{
+		{"inkling", "inkling-2-mini"}, // an alias in the user config
+		{"qwen", "qwen-3.8"},          // an additional model
+	}
+	mr := modelRoutingRouter(ns, "llm-router")
+	for _, b := range backends {
+		mr.Spec.Backends = append(mr.Spec.Backends, inferencev1alpha1.RouterBackend{
+			Name: b.name, DisplayName: b.served, InferenceServiceRef: corev1LocalRef(isvc.Name),
+		})
+	}
+	if err := c.Create(context.Background(), mr); err != nil {
+		t.Fatalf("create modelrouter: %v", err)
+	}
+	reconcileAgentGatewayRouter(t, newModelRouterAgentGatewayReconciler(t, cfg), mr)
+	if cond, _ := agentGatewayReadyCondition(t, c, mr); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("expected AgentGatewayReady=True, got %+v", cond)
+	}
+
+	chat := []string{"Completions", "Messages", "AnthropicTokenCount", "Responses"}
+	formats := make([]interface{}, 0, len(chat))
+	for _, f := range chat {
+		formats = append(formats, map[string]interface{}{"type": f})
+	}
+	wantCustom := map[string]interface{}{
+		"backendRef":       map[string]interface{}{"name": "inkling2-mini", "port": int64(8000)},
+		"providerOverride": "vllm",
+		"formats":          formats,
+	}
+	for _, b := range backends {
+		m := getUnstructuredInNamespace(t, c, agentGatewayModelGVK(), ns, "llm-router-"+b.name)
+		if got, _, _ := unstructured.NestedString(m.Object, "spec", "match", "model"); got != b.served {
+			t.Errorf("%s match.model = %q, want %q", m.GetName(), got, b.served)
+		}
+		if got, _, _ := unstructured.NestedFieldNoCopy(m.Object, "spec", "custom"); !reflect.DeepEqual(got, wantCustom) {
+			t.Errorf("%s custom = %#v\nwant %#v", m.GetName(), got, wantCustom)
+		}
 	}
 }
 

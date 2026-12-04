@@ -25,7 +25,7 @@ All three live in `inference.llmkube.dev/v1alpha1`.
   (Metal vs CUDA, multi-GPU sharding hints).
 - **`InferenceService`** declares a serving deployment: a
   reference to a `Model`, a runtime (`llamacpp`, `vllm`, `sglang`,
-  `tgi`, `generic`), replicas, resources, an OpenAI-compatible
+  `radiance`, `tgi`, `generic`), replicas, resources, an OpenAI-compatible
   endpoint.
   Two `InferenceService` objects can share a `Model`.
 - **`ModelRouter`** declares a policy-aware HTTP router in front
@@ -52,10 +52,11 @@ model.
 │   │   • Owns CRD status, conditions, audit events        │      │
 │   └──────────────────────────────────────────────────────┘      │
 │                                                                 │
-│   Runtime pods (NVIDIA / CPU)         router-proxy Deployment   │
+│   Runtime pods (GPU / CPU)            router-proxy Deployment   │
 │   ┌─────────────────┐                  ┌─────────────────┐      │
 │   │ llama.cpp / vLLM│  ◄──policy──     │  ModelRouter    │      │
-│   │ TGI / SGLang    │                  │  data plane     │      │
+│   │ TGI / SGLang /  │                  │  data plane     │      │
+│   │ Radiance        │                  │                 │      │
 │   └─────────────────┘                  └─────────────────┘      │
 └─────────────────────────────────────────────────────────────────┘
                                           ▲

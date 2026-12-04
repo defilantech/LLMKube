@@ -76,7 +76,7 @@ flowchart TB
         direction LR
         CTRL["LLMKube controller"]
         CRD["Model · InferenceService<br/>(custom resources)"]
-        POD["Runtime pods<br/>llama.cpp · vLLM · SGLang"]
+        POD["Runtime pods<br/>llama.cpp · vLLM · SGLang · Radiance"]
         RELAY["Relay pod<br/>(per Metal InferenceService)"]
         CRD -- watched by --> CTRL
         CTRL -- schedules --> POD
@@ -286,7 +286,7 @@ Three properties worth calling out:
 **LLMKube is for teams that want Kubernetes-managed LLM inference across heterogeneous hardware.** What it combines:
 
 - **Apple Silicon in the same control plane as your GPU nodes.** The Metal Agent runs engines as native macOS processes, and the controller fronts each one with an ordinary Service, so a Mac and an NVIDIA node both show up as `InferenceService` objects.
-- **Several runtimes under one CRD.** llama.cpp, vLLM and SGLang in-cluster; llama-server, MLX integrations and Ollama through the Metal Agent (see [Features](#features) for the full list).
+- **Several runtimes under one CRD.** llama.cpp, vLLM, SGLang and Radiance in-cluster; llama-server, MLX integrations and Ollama through the Metal Agent (see [Features](#features) for the full list).
 - **Local and external models behind one endpoint.** `ModelRouter` routes between your InferenceServices and Anthropic, OpenAI, Bedrock, Vertex AI or LiteLLM backends, with per-rule timeouts and fallback.
 
 If you just need to run a model on one machine, Ollama is simpler. If you need maximum throughput on NVIDIA-only clusters, vLLM on its own is faster. **[How LLMKube compares](https://llmkube.com/docs/concepts/comparison)** sets it against KubeAI, llm-d, Ollama and the NVIDIA NIM Operator capability by capability, and says when each of them is the better pick.
@@ -328,7 +328,7 @@ One machine with two RTX 5060 Ti GPUs, 10 iterations of 256 max tokens per model
 
 **Inference:**
 - Kubernetes-native CRDs, all `v1alpha1`: `Model` and `InferenceService` at the core; the Helm chart also installs `ModelRouter`, `ModelPool`, `GPUQuota`, `LoRAAdapter`, `MetalNode` and `FederatedCluster`
-- In-cluster runtimes: llama.cpp (GGUF, plus a router mode that serves several models from one server), vLLM, SGLang, PersonaPlex (Moshi speech-to-speech; bring your own image), and any container (`generic`). TGI is still accepted as a legacy runtime: upstream archived it, and the operator pins its final release, 3.3.7
+- In-cluster runtimes: llama.cpp (GGUF, plus a router mode that serves several models from one server), vLLM, SGLang, Radiance (AMD GPUs, `.rad` models, several served from one pod), PersonaPlex (Moshi speech-to-speech; bring your own image), and any container (`generic`). TGI is still accepted as a legacy runtime: upstream archived it, and the operator pins its final release, 3.3.7
 - Host-agent runtimes (`hardware.accelerator: metal`): llama-server, mlx-server, oMLX, vllm-swift, Ollama and TensorFold via the Metal Agent (LLMKube's mlx-server, oMLX, vllm-swift and TensorFold executors target Apple Silicon on macOS; llama-server and Ollama also run experimentally on Linux host agents)
 - Model sources: `http(s)://`, `hf://`, `s3://` (S3-compatible stores), `pvc://`, `oci://` (image volumes, Kubernetes 1.36+), and `file://` or absolute paths under allowlisted host roots
 - Persistent model cache, download once, deploy instantly ([guide](docs/MODEL-CACHE.md))
@@ -348,6 +348,7 @@ One machine with two RTX 5060 Ti GPUs, 10 iterations of 256 max tokens per model
 **GPU:**
 - NVIDIA CUDA (T4, L4, A100, RTX)
 - AMD GPUs with llama.cpp Vulkan or ROCm images, including Strix Halo ([guide](docs/amd-rocm-quickstart.md))
+- AMD GPUs with Radiance serving `.rad` models ([guide](docs/site/guides/radiance.md))
 - Intel GPU (i915 or xe plugin resources) with llama.cpp SYCL backend
 - Apple Silicon (M-series) Metal via [Metal Agent](deployment/macos/)
 - Multi-GPU inference for 13B-70B+ models ([guide](https://llmkube.com/docs/guides/multi-gpu))

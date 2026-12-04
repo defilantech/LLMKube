@@ -79,6 +79,19 @@ type compiledConfig struct {
 	KeyedPoolBackends []string
 }
 
+// flagUnservedRadianceModel marks the backend unhealthy when served is an id
+// the radiance service's config does not serve: the proxy rewrites requests to
+// it, so every request would get a 404.
+func flagUnservedRadianceModel(status *inferencev1alpha1.BackendStatus, isvc *inferencev1alpha1.InferenceService, served string) {
+	if isvc == nil {
+		return
+	}
+	if msg := radianceUnservedModel(isvc, served); msg != "" {
+		status.Healthy = false
+		status.Message = appendMsg(status.Message, msg)
+	}
+}
+
 // compileRouterConfig resolves every backend in the ModelRouter spec
 // (InferenceService lookups for local backends, secret-key checks for
 // external ones), translates the spec into the proxy wire shape, and
@@ -296,6 +309,7 @@ func (r *ModelRouterReconciler) resolveBackend(
 		} else if pool != nil {
 			wire.Pool = pool
 		}
+		flagUnservedRadianceModel(&status, isvc, wire.ServedModel)
 		// A non-resident ModelPool member sits at replicas 0 (`drainMember`), so
 		// a pooled backend is never hidden: `/v1/models` has to list a model
 		// the proxy can activate.
@@ -408,10 +422,12 @@ func (r *ModelRouterReconciler) resolveInferenceServiceAddress(
 // also pulls by: the tag of a hailo:// source, else the Model name mapped
 // through the catalog table (#2586). TensorFold answers to its --name, which
 // the agent and TensorFoldBackend both set to the modelRef unless the user
-// passes one (tensorFoldServedName). llama.cpp ignores the field. A missing
-// InferenceService or Model, or an empty ModelRef, degrades to "" (the
-// InferenceService name fallback) rather than failing the compile; the
-// address path already reports the backend unhealthy.
+// passes one (tensorFoldServedName). Radiance serves the primary model under
+// spec.modelRef, the models: key LLMKube writes (radianceServedID); a backend
+// for an additional model sets backendModelID to that model's name. llama.cpp
+// ignores the field. A missing InferenceService or Model, or an empty
+// ModelRef, degrades to "" (the InferenceService name fallback) rather than
+// failing the compile; the address path already reports the backend unhealthy.
 func (r *ModelRouterReconciler) localBackendServedModel(
 	ctx context.Context,
 	namespace string,
@@ -429,6 +445,8 @@ func (r *ModelRouterReconciler) localBackendServedModel(
 		return ""
 	case inferencev1alpha1.RuntimeTensorFold:
 		return tensorFoldServedName(isvc)
+	case RuntimeRadiance:
+		return radianceServedID(isvc)
 	case inferencev1alpha1.RuntimeOMLX, inferencev1alpha1.RuntimeOllama:
 	default:
 		return ""

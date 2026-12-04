@@ -1297,6 +1297,53 @@ func TestQuotaWebhookRejectsUnsatisfiableParallelism(t *testing.T) {
 	})
 }
 
+// A radiance config the operator would refuse to render is denied at
+// admission, naming the offending key, and a valid one is admitted.
+func TestQuotaWebhookValidatesRadianceConfig(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := inferencev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add scheme: %v", err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add corev1: %v", err)
+	}
+	ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+
+	for _, tc := range []struct {
+		name, config, wantErr string
+	}{
+		{name: "an owned key is denied", config: "server:\n  port: 9000\n", wantErr: "server.port"},
+		{name: "a valid config is admitted", config: "scheduler:\n  stuck-exit: 120\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isvc := inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "radiance", Namespace: "default"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:       "inkling",
+					Runtime:        RuntimeRadiance,
+					RadianceConfig: &inferencev1alpha1.RadianceConfig{Config: tc.config},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&ns).Build()
+			v := &InferenceServiceQuotaValidator{Client: fakeClient}
+			_, err := v.ValidateCreate(ctx, &isvc)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("valid config denied: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("invalid config admitted")
+			}
+			if !strings.Contains(err.Error(), "invalid radianceConfig") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("denial = %q, want it to name radianceConfig and %s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // #1311: HPA-driven scale-up is not gated by GPUQuota because the HPA
 // targets the Deployment, not the InferenceService, so HPA scaling never
 // re-enters the admission webhook. The quota must therefore charge

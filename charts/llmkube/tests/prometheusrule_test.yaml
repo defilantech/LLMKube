@@ -96,7 +96,7 @@ tests:
       # `vllm-swift`. TestChartRestartRuleCoversEveryBackend owns the list.
       - matchRegex:
           path: spec.groups[?(@.name=="llmkube-inference-recording")].rules[?(@.record=="llmkube:inference:restarts:rate5m")].expr
-          pattern: 'container=~"llama-server\|sglang\|vllm\|tgi\|personaplex\|inference-server"'
+          pattern: 'container=~"llama-server\|sglang\|vllm\|tgi\|personaplex\|inference-server\|radiance"'
       # service and runtime exist only on the inference pods' own metrics.
       - matchRegex:
           path: spec.groups[?(@.name=="llmkube-inference-recording")].rules[?(@.record=="llmkube:inference:restarts:rate5m")].expr
