@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -375,14 +376,23 @@ func metalAgentServes(isvc *inferencev1alpha1.InferenceService, model *inference
 }
 
 // serviceNeedsCachePVC reports whether this reconcile should provision the
-// service's model cache claim: the model needs one and the service runs pods
-// that mount it, which a service the host metal-agent serves does not.
+// service's model cache claim: the model, or a radiance additional Model that
+// names no claim of its own and so downloads into the service's (radianceStorage),
+// needs one, and the service runs pods that mount it, which a service the host
+// metal-agent serves does not.
 func (r *InferenceServiceReconciler) serviceNeedsCachePVC(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
 	cache effectiveModelCache,
+	additional ...*inferencev1alpha1.Model,
 ) bool {
-	return !metalAgentServes(isvc, model) && modelNeedsCachePVC(model, cache, r.ModelCachePath)
+	if metalAgentServes(isvc, model) {
+		return false
+	}
+	return modelNeedsCachePVC(model, cache, r.ModelCachePath) ||
+		slices.ContainsFunc(additional, func(m *inferencev1alpha1.Model) bool {
+			return modelCacheClaimName(m) == "" && modelNeedsCachePVC(m, cache, r.ModelCachePath)
+		})
 }
 
 // modelWantsCacheVolume reports whether this workload should download into the

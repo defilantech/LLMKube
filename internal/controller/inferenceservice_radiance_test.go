@@ -671,3 +671,35 @@ func TestRadianceServesTwoFilesOfOneModel(t *testing.T) {
 			status.SchedulingStatus, status.SchedulingMessage, ReasonInvalidRadianceConfig)
 	}
 }
+
+// A pvc:// primary is mounted from its own claim and needs no model cache, but
+// an additional Model downloaded into the service's cache does: the claim the
+// pod mounts for it must exist.
+func TestRadianceAdditionalModelProvisionsTheCacheClaim(t *testing.T) {
+	f := newRadianceFixture(t, "radiance-cacheclaim", nil)
+	f.r.ModelCacheMode = ModelCacheModePerService
+	primary := readyRadianceModel(t, f.c, "radiance-cacheclaim-pvc", func(m *inferencev1alpha1.Model) {
+		m.Spec.Source, m.Spec.Files = "pvc://prestaged/primary.rad", nil
+	})
+	extra := readyRadianceModel(t, f.c, "radiance-cacheclaim-extra", nil)
+	f.update(t, func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.ModelRef = primary.Name
+		isvc.Spec.RadianceConfig.AdditionalModels = []inferencev1alpha1.RadianceModel{{Name: "extra", ModelRef: extra.Name}}
+	})
+	f.reconcile(t)
+
+	claims := 0
+	for _, v := range f.deployment(t).Spec.Template.Spec.Volumes {
+		if v.PersistentVolumeClaim == nil || v.PersistentVolumeClaim.ClaimName == "prestaged" {
+			continue
+		}
+		claims++
+		key := types.NamespacedName{Name: v.PersistentVolumeClaim.ClaimName, Namespace: f.key.Namespace}
+		if err := f.c.Get(f.ctx, key, &corev1.PersistentVolumeClaim{}); err != nil {
+			t.Errorf("the pod mounts claim %s, which does not exist: %v", key.Name, err)
+		}
+	}
+	if claims != 1 {
+		t.Errorf("the pod mounts %d model cache claims, want 1", claims)
+	}
+}
