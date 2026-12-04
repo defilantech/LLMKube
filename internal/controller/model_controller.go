@@ -228,6 +228,11 @@ type ModelReconciler struct {
 	// (spec.reclaimPolicy, #2454) takes it exclusively.
 	localCopyLocks sync.Map
 
+	// poolingBackfillTried records the Models whose GGUF header was re-read
+	// to fill in status.gguf.poolingType (backfillGGUFPoolingType), so each
+	// is read at most once per controller process.
+	poolingBackfillTried sync.Map
+
 	// ReconcileDecorator wraps the reconciler at the point SetupWithManager
 	// hands it to the controller builder, so the wrapper is what the
 	// controller calls. cmd/main.go sets it to the reconcile deadline; nil
@@ -682,6 +687,12 @@ func (r *ModelReconciler) handleReadyCachedModel(
 		return false, ctrl.Result{}, nil
 	}
 
+	if err := r.backfillGGUFPoolingType(ctx, model, func() (*inferencev1alpha1.GGUFMetadata, error) {
+		return r.parseGGUFMetadata(model.Status.Path)
+	}); err != nil {
+		return false, ctrl.Result{}, err
+	}
+
 	logger.Info("Model already Ready and cached at canonical path, skipping reconcile", "path", model.Status.Path)
 	llmkubemetrics.ReconcileTotal.WithLabelValues("model", "success").Inc()
 	return true, ctrl.Result{RequeueAfter: requeueAfter}, nil
@@ -1051,6 +1062,13 @@ func (r *ModelReconciler) reconcileRuntimeResolvedSource(ctx context.Context, mo
 	// of the workload-owned copy is out of scope here; the controller only makes
 	// drift visible and requeues so it is detected without an external trigger.
 	if model.Status.Phase == PhaseReady {
+		if isRemoteHTTPSource(model.Spec.Source) || isS3Source(model.Spec.Source) {
+			if err := r.backfillGGUFPoolingType(ctx, model, func() (*inferencev1alpha1.GGUFMetadata, error) {
+				return r.readRemoteGGUFMetadata(ctx, model)
+			}); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if isRemoteHTTPSource(model.Spec.Source) {
 			if _, requeueAfter, err := r.handleRevalidation(ctx, model); err != nil {
 				return ctrl.Result{}, err
