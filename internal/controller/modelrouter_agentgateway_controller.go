@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/internal/watchscope"
 )
 
 const (
@@ -168,6 +169,12 @@ type ModelRouterAgentGatewayReconciler struct {
 	// status condition alone is not enough, because nobody watches conditions
 	// during a routing change (#1395).
 	Recorder events.EventRecorder
+
+	// WatchNamespaces is the operator's --watch-namespaces list (#1600). The
+	// AgentgatewayPolicy sweep reads unstructured objects, which bypass the
+	// manager cache, so under per-namespace Roles it must list each watched
+	// namespace in turn instead of the whole cluster. Empty means cluster-wide.
+	WatchNamespaces []string
 
 	// detector is the shared CRD-presence gate, lazily initialized on first
 	// reconcile and reused thereafter. It requires the Inference Extension's
@@ -1146,11 +1153,31 @@ func (r *ModelRouterAgentGatewayReconciler) cleanupExtractionPolicies(
 	mr *inferencev1alpha1.ModelRouter,
 	keepNamespace string,
 ) error {
+	// Unstructured reads skip the cache and go to the API server, so a
+	// namespace-scoped install lists each watched namespace in turn: a list at
+	// cluster scope is forbidden under its per-namespace Roles (#1600).
+	for _, scope := range watchscope.ListScopes(r.WatchNamespaces) {
+		if err := r.cleanupExtractionPoliciesIn(ctx, mr, keepNamespace, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanupExtractionPoliciesIn deletes the router's AgentgatewayPolicies outside
+// keepNamespace that one list scope returns.
+func (r *ModelRouterAgentGatewayReconciler) cleanupExtractionPoliciesIn(
+	ctx context.Context,
+	mr *inferencev1alpha1.ModelRouter,
+	keepNamespace string,
+	scope []client.ListOption,
+) error {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(schema.GroupVersionKind{
 		Group: agentGatewayPolicyGroup, Version: agentGatewayPolicyVersion, Kind: agentGatewayPolicyKind + "List",
 	})
-	if err := r.List(ctx, list, client.MatchingLabels{agentGatewayRouterUIDLabel: string(mr.UID)}); err != nil {
+	opts := append([]client.ListOption{client.MatchingLabels{agentGatewayRouterUIDLabel: string(mr.UID)}}, scope...)
+	if err := r.List(ctx, list, opts...); err != nil {
 		if apimeta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
 			// The CRD is gone. NoMatch is what discovery reports directly;
 			// after the CRD is deleted while the operator runs, the CACHED

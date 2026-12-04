@@ -66,11 +66,16 @@ at startup:
 watching the listed namespaces only; objects in other namespaces are not reconciled  {"namespaces": ["llmkube-system", "team-a"]}
 ```
 
+The admission webhooks only run in the listed namespaces too, so objects outside
+the list also skip the ModelRouter and GPUQuota admission checks.
+
 A reference that crosses namespaces works only when both ends are listed:
 
 - a ModelRouter whose `spec.agentGatewayRef.namespace` names another namespace
 - a LoRAAdapter whose `spec.inferenceServiceRef.namespace` names another namespace
-- a GPUQuota whose `namespaceRef` or `selector` covers another namespace
+- a GPUQuota whose `namespaceRef` or `selector` covers another namespace.
+  Usage in a namespace outside the list is not counted: the quota's status
+  covers only the listed namespaces it selects.
 
 ## Adding or removing a namespace
 

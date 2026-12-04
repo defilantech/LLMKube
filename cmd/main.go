@@ -932,6 +932,9 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorder("modelrouter-agentgateway"),
+		// Lists AgentgatewayPolicies outside the cache, so it needs the same
+		// namespaces under per-namespace Roles (#1600).
+		WatchNamespaces: watchNamespaceList,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ModelRouterAgentGateway")
 		os.Exit(1)
@@ -943,6 +946,7 @@ func main() {
 		Client:           mgr.GetClient(),
 		Scheme:           mgr.GetScheme(),
 		VRAMPerDeviceGiB: gpuSharingVRAMPerDeviceGiB,
+		WatchNamespaces:  watchNamespaceList,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "GPUQuota")
 		os.Exit(1)

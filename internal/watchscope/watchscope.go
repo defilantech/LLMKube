@@ -73,6 +73,16 @@ func DefaultNamespaces(namespaces []string) map[string]cache.Config {
 	return out
 }
 
+// Watched reports whether the operator watches ns. An empty list means the
+// operator is cluster-wide, so it watches every namespace.
+func Watched(namespaces []string, ns string) bool {
+	if len(namespaces) == 0 {
+		return true
+	}
+	_, found := sort.Find(len(namespaces), func(i int) int { return strings.Compare(ns, namespaces[i]) })
+	return found
+}
+
 // ListScopes returns the list options an uncached reader needs to cover
 // namespaces: one InNamespace per watched namespace, or a single unscoped
 // list when the operator is cluster-wide. A reader that goes to the API

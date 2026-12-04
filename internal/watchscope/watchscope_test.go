@@ -89,3 +89,18 @@ func TestListScopes(t *testing.T) {
 		}
 	}
 }
+
+func TestWatched(t *testing.T) {
+	if !Watched(nil, "anything") {
+		t.Errorf("Watched(nil, ...) = false, want true: an empty list is cluster-wide")
+	}
+	namespaces, err := Parse("team-b,team-a")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	for ns, want := range map[string]bool{"team-a": true, "team-b": true, "team-c": false, "": false} {
+		if got := Watched(namespaces, ns); got != want {
+			t.Errorf("Watched(%v, %q) = %v, want %v", namespaces, ns, got, want)
+		}
+	}
+}

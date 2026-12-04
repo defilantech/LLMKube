@@ -24,6 +24,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -46,7 +47,14 @@ import (
 // list across all namespaces fail here the way it does in a real install.
 func namespacedOperator(t *testing.T) (admin client.Client, restricted *rest.Config, watched, unwatched string) {
 	t.Helper()
-	admin, cfg, _ := sharedTestEnv(t, baseCRDPath)
+	return namespacedOperatorWith(t, []string{baseCRDPath})
+}
+
+// namespacedOperatorWith is namespacedOperator on the control plane for
+// crdPaths, with extra added to the watched namespace's Role.
+func namespacedOperatorWith(t *testing.T, crdPaths []string, extra ...rbacv1.PolicyRule) (admin client.Client, restricted *rest.Config, watched, unwatched string) {
+	t.Helper()
+	admin, cfg, _ := sharedTestEnv(t, crdPaths...)
 	ctx := context.Background()
 	watched = testNS
 	other := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "llmkube-unwatched-"}}
@@ -65,6 +73,7 @@ func namespacedOperator(t *testing.T) (admin client.Client, restricted *rest.Con
 			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: readOnly},
 		},
 	}
+	role.Rules = append(role.Rules, extra...)
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "namespaced-operator", Namespace: watched},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name},
@@ -240,5 +249,50 @@ func TestMetalNodeLeaseCacheFollowsWatchNamespaces(t *testing.T) {
 	}
 	if err := leaseCache.Get(syncCtx, client.ObjectKey{Namespace: unwatched, Name: "mac-heartbeat"}, &coordinationv1.Lease{}); err == nil {
 		t.Errorf("the Lease cache served a Lease from unwatched namespace %s", unwatched)
+	}
+}
+
+// TestAgentGatewayPolicyCleanupUnderNamespacedRoles pins the AgentgatewayPolicy
+// sweep under per-namespace Roles. The policies are unstructured, so the list
+// skips the manager cache and goes to the API server; at cluster scope it is
+// forbidden, which kept an AgentGateway router from reaching Ready and wedged
+// one with a finalizer in Terminating. With the watch list the sweep lists
+// each watched namespace and deletes the router's stale policy.
+//
+// Falsification: give the reconciler no WatchNamespaces. The cluster-scope
+// list is forbidden, which the control case below checks.
+func TestAgentGatewayPolicyCleanupUnderNamespacedRoles(t *testing.T) {
+	admin, restricted, watched, _ := namespacedOperatorWith(t,
+		[]string{baseCRDPath, inferenceExtensionTestCRDDir},
+		rbacv1.PolicyRule{APIGroups: []string{agentGatewayPolicyGroup}, Resources: []string{"agentgatewaypolicies"}, Verbs: []string{"*"}},
+	)
+	ctx := context.Background()
+
+	mr := &inferencev1alpha1.ModelRouter{ObjectMeta: metav1.ObjectMeta{Name: "scoped-router", Namespace: watched, UID: "scoped-router-uid"}}
+	policy := newAgentGatewayModelExtractionPolicy(mr, &inferencev1alpha1.AgentGatewayReference{Name: "ai-gateway"})
+	policy.SetNamespace(watched)
+	if policy.GetLabels()[agentGatewayRouterUIDLabel] != string(mr.UID) {
+		t.Fatalf("the generated policy is not labelled with the router UID: %v", policy.GetLabels())
+	}
+	if err := admin.Create(ctx, policy); err != nil {
+		t.Fatalf("create the stale AgentgatewayPolicy: %v", err)
+	}
+
+	c, err := client.New(restricted, client.Options{Scheme: scheme.Scheme})
+	if err != nil {
+		t.Fatalf("new restricted client: %v", err)
+	}
+
+	clusterWide := &ModelRouterAgentGatewayReconciler{Client: c, Scheme: scheme.Scheme}
+	if err := clusterWide.cleanupExtractionPolicies(ctx, mr, ""); !apierrors.IsForbidden(err) {
+		t.Fatalf("a cluster-wide sweep under a Role in %s returned %v, want Forbidden; the fixture is not restricting anything", watched, err)
+	}
+
+	scoped := &ModelRouterAgentGatewayReconciler{Client: c, Scheme: scheme.Scheme, WatchNamespaces: []string{watched}}
+	if err := scoped.cleanupExtractionPolicies(ctx, mr, ""); err != nil {
+		t.Fatalf("the scoped sweep failed under a Role in %s: %v", watched, err)
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(policy), policy.DeepCopy()); !apierrors.IsNotFound(err) {
+		t.Errorf("the stale AgentgatewayPolicy is still there after the scoped sweep: %v", err)
 	}
 }
