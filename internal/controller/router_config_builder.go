@@ -79,6 +79,19 @@ type compiledConfig struct {
 	KeyedPoolBackends []string
 }
 
+// flagUnservedRadianceModel marks the backend unhealthy when served is an id
+// the radiance service's config does not serve: the proxy rewrites requests to
+// it, so every request would get a 404.
+func flagUnservedRadianceModel(status *inferencev1alpha1.BackendStatus, isvc *inferencev1alpha1.InferenceService, served string) {
+	if isvc == nil {
+		return
+	}
+	if msg := radianceUnservedModel(isvc, served); msg != "" {
+		status.Healthy = false
+		status.Message = appendMsg(status.Message, msg)
+	}
+}
+
 // compileRouterConfig resolves every backend in the ModelRouter spec
 // (InferenceService lookups for local backends, secret-key checks for
 // external ones), translates the spec into the proxy wire shape, and
@@ -296,14 +309,7 @@ func (r *ModelRouterReconciler) resolveBackend(
 		} else if pool != nil {
 			wire.Pool = pool
 		}
-		// The proxy rewrites requests to ServedModel; a radiance id the config
-		// does not serve would 404 on every request, so the backend reports it.
-		if isvc != nil {
-			if msg := radianceUnservedModel(isvc, wire.ServedModel); msg != "" {
-				status.Healthy = false
-				status.Message = appendMsg(status.Message, msg)
-			}
-		}
+		flagUnservedRadianceModel(&status, isvc, wire.ServedModel)
 		// A non-resident ModelPool member sits at replicas 0 (`drainMember`), so
 		// a pooled backend is never hidden: `/v1/models` has to list a model
 		// the proxy can activate.
