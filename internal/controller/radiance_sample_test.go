@@ -62,6 +62,9 @@ func TestRadianceSampleRenders(t *testing.T) {
 		t.Fatalf("the sample has no radiance InferenceService with a radianceConfig: %+v", isvc)
 	}
 
+	if isvc.Spec.Image == "" {
+		t.Error("the sample names no spec.image, which runtime radiance requires")
+	}
 	if err := validateRadianceConfig(isvc); err != nil {
 		t.Fatalf("validateRadianceConfig: %v", err)
 	}

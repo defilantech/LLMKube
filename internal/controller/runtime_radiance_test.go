@@ -79,17 +79,14 @@ func TestRadianceBackendDefaults(t *testing.T) {
 	if got := b.ContainerName(); got != "radiance" {
 		t.Errorf("ContainerName = %q", got)
 	}
-	if got := b.DefaultImage(); !strings.HasPrefix(got, "docker.io/stilldeadcode/radiance:") || !strings.Contains(got, "@sha256:") {
-		t.Errorf("DefaultImage = %q, want a digest-pinned stilldeadcode/radiance image", got)
+	if got := b.DefaultImage(); got != "" {
+		t.Errorf("DefaultImage = %q, want none: spec.image names the Radiance release", got)
 	}
 	if got := b.DefaultPort(); got != 8000 {
 		t.Errorf("DefaultPort = %d", got)
 	}
 	if !b.NeedsModelInit() {
 		t.Error("NeedsModelInit = false, want true")
-	}
-	if got := b.SupportedArchitectures(); !slices.Equal(got, []string{"amd64"}) {
-		t.Errorf("SupportedArchitectures = %v, want [amd64] (the image is amd64 only)", got)
 	}
 	if got := b.DefaultHPAMetric(); got != "vllm:num_requests_running" {
 		t.Errorf("DefaultHPAMetric = %q", got)

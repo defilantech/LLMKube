@@ -71,6 +71,9 @@ spec:
   # into. Other public names are aliases in the config below.
   modelRef: inkling2-mini
   runtime: radiance
+  # Required: LLMKube ships no default Radiance image. Pick a 2.x release; the
+  # upstream image is built for amd64 only.
+  image: docker.io/stilldeadcode/radiance:2.4.1
   replicas: 1
   radianceConfig:
     # Radiance YAML, merged over what LLMKube generates: mappings merge key by

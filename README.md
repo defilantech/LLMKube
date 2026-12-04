@@ -348,7 +348,7 @@ One machine with two RTX 5060 Ti GPUs, 10 iterations of 256 max tokens per model
 **GPU:**
 - NVIDIA CUDA (T4, L4, A100, RTX)
 - AMD GPUs with llama.cpp Vulkan or ROCm images, including Strix Halo ([guide](docs/amd-rocm-quickstart.md))
-- AMD GPUs (amd64 nodes) with Radiance serving `.rad` models ([guide](docs/site/guides/radiance.md))
+- AMD GPUs with Radiance serving `.rad` models ([guide](docs/site/guides/radiance.md))
 - Intel GPU (i915 or xe plugin resources) with llama.cpp SYCL backend
 - Apple Silicon (M-series) Metal via [Metal Agent](deployment/macos/)
 - Multi-GPU inference for 13B-70B+ models ([guide](https://llmkube.com/docs/guides/multi-gpu))

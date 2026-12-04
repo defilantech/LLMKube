@@ -90,6 +90,7 @@ func newRadianceFixture(t *testing.T, name string, mutate func(*inferencev1alpha
 			ModelRef:       model.Name,
 			Replicas:       ptrInt32(1),
 			Runtime:        RuntimeRadiance,
+			Image:          "example.com/radiance:test",
 			RadianceConfig: &inferencev1alpha1.RadianceConfig{Config: "scheduler:\n  stuck-exit: 120\n"},
 		},
 	}

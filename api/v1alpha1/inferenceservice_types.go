@@ -585,6 +585,7 @@ type MultiNodeRecreateStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.tensorFoldConfig) || !has(self.tensorFoldConfig.unifiedMemory) || !self.tensorFoldConfig.unifiedMemory || (has(self.resources) && (has(self.resources.memory) || has(self.resources.hostMemory)))",message="tensorFoldConfig.unifiedMemory needs resources.memory or resources.hostMemory: the engine's CUDA cap is derived from the pod's memory limit"
 // +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || (has(self.runtime) && self.runtime == 'radiance')",message="spec.radianceConfig is only used with runtime radiance"
 // +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || ((!has(self.extraArgs) || size(self.extraArgs) == 0) && (!has(self.args) || size(self.args) == 0))",message="runtime radiance takes no command-line options besides --config, which LLMKube sets; put settings in spec.radianceConfig.config"
+// +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || (has(self.image) && size(self.image) > 0)",message="runtime radiance needs spec.image: LLMKube ships no default Radiance image"
 // +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || !has(self.skipModelInit) || !self.skipModelInit",message="runtime radiance needs LLMKube to stage the .rad file; remove spec.skipModelInit"
 // +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || !has(self.radianceConfig.additionalModels) || self.radianceConfig.additionalModels.all(m, m.name != self.modelRef)",message="spec.radianceConfig.additionalModels names must differ from spec.modelRef, the id of the primary model"
 type InferenceServiceSpec struct {
@@ -602,7 +603,7 @@ type InferenceServiceSpec struct {
 	// "vllm": vLLM OpenAI-compatible server with PagedAttention.
 	// "tgi": HuggingFace Text Generation Inference server.
 	// "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching.
-	// "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; configured through spec.radianceConfig.
+	// "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig.
 	// Metal-agent only (the Model must set hardware.accelerator: metal):
 	// "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
 	// exact speculative decoding on MLX; serves an MLX model directory). The

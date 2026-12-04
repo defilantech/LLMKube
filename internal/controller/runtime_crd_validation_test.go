@@ -367,7 +367,7 @@ var _ = Describe("InferenceService spec.tensorFoldConfig.dropPageCacheBeforeBoot
 })
 
 // These specs run runtime radiance and spec.radianceConfig through the envtest
-// apiserver, so they pin the generated CRD schema: the enum value, the four
+// apiserver, so they pin the generated CRD schema: the enum value, the
 // CEL rules on the spec and the bounds on RadianceConfig and RadianceModel.
 var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 	ctx := context.Background()
@@ -378,6 +378,7 @@ var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 			Spec: inferencev1alpha1.InferenceServiceSpec{
 				ModelRef: "rad-crd-model",
 				Runtime:  "radiance",
+				Image:    "example.com/radiance:test",
 			},
 		}
 		mutate(&isvc.Spec)
@@ -434,6 +435,9 @@ var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 		{"args", "rad-args", func(s *inferencev1alpha1.InferenceServiceSpec) {
 			s.Args = []string{"--foo"}
 		}, "runtime radiance takes no command-line options besides --config"},
+		{"no image", "rad-no-image", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Image = ""
+		}, "runtime radiance needs spec.image"},
 		{"skipModelInit", "rad-skip-init", func(s *inferencev1alpha1.InferenceServiceSpec) {
 			s.SkipModelInit = &skip
 		}, "runtime radiance needs LLMKube to stage the .rad file"},

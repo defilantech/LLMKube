@@ -294,7 +294,7 @@ for the full picture.
 
 ### radiance
 
-AMD GPUs only, serving `.rad` model files on amd64 nodes. Choose when one pod
+AMD GPUs only, serving `.rad` model files; you name the image in `spec.image`. Choose when one pod
 should serve several models and swap them onto the GPU on request. Radiance
 takes its settings from one YAML file (`spec.radianceConfig`) instead of
 command-line flags, and has no authentication by default. See the

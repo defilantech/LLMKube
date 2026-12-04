@@ -8,10 +8,14 @@ description: Serve .rad models on AMD GPUs with runtime radiance, covering the L
 [Radiance](https://codeberg.org/StillDeadcode/radiance) is an inference server for
 AMD GPUs (C++/HIP on ROCm) that serves `.rad` model files. One process serves
 several models from one port: it loads a model when a request names it and
-swaps it onto the GPU. LLMKube pins
-`docker.io/stilldeadcode/radiance:2.4.1` by digest. That image is built for
-amd64 only, so pods running it are pinned to amd64 nodes; `spec.image`
-replaces the image and drops the pin.
+swaps it onto the GPU.
+
+**Image.** `spec.image` is required: upstream releases often, so LLMKube ships
+no default. Use a 2.x release (`docker.io/stilldeadcode/radiance:<version>`).
+The upstream image is built for amd64 only and LLMKube adds no architecture
+affinity for a `spec.image`, so on a mixed-architecture cluster keep the pod on
+amd64 nodes with `spec.nodeSelector`.
+
 `config/samples/inferenceservice_radiance.yaml` is a complete example with two
 Models served from one pod.
 
@@ -110,6 +114,7 @@ further Models, in the service's namespace, that the same process serves:
 spec:
   modelRef: inkling2-mini
   runtime: radiance
+  image: docker.io/stilldeadcode/radiance:2.4.1
   radianceConfig:
     additionalModels:
       - name: qwen-3.8       # the model id requests use

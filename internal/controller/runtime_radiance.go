@@ -88,19 +88,19 @@ type RadianceBackend struct{}
 
 func (b *RadianceBackend) ContainerName() string { return "radiance" }
 
-// DefaultImage pins 2.4.1 by digest, the latest tag (same digest as latest) on
-// Docker Hub 2026-12-03. It is built for amd64 only, and the 2.x CLI takes
-// only --config. Its ENTRYPOINT is radiance, so there is no CommandBuilder.
-func (b *RadianceBackend) DefaultImage() string {
-	return "docker.io/stilldeadcode/radiance:2.4.1@sha256:35eeee1966e4f6e04173922e0acbe277ec6f3dc63f123adf43943273b7247db7"
-}
+// DefaultImage is empty: upstream releases too often for a pin here to stay
+// current, so CEL requires spec.image. LLMKube renders the config for the 2.x
+// CLI, which takes only --config. The image's ENTRYPOINT is radiance, so there
+// is no CommandBuilder.
+func (b *RadianceBackend) DefaultImage() string { return "" }
 
 func (b *RadianceBackend) DefaultPort() int32 { return 8000 }
 
 // NeedsModelInit: the operator stages the .rad file Radiance serves.
 func (b *RadianceBackend) NeedsModelInit() bool { return true }
 
-func (b *RadianceBackend) SupportedArchitectures() []string { return []string{"amd64"} }
+// SupportedArchitectures is nil: spec.image always bypasses the constraint.
+func (b *RadianceBackend) SupportedArchitectures() []string { return nil }
 
 func (b *RadianceBackend) DefaultHPAMetric() string { return "vllm:num_requests_running" }
 

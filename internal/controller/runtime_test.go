@@ -1169,6 +1169,7 @@ func TestBackendSupportedArchitectures(t *testing.T) {
 		&SGLangBackend{},
 		&GenericBackend{},
 		&PersonaPlexBackend{},
+		&RadianceBackend{},
 	}
 	for _, b := range backends {
 		if got := b.SupportedArchitectures(); got != nil {

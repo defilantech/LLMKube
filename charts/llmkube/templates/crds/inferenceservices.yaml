@@ -5373,7 +5373,7 @@ spec:
                   "vllm": vLLM OpenAI-compatible server with PagedAttention.
                   "tgi": HuggingFace Text Generation Inference server.
                   "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching.
-                  "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; configured through spec.radianceConfig.
+                  "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig.
                   Metal-agent only (the Model must set hardware.accelerator: metal):
                   "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
                   exact speculative decoding on MLX; serves an MLX model directory). The
@@ -6931,6 +6931,10 @@ spec:
               rule: '!has(self.runtime) || self.runtime != ''radiance'' || ((!has(self.extraArgs)
                 || size(self.extraArgs) == 0) && (!has(self.args) || size(self.args)
                 == 0))'
+            - message: 'runtime radiance needs spec.image: LLMKube ships no default
+                Radiance image'
+              rule: '!has(self.runtime) || self.runtime != ''radiance'' || (has(self.image)
+                && size(self.image) > 0)'
             - message: runtime radiance needs LLMKube to stage the .rad file; remove
                 spec.skipModelInit
               rule: '!has(self.runtime) || self.runtime != ''radiance'' || !has(self.skipModelInit)

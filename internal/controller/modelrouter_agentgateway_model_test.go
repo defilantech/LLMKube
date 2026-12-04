@@ -356,6 +356,9 @@ func makeModelISvc(t *testing.T, c client.Client, ns, name, rt, mode string, por
 			ExtraArgs: extraArgs,
 		},
 	}
+	if rt == RuntimeRadiance {
+		isvc.Spec.Image = "example.com/radiance:test"
+	}
 	if err := c.Create(context.Background(), isvc); err != nil {
 		t.Fatalf("create isvc %s: %v", name, err)
 	}
@@ -774,6 +777,7 @@ func TestModelRouterAgentGateway_ModelRoutingRadianceServedNames(t *testing.T) {
 		Spec: inferencev1alpha1.InferenceServiceSpec{
 			ModelRef: "inkling2-mini",
 			Runtime:  RuntimeRadiance,
+			Image:    "example.com/radiance:test",
 			Endpoint: &inferencev1alpha1.EndpointSpec{Port: 8000},
 			RadianceConfig: &inferencev1alpha1.RadianceConfig{
 				Config:           "models:\n  inkling2-mini:\n    aliases: [inkling-2-mini]\n",
