@@ -67,6 +67,9 @@ webhooks:
   - name: vmodelrouter.inference.llmkube.dev
     admissionReviewVersions: ["v1"]
     sideEffects: None
+    {{- with include "llmkube.webhook.namespaceSelector" $ }}
+    {{- . | nindent 4 }}
+    {{- end }}
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     clientConfig:
       service:
@@ -86,6 +89,9 @@ webhooks:
   - name: vinferenceservicequota.inference.llmkube.dev
     admissionReviewVersions: ["v1"]
     sideEffects: None
+    {{- with include "llmkube.webhook.namespaceSelector" $ }}
+    {{- . | nindent 4 }}
+    {{- end }}
     failurePolicy: {{ .Values.webhook.failurePolicy }}
     clientConfig:
       service:
@@ -117,6 +123,9 @@ webhooks:
   - name: mmodel.inference.llmkube.dev
     admissionReviewVersions: ["v1"]
     sideEffects: None
+    {{- with include "llmkube.webhook.namespaceSelector" $ }}
+    {{- . | nindent 4 }}
+    {{- end }}
     # Ignore: accelerator normalization is cosmetic (#1074); a Model apply must
     # never be blocked because the defaulter is unreachable.
     failurePolicy: Ignore

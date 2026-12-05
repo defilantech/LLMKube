@@ -446,3 +446,56 @@ tests:
       # producing fewer documents.
       - hasDocuments:
           count: 2
+
+  # #1600: a namespace-scoped install must not admit or default objects in
+  # namespaces no controller of the release reconciles. The webhooks match only
+  # the watched namespaces, which always include the operator's own.
+  - it: should leave every webhook cluster-wide by default
+    template: webhook.yaml
+    set:
+      multitenancy.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 4
+      - notExists:
+          path: webhooks[0].namespaceSelector
+        documentIndex: 2
+      - notExists:
+          path: webhooks[1].namespaceSelector
+        documentIndex: 2
+      - notExists:
+          path: webhooks[0].namespaceSelector
+        documentIndex: 3
+
+  - it: should limit every webhook to the watched namespaces when watchNamespaces is set
+    template: webhook.yaml
+    release:
+      namespace: llmkube-system
+    set:
+      multitenancy.enabled: true
+      controllerManager.watchNamespaces: [team-b, team-a]
+    asserts:
+      - equal:
+          path: webhooks[0].namespaceSelector
+          value:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["llmkube-system", "team-a", "team-b"]
+        documentIndex: 2
+      - equal:
+          path: webhooks[1].namespaceSelector
+          value:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["llmkube-system", "team-a", "team-b"]
+        documentIndex: 2
+      - equal:
+          path: webhooks[0].namespaceSelector
+          value:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: ["llmkube-system", "team-a", "team-b"]
+        documentIndex: 3
