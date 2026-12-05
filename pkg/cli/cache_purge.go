@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -44,10 +43,6 @@ const (
 	managedByLabel      = "app.kubernetes.io/managed-by"
 	managedByValue      = "llmkube-cli"
 	cachePurgeRunLabel  = "llmkube.dev/cache-purge-run"
-
-	// cacheKeyDirPattern matches the directory names the operator writes under
-	// the cache mount (/models/<key>, key from cachekey.Compute).
-	cacheKeyDirPattern = `^[0-9a-f]{16}$`
 )
 
 // Both cache-access paths, the purge and the inspector, create their pod,
@@ -65,8 +60,6 @@ var (
 		return cachekey.Compute(fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid()))
 	}
 )
-
-var cacheKeyDirRe = regexp.MustCompile(cacheKeyDirPattern)
 
 // purgeOutcome is what one PVC's purge did.
 type purgeOutcome struct {
@@ -595,7 +588,7 @@ func purgeAllEntries(
 	return purgeListed(ctx, cfg, k8sClient, clientset, namespace, target,
 		func(entries []string) (del, skip []string) {
 			for _, name := range entries {
-				if !cacheKeyDirRe.MatchString(name) {
+				if !cachekey.IsKey(name) {
 					skip = append(skip, name)
 					continue
 				}
@@ -606,24 +599,15 @@ func purgeAllEntries(
 }
 
 // purgeOrphanedEntries removes the cache-key directories on a claim that no
-// Model references.
+// Model references. active is orphanActiveKeys: the keys the namespace's
+// Models reference and, on the operator's claim, the controller's copies.
 func purgeOrphanedEntries(
 	ctx context.Context, cfg *rest.Config, k8sClient client.Client, clientset kubernetes.Interface,
 	namespace string, target purgeTarget, active map[string]bool,
 ) (purgeOutcome, error) {
 	return purgeListed(ctx, cfg, k8sClient, clientset, namespace, target,
 		func(entries []string) (del, skip []string) {
-			for _, name := range entries {
-				if !cacheKeyDirRe.MatchString(name) {
-					skip = append(skip, name)
-					continue
-				}
-				if active[name] {
-					continue
-				}
-				del = append(del, name)
-			}
-			return del, skip
+			return cachekey.Orphaned(entries, active)
 		})
 }
 
