@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/remotecommand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/defilantech/llmkube/pkg/cachekey"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 )
 
@@ -477,7 +478,7 @@ func parseDuOutput(output string, isvcName string) []PVCCacheEntry {
 		// (the operator's own _runtime-cache, a directory a user made) is not a
 		// cache of any Model, so listing it would report an orphan no purge may
 		// delete.
-		if !cacheKeyDirRe.MatchString(cacheKey) {
+		if !cachekey.IsKey(cacheKey) {
 			continue
 		}
 

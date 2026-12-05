@@ -351,14 +351,15 @@ func (r *ModelReconciler) reclaimUsers(ctx context.Context, model *inferencev1al
 // always the 16 hex characters of cachekey.Compute, one directory under the
 // cache path.
 func (r *ModelReconciler) controllerCopyDir(model *inferencev1alpha1.Model) string {
-	if isMetalModel(model) || !isLocalSource(model.Spec.Source) {
+	key := cachekey.LocalCopyKey(model)
+	if key == "" {
 		return ""
 	}
 	root := r.StoragePath
 	if root == "" {
 		root = DefaultModelCachePath
 	}
-	return filepath.Join(root, computeCacheKey(model.Spec.Source))
+	return filepath.Join(root, key)
 }
 
 // controllerCopy is controllerCopyDir when the directory is there, else "":
