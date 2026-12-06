@@ -38,6 +38,17 @@ The chart passes the same list to the controller's `--watch-namespaces` flag
 to the RBAC templates and to the webhooks' `namespaceSelector`, so the cache, the
 grants and admission cannot disagree.
 
+The list always includes the release namespace, and every other namespace the
+chart points the operator at:
+
+- `controllerManager.watchCanary.namespace`, where the watch-canary Lease lives
+- `grafana.dashboards.namespace`, when the grafana-operator dashboards run in
+  `auto` mode and the operator reads the dashboard source from there
+- the namespace of `modelAttestation.trustedKeysConfigMap`, when attestation is
+  `warn` or `enforce`
+
+Each of them gets a Role like the listed namespaces do.
+
 ## What stays cluster-wide
 
 Some resources the operator reads are cluster-scoped, and no Role can grant
@@ -83,6 +94,12 @@ Change the list and run `helm upgrade`. The chart adds or removes the Role and
 RoleBinding, and the controller restarts with the new flag. Removing a
 namespace does not delete the workloads in it; they keep running and are no
 longer reconciled.
+
+Objects that carry an operator finalizer hang on delete once their namespace is
+removed, because no controller is left to run the cleanup and drop the
+finalizer: Models with `reclaimPolicy: Delete`, LoRAAdapters and AgentGateway
+ModelRouters. Delete them before you remove the namespace, or add the namespace
+back until they are gone.
 
 ## Checking the result
 

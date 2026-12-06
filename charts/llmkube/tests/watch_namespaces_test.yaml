@@ -200,3 +200,56 @@ tests:
       controllerManager.watchNamespaces: ["Team_A"]
     asserts:
       - failedTemplate: {}
+
+  # Namespaces the chart points the operator at are watched too, so the scoped
+  # cache serves them and they get a Role.
+  - it: watches the watch-canary, dashboard source and trusted-keys namespaces
+    template: deployment.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      controllerManager.watchCanary.namespace: canary
+      grafana.dashboards.enabled: true
+      grafana.dashboards.operator.enabled: true
+      grafana.dashboards.namespace: monitoring
+      modelAttestation.mode: warn
+      modelAttestation.trustedKeysConfigMap: keys/trusted
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --watch-namespaces=NAMESPACE,canary,keys,monitoring,team-a
+
+  - it: leaves the dashboard namespace out when dashboards are applied by the chart
+    template: deployment.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      grafana.dashboards.enabled: true
+      grafana.dashboards.namespace: monitoring
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --watch-namespaces=NAMESPACE,team-a
+
+  - it: adds no namespaces when the watch is cluster-wide
+    template: deployment.yaml
+    set:
+      controllerManager.watchCanary.namespace: canary
+      modelAttestation.mode: warn
+      modelAttestation.trustedKeysConfigMap: keys/trusted
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --watch-namespaces=
+          any: true
+
+  - it: renders a Role in the trusted-keys namespace
+    template: manager-namespaced-rbac.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      modelAttestation.mode: enforce
+      modelAttestation.trustedKeysConfigMap: keys/trusted
+    asserts:
+      - containsDocument:
+          kind: Role
+          apiVersion: rbac.authorization.k8s.io/v1
+          namespace: keys
+          any: true

@@ -74,7 +74,8 @@ func DefaultNamespaces(namespaces []string) map[string]cache.Config {
 }
 
 // Watched reports whether the operator watches ns. An empty list means the
-// operator is cluster-wide, so it watches every namespace.
+// operator is cluster-wide, so it watches every namespace. namespaces must be
+// sorted, as Parse returns it: the lookup is a binary search.
 func Watched(namespaces []string, ns string) bool {
 	if len(namespaces) == 0 {
 		return true

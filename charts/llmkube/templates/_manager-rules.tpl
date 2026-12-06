@@ -14,13 +14,30 @@ that.
 {{/*
 Namespaces the controller watches, as a JSON array. Empty means cluster-wide.
 The operator's own namespace is always part of a non-empty list: its
-leader-election and watch-canary Leases, the model-cache PVC and the Grafana
-dashboard source live there.
+leader-election and watch-canary Leases and the model-cache PVC live there.
+So is every other namespace the chart points the operator at, since the
+scoped cache refuses a namespace outside the list and no Role is rendered
+there: the watch-canary Lease namespace, the Grafana dashboard source
+namespace in auto mode, and the namespace of the attestation trusted-keys
+ConfigMap.
 */}}
 {{- define "llmkube.watchNamespaces" -}}
 {{- $namespaces := list -}}
 {{- with .Values.controllerManager.watchNamespaces -}}
-{{- $namespaces = append . (include "llmkube.namespace" $) | uniq | sortAlpha -}}
+{{- $namespaces = append . (include "llmkube.namespace" $) -}}
+{{- $wc := $.Values.controllerManager.watchCanary | default dict -}}
+{{- with $wc.namespace -}}
+{{- $namespaces = append $namespaces . -}}
+{{- end -}}
+{{- $dashboards := $.Values.grafana.dashboards -}}
+{{- if and $dashboards.enabled $dashboards.operator.enabled (eq $dashboards.operator.mode "auto") $dashboards.namespace -}}
+{{- $namespaces = append $namespaces $dashboards.namespace -}}
+{{- end -}}
+{{- $att := $.Values.modelAttestation | default dict -}}
+{{- if and $att.mode (ne (toString $att.mode) "off") (contains "/" (toString $att.trustedKeysConfigMap)) -}}
+{{- $namespaces = append $namespaces (splitList "/" $att.trustedKeysConfigMap | first) -}}
+{{- end -}}
+{{- $namespaces = $namespaces | uniq | sortAlpha -}}
 {{- end -}}
 {{- $namespaces | toJson -}}
 {{- end }}
