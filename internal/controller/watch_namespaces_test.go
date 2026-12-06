@@ -296,3 +296,53 @@ func TestAgentGatewayPolicyCleanupUnderNamespacedRoles(t *testing.T) {
 		t.Errorf("the stale AgentgatewayPolicy is still there after the scoped sweep: %v", err)
 	}
 }
+
+// TestControllerCopySharersUnderNamespacedRoles pins the reclaim of a local
+// source's controller copy under per-namespace Roles. The sharer check lists
+// Models through the uncached APIReader; at cluster scope that is forbidden,
+// and the error returned before the release, so a Model with a local source
+// and reclaimPolicy Delete never finished deleting. With the watch list the
+// check lists each watched namespace and still finds the sharer there.
+//
+// Falsification: give the reconciler no WatchNamespaces. The cluster-scope
+// list is forbidden, which the control case below checks.
+func TestControllerCopySharersUnderNamespacedRoles(t *testing.T) {
+	admin, restricted, watched, unwatched := namespacedOperator(t)
+	ctx := context.Background()
+
+	// A Model with the same local source in each namespace. Only the watched
+	// one is this operator's to count.
+	for _, m := range []*inferencev1alpha1.Model{
+		reclaimTestLocalModel("copy-sharer", watched),
+		reclaimTestLocalModel("copy-outsider", unwatched),
+	} {
+		m.Finalizers = nil
+		m.Status = inferencev1alpha1.ModelStatus{}
+		if err := admin.Create(ctx, m); err != nil {
+			t.Fatalf("create Model %s/%s: %v", m.Namespace, m.Name, err)
+		}
+		t.Cleanup(func() { _ = admin.Delete(context.Background(), m) })
+	}
+
+	c, err := client.New(restricted, client.Options{Scheme: scheme.Scheme})
+	if err != nil {
+		t.Fatalf("new restricted client: %v", err)
+	}
+	model := reclaimTestLocalModel("copy-owner", watched)
+
+	clusterWide := &ModelReconciler{Client: c, APIReader: c, Scheme: scheme.Scheme}
+	dir := clusterWide.controllerCopyDir(model)
+	if _, err := clusterWide.controllerCopySharers(ctx, model, dir); !apierrors.IsForbidden(err) {
+		t.Fatalf("a cluster-wide sharer check under a Role in %s returned %v, want Forbidden; the fixture is not restricting anything", watched, err)
+	}
+
+	scoped := &ModelReconciler{Client: c, APIReader: c, Scheme: scheme.Scheme, WatchNamespaces: []string{watched}}
+	sharers, err := scoped.controllerCopySharers(ctx, model, dir)
+	if err != nil {
+		t.Fatalf("the scoped sharer check failed under a Role in %s: %v", watched, err)
+	}
+	want := []string{"Model copy-sharer in namespace " + watched}
+	if len(sharers) != 1 || sharers[0] != want[0] {
+		t.Errorf("sharers = %v, want %v", sharers, want)
+	}
+}

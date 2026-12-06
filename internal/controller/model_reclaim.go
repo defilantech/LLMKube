@@ -40,6 +40,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/internal/watchscope"
 	"github.com/defilantech/llmkube/pkg/cachekey"
 )
 
@@ -390,20 +391,28 @@ func (r *ModelReconciler) localCopyLock(key string) *sync.RWMutex {
 }
 
 // controllerCopySharers names what else uses the controller's copy in dir:
-// the other Models, in any namespace, with the same local source, since the
+// the other Models, in any watched namespace, with the same local source, since the
 // copy is keyed by the source alone. As in reclaimUsers, one that is being
 // deleted with reclaimPolicy Delete does not count itself, but the services
 // and pods that still use it do: where the controller's cache volume is that
 // namespace's shared cache claim, they read this directory.
 func (r *ModelReconciler) controllerCopySharers(ctx context.Context, model *inferencev1alpha1.Model, dir string) ([]string, error) {
 	reader := r.uncached()
-	models := &inferencev1alpha1.ModelList{}
-	if err := reader.List(ctx, models); err != nil {
-		return nil, err
+	// The uncached reader goes to the API server, so a namespace-scoped install
+	// lists each watched namespace in turn: a list at cluster scope is forbidden
+	// under its per-namespace Roles (#1600). A Model outside the list is not
+	// served by this operator, so it cannot share the controller's copy.
+	var models []inferencev1alpha1.Model
+	for _, scope := range watchscope.ListScopes(r.WatchNamespaces) {
+		list := &inferencev1alpha1.ModelList{}
+		if err := reader.List(ctx, list, scope...); err != nil {
+			return nil, err
+		}
+		models = append(models, list.Items...)
 	}
 	var sharers []string
-	for i := range models.Items {
-		other := &models.Items[i]
+	for i := range models {
+		other := &models[i]
 		if (other.Namespace == model.Namespace && other.Name == model.Name) || r.controllerCopyDir(other) != dir {
 			continue
 		}

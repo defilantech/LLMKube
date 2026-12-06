@@ -770,6 +770,7 @@ func main() {
 	modelReconciler := &controller.ModelReconciler{
 		Client:               mgr.GetClient(),
 		APIReader:            mgr.GetAPIReader(),
+		WatchNamespaces:      watchNamespaceList,
 		Attestation:          attestationPolicy,
 		Scheme:               mgr.GetScheme(),
 		StoragePath:          modelCachePath,
