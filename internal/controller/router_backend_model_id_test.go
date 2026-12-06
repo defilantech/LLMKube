@@ -45,8 +45,12 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 		runtime    string
 		extraArgs  []string
 		backendID  string
+		additional []inferencev1alpha1.RadianceModel
 		seedModel  bool
 		wantServed string
+		// wantUnserved is the backend status message naming an id the
+		// radiance config does not serve; "" means the backend is not flagged.
+		wantUnserved string
 	}{
 		{
 			name:       "vllm override wins over the served model name",
@@ -75,6 +79,28 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 			seedModel:  true,
 			wantServed: "Qwen3.8-27B-4bit",
 		},
+		{
+			// LLMKube writes spec.modelRef as the primary models: key.
+			name:       "radiance without an override serves its modelRef",
+			runtime:    RuntimeRadiance,
+			wantServed: "glm",
+		},
+		{
+			// An additional model is reached by naming it in backendModelID.
+			name:       "radiance override names an additional model",
+			runtime:    RuntimeRadiance,
+			backendID:  "qwen-3.8",
+			additional: []inferencev1alpha1.RadianceModel{{Name: "qwen-3.8", ModelRef: "qwen"}},
+			wantServed: "qwen-3.8",
+		},
+		{
+			// The proxy forwards the id as is, so the backend reports it.
+			name:         "radiance override the config does not serve",
+			runtime:      RuntimeRadiance,
+			backendID:    "qwen-typo",
+			wantServed:   "qwen-typo",
+			wantUnserved: `does not serve model "qwen-typo"`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -97,6 +123,9 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 					Runtime: tc.runtime, ModelRef: "glm", ExtraArgs: tc.extraArgs,
 				},
 			}
+			if tc.additional != nil {
+				isvc.Spec.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: tc.additional}
+			}
 			seeds := []client.Object{isvc}
 			if tc.seedModel {
 				seeds = append(seeds, &inferencev1alpha1.Model{
@@ -118,6 +147,14 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 			}
 			if got := cfg.Backends[0].ServedModel; got != tc.wantServed {
 				t.Errorf("ServedModel = %q, want %q", got, tc.wantServed)
+			}
+			st := compiled.Backends[0]
+			flagged := strings.Contains(st.Message, "does not serve model")
+			if tc.wantUnserved == "" && flagged {
+				t.Errorf("backend status flags a served id: %q", st.Message)
+			}
+			if tc.wantUnserved != "" && (st.Healthy || !strings.Contains(st.Message, tc.wantUnserved)) {
+				t.Errorf("backend status healthy=%v message %q, want unhealthy naming %s", st.Healthy, st.Message, tc.wantUnserved)
 			}
 			// The wire tag is what an operator reads in the ConfigMap.
 			if tc.backendID != "" && !strings.Contains(string(compiled.JSON), `"servedModel": "`+tc.backendID+`"`) {

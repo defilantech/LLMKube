@@ -18,7 +18,7 @@ Honest comparison, not a sales pitch. We use vLLM, llama.cpp, and TGI as runtime
 
 **Inference engines** ([vLLM](https://github.com/vllm-project/vllm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [TGI](https://github.com/huggingface/text-generation-inference), [SGLang](https://github.com/sgl-project/sglang), [MLX](https://github.com/ml-explore/mlx)) run a single model behind an HTTP server. They're the substrate; LLMKube wraps them.
 
-- **LLMKube runtimes:** `llamacpp`, `vllm`, `tgi`, `sglang`, `personaplex`, `generic`. SGLang landed as a first-class runtime in v0.9.x ([#974](https://github.com/defilantech/LLMKube/issues/974)).
+- **LLMKube runtimes:** `llamacpp`, `vllm`, `tgi`, `sglang`, `radiance`, `personaplex`, `generic`. SGLang landed as a first-class runtime in v0.9.x ([#974](https://github.com/defilantech/LLMKube/issues/974)).
 
 **Single-node runners** ([Ollama](https://ollama.com/), LM Studio) are best-in-class for "run a model on your laptop." Not a fit when you need Kubernetes-native scheduling, NetworkPolicy, HPA, multi-tenant namespaces, or a fleet of GPU nodes.
 
@@ -28,7 +28,7 @@ Honest comparison, not a sales pitch. We use vLLM, llama.cpp, and TGI as runtime
 
 | Project | K8s-native | Apple Silicon | Memory-pressure protection | Engines | Multi-GPU | License |
 |---|---|---|---|---|---|---|
-| **LLMKube** | ✓ operator + Model and InferenceService CRDs | ✓ native via the metal-agent (no containers) | ✓ watchdog, priority-based eviction, per-service opt-out | llama.cpp, vLLM, SGLang, TGI, PersonaPlex, generic; llama-server / mlx-server / vllm-swift / oMLX / Ollama via the metal-agent | Layer-based sharding across GPUs on a node | Apache 2.0 |
+| **LLMKube** | ✓ operator + Model and InferenceService CRDs | ✓ native via the metal-agent (no containers) | ✓ watchdog, priority-based eviction, per-service opt-out | llama.cpp, vLLM, SGLang, Radiance (AMD), TGI, PersonaPlex, generic; llama-server / mlx-server / vllm-swift / oMLX / Ollama via the metal-agent | Layer-based sharding across GPUs on a node | Apache 2.0 |
 | **KubeAI** | ✓ operator + Model CRD | — Linux containers only | — | vLLM, Ollama, Faster-Whisper, Infinity (embeddings) | Multi-GPU pods via `resourceProfile`, tensor-parallel args passed to vLLM | Apache 2.0 |
 | **llm-d** | ✓ Helm + Gateway API + `InferencePool` | — datacenter accelerators only (NVIDIA, AMD, Intel, TPU) | — | vLLM (primary), SGLang | Wide expert parallelism + disaggregated multi-node serving | Apache 2.0 |
 | **Ollama** | — single binary on a host | ✓ native (its sweet spot) | — | Forked llama.cpp (GGUF), MLX engine (Safetensors, macOS) | Automatic spreading across GPUs on one node | MIT |

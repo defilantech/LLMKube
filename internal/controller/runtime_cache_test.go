@@ -1019,7 +1019,11 @@ func assertRuntimeCacheDeclinesReadOnlyClaim(t *testing.T) {
 	if !strings.Contains(plan.message, "ReadOnlyMany") {
 		t.Errorf("message %q does not name the claim's access mode", plan.message)
 	}
-	pod := r.constructDeploymentForCache(isvc, m, cache, nil, 1, "", "", plan).Spec.Template.Spec
+	dep, _, err := r.constructDeploymentForCache(isvc, m, cache, nil, nil, 1, "", "", plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	pod := dep.Spec.Template.Spec
 	assertNoRuntimeCacheInjections(t, "read-only claim", pod)
 
 	// A claim that offers a write keeps the feature.
@@ -1030,7 +1034,10 @@ func assertRuntimeCacheDeclinesReadOnlyClaim(t *testing.T) {
 	if !plan.applied() {
 		t.Fatalf("plan applied = false (reason %q) on a writable claim", plan.reason)
 	}
-	pod = r.constructDeploymentForCache(isvc, m, cache, nil, 1, "", "", plan).Spec.Template.Spec
+	if dep, _, err = r.constructDeploymentForCache(isvc, m, cache, nil, nil, 1, "", "", plan); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	pod = dep.Spec.Template.Spec
 	singleMountAt(t, pod.Containers[0].VolumeMounts, runtimeCacheMountPath)
 
 	// A claim that cannot be read is not a decline: a transient read error must

@@ -394,7 +394,7 @@ spec:
       expr: |
         sum by (namespace, pod, container) (
           rate(kube_pod_container_status_restarts_total{
-            container=~"llama-server|sglang|vllm|tgi|personaplex|inference-server"
+            container=~"llama-server|sglang|vllm|tgi|personaplex|inference-server|radiance"
           }[5m])
         )
 
