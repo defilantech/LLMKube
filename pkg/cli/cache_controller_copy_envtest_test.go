@@ -121,6 +121,80 @@ func TestCacheClearOrphanedKeepsTheControllerCopy(t *testing.T) {
 	}
 }
 
+// The same through the prompt: a local-source Model created while the prompt
+// is open keeps its copy, though the command had read the Models before it
+// asked.
+func TestCacheClearOrphanedKeepsACopyMadeDuringThePrompt(t *testing.T) {
+	cfg := cacheListEnvtest(t)
+	pointKubeconfigAt(t, cfg)
+	ns := "copy-prompt-operator"
+	key := seedOperatorNamespace(t, cfg, ns, "copy-prompt-team", "/models/local-src/prompt.gguf")
+	const late = "/models/local-src/prompt-late.gguf"
+	lateKey := cachekey.Compute(late)
+
+	prompts := 0
+	answerPrompt(t, &prompts, func() bool {
+		model := &inferencev1alpha1.Model{
+			ObjectMeta: metav1.ObjectMeta{Name: "late", Namespace: "copy-prompt-team"},
+			Spec:       inferencev1alpha1.ModelSpec{Source: late},
+		}
+		if err := copyEnvClient(t, cfg).Create(context.Background(), model); err != nil {
+			t.Fatalf("create the Model during the prompt: %v", err)
+		}
+		return true
+	})
+	var removals []string
+	fakePurgeExec(t, func(command []string) (string, error) {
+		if len(command) < 3 || command[1] != "-c" {
+			return "", nil
+		}
+		if strings.Contains(command[2], "ls -1 /models") {
+			return key + "\n" + lateKey + "\n" + copyStale + "\n", nil
+		}
+		removals = append(removals, command[2])
+		return "", nil
+	}, &[][]string{})
+
+	var err error
+	captureStdout(t, func() {
+		err = runCacheClear(&cacheClearOptions{namespace: ns, orphaned: true})
+	})
+	if err != nil {
+		t.Fatalf("runCacheClear: %v", err)
+	}
+	removed := strings.Join(removals, "\n")
+	if prompts != 1 || !strings.Contains(removed, "'/models/"+copyStale+"'") {
+		t.Errorf("prompts = %d, removed %q; want one prompt and the entry no Model uses removed", prompts, removed)
+	}
+	if strings.Contains(removed, key) || strings.Contains(removed, lateKey) {
+		t.Errorf("a copy in use was removed (%s before the prompt, %s during it): %q", key, lateKey, removed)
+	}
+}
+
+// A no at the prompt: nothing is run on the claim.
+func TestCacheClearOrphanedDoesNothingOnANo(t *testing.T) {
+	cfg := cacheListEnvtest(t)
+	pointKubeconfigAt(t, cfg)
+	ns := "copy-no-operator"
+	seedOperatorNamespace(t, cfg, ns, "copy-no-team", "/models/local-src/no.gguf")
+
+	prompts := 0
+	answerPrompt(t, &prompts, func() bool { return false })
+	var commands [][]string
+	fakePurgeExec(t, func([]string) (string, error) { return copyStale + "\n", nil }, &commands)
+
+	var err error
+	out := captureStdout(t, func() {
+		err = runCacheClear(&cacheClearOptions{namespace: ns, orphaned: true})
+	})
+	if err != nil || prompts != 1 || !strings.Contains(out, "Cancelled.") {
+		t.Errorf("err = %v, prompts = %d, output %q; want one prompt and a cancel", err, prompts, out)
+	}
+	if len(commands) != 0 {
+		t.Errorf("commands were run on the claim after a no: %v", commands)
+	}
+}
+
 // `cache list` in the operator's namespace shows the controller's copy as
 // active with the Model it is for, and `--orphaned` leaves it out.
 func TestCacheListShowsTheControllerCopyAsActive(t *testing.T) {
@@ -163,6 +237,55 @@ func TestCacheListShowsTheControllerCopyAsActive(t *testing.T) {
 	}
 	if strings.Contains(out, key) || !strings.Contains(out, copyStale) {
 		t.Errorf("--orphaned lists the controller's copy or misses the real orphan:\n%s", out)
+	}
+}
+
+// A Model of the operator's namespace and a Model of another namespace on the
+// same source share one copy. `cache list` names both on its line: it is
+// what a user reads before `cache clear --model`.
+func TestCacheListNamesEveryModelOfASharedCopy(t *testing.T) {
+	cfg := cacheListEnvtest(t)
+	pointKubeconfigAt(t, cfg)
+	ns := "copy-shared-operator"
+	const source = "/models/local-src/shared.gguf"
+	key := seedOperatorNamespace(t, cfg, ns, "copy-shared-team", source)
+
+	ctx := context.Background()
+	c := copyEnvClient(t, cfg)
+	own := &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "own-with-a-long-model-name", Namespace: ns},
+		Spec:       inferencev1alpha1.ModelSpec{Source: source},
+	}
+	if err := c.Create(ctx, own); err != nil {
+		t.Fatalf("create model: %v", err)
+	}
+	own.Status.CacheKey = key
+	if err := c.Status().Update(ctx, own); err != nil {
+		t.Fatalf("set the cache key: %v", err)
+	}
+
+	fakePurgeExec(t, func(command []string) (string, error) {
+		if len(command) == 3 && strings.Contains(command[2], "du -sb") {
+			return "1024\t/models/" + key + "/\n", nil
+		}
+		return "", nil
+	}, &[][]string{})
+
+	var err error
+	out := captureStdout(t, func() { err = runCacheList(ns, false, false) })
+	if err != nil {
+		t.Fatalf("runCacheList: %v", err)
+	}
+	var line string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, key) {
+			line = l
+		}
+	}
+	// Longer than the cut of the MODELS cell, and shown in full.
+	const want = "own-with-a-long-model-name, copy-shared-team/local"
+	if !strings.Contains(line, want) || strings.Contains(line, ns+"/own") {
+		t.Errorf("the shared copy is listed as %q, want its Models as %q\n%s", line, want, out)
 	}
 }
 

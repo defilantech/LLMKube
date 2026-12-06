@@ -86,8 +86,8 @@ func copyModel(namespace, name, source string) *inferencev1alpha1.Model {
 
 // copyClient is a fake client that counts the lists of Models in every
 // namespace, returns them last first, fails them with modelsDenied when it is
-// set, and fails a list
-// of Deployments with deploymentsDenied when that is set.
+// set, and fails a list of Deployments with deploymentsDenied when that is
+// set.
 func copyClient(modelsDenied, deploymentsDenied error, clusterLists *int, objs ...client.Object) client.Client {
 	scheme := newCLIScheme()
 	_ = appsv1.AddToScheme(scheme)
@@ -250,17 +250,219 @@ func TestOrphanActiveKeysAsksNothingWithoutACacheClaim(t *testing.T) {
 }
 
 // In a listing the controller's copy shows as active with the Models it is
-// for; an entry the namespace's own Models already account for is not
-// replaced.
+// for. An entry the namespace's own Models already account for keeps their
+// names, is not replaced, and gains the Models of other namespaces that
+// share its source: a user who reads the listing before `cache clear
+// --model own` sees whose copy that removes. A Model of the namespace is
+// named without the prefix, as the entry's own are.
 func TestAddControllerCopies(t *testing.T) {
 	key, own := cachekey.Compute(copyLocal), cachekey.Compute("/models/local-src/own.gguf")
-	entries := map[string]*CacheEntry{own: {CacheKey: own, ModelNames: []string{"own"}, Status: statusActive}}
+	seeded := &CacheEntry{CacheKey: own, ModelNames: []string{"own"}, Status: statusActive, SizeHuman: "1 GiB"}
+	entries := map[string]*CacheEntry{own: seeded}
 	copies := map[string]*CacheEntry{
 		key: {CacheKey: key, ModelNames: []string{"team-a/local"}, Status: statusActive},
-		own: {CacheKey: own, ModelNames: []string{copyOperatorNS + "/own"}, Status: statusActive},
+		own: {CacheKey: own, Status: statusActive, ModelNames: []string{
+			// "own" is the entry's own Model; "unseeded" is a Model of the
+			// namespace the entry does not name; the last two are elsewhere, one
+			// of them with the name of the entry's own Model.
+			copyOperatorNS + "/own", copyOperatorNS + "/unseeded", "team-a/own", "team-b/shared",
+		}},
 	}
-	addControllerCopies(entries, copies)
-	if len(entries) != 2 || entries[key] != copies[key] || !reflect.DeepEqual(entries[own].ModelNames, []string{"own"}) {
-		t.Errorf("entries = %+v, want the copy added and the namespace's own entry kept", entries)
+	addControllerCopies(entries, copies, copyOperatorNS)
+	if len(entries) != 2 || entries[key] != copies[key] {
+		t.Errorf("entries = %+v, want the copy of another namespace's Model added", entries)
+	}
+	want := []string{"own", "unseeded", "team-a/own", "team-b/shared"}
+	if entries[own] != seeded || seeded.SizeHuman != "1 GiB" || !reflect.DeepEqual(seeded.ModelNames, want) {
+		t.Errorf("the namespace's own entry = %+v, want it kept and naming %v", entries[own], want)
+	}
+}
+
+// answerPrompt replaces the confirmation prompt for the test: it counts the
+// prompts and answers with what during returns.
+func answerPrompt(t *testing.T, prompts *int, during func() bool) {
+	t.Helper()
+	orig := confirm
+	t.Cleanup(func() { confirm = orig })
+	confirm = func(string) bool {
+		*prompts++
+		return during()
+	}
+}
+
+// The prompt stays open for as long as the user reads it. A local-source
+// Model created meanwhile has a copy on the claim, so the keys to keep are
+// the ones read after the answer, not the ones the prompt was shown on.
+func TestConfirmedOrphanActiveKeysReadsAgainAfterThePrompt(t *testing.T) {
+	ctx := context.Background()
+	const late = "/models/local-src/late.gguf"
+	lists, prompts := 0, 0
+	c := copyClient(nil, nil, &lists,
+		copyCacheClaim(copyOperatorNS),
+		copyController(copyOperatorNS, modelCachePVCName),
+		copyModel("team-a", "local", copyLocal),
+	)
+	answerPrompt(t, &prompts, func() bool {
+		if lists != 1 {
+			t.Errorf("the Models of every namespace were listed %d times before the prompt, want 1", lists)
+		}
+		if err := c.Create(ctx, copyModel("team-b", "late", late)); err != nil {
+			t.Fatalf("create the Model during the prompt: %v", err)
+		}
+		return true
+	})
+
+	active, confirmed, err := confirmedOrphanActiveKeys(ctx, c, copyOperatorNS, false)
+	if err != nil || !confirmed {
+		t.Fatalf("confirmed = %v, err = %v; want a yes", confirmed, err)
+	}
+	want := map[string]bool{cachekey.Compute(copyLocal): true, cachekey.Compute(late): true}
+	if !reflect.DeepEqual(active, want) {
+		t.Errorf("active = %v, want %v: the copy of the Model created during the prompt is kept", active, want)
+	}
+	if prompts != 1 || lists != 2 {
+		t.Errorf("prompts = %d, cluster-wide lists = %d; want 1 and 2", prompts, lists)
+	}
+}
+
+// What the prompt does not change: no prompt and one read with force, no
+// keys after a no, and no prompt at all when the first read is refused.
+func TestConfirmedOrphanActiveKeysWithoutASecondRead(t *testing.T) {
+	ctx := context.Background()
+	objs := []client.Object{
+		copyCacheClaim(copyOperatorNS),
+		copyController(copyOperatorNS, modelCachePVCName),
+		copyModel("team-a", "local", copyLocal),
+	}
+	want := map[string]bool{cachekey.Compute(copyLocal): true}
+
+	lists, prompts := 0, 0
+	answerPrompt(t, &prompts, func() bool { return false })
+	active, confirmed, err := confirmedOrphanActiveKeys(ctx, copyClient(nil, nil, &lists, objs...), copyOperatorNS, true)
+	if err != nil || !confirmed || !reflect.DeepEqual(active, want) || prompts != 0 || lists != 1 {
+		t.Errorf("force: active = %v, confirmed = %v, err = %v, prompts = %d, lists = %d; want %v, no prompt, one read",
+			active, confirmed, err, prompts, lists, want)
+	}
+
+	lists, prompts = 0, 0
+	active, confirmed, err = confirmedOrphanActiveKeys(ctx, copyClient(nil, nil, &lists, objs...), copyOperatorNS, false)
+	if err != nil || confirmed || active != nil || prompts != 1 || lists != 1 {
+		t.Errorf("a no: active = %v, confirmed = %v, err = %v, prompts = %d, lists = %d; want no keys, one prompt, one read",
+			active, confirmed, err, prompts, lists)
+	}
+
+	lists, prompts = 0, 0
+	denied := copyClient(errors.New("models is forbidden"), nil, &lists, objs...)
+	active, confirmed, err = confirmedOrphanActiveKeys(ctx, denied, copyOperatorNS, false)
+	if err == nil || confirmed || active != nil || prompts != 0 || lists != 1 {
+		t.Errorf("refused: active = %v, confirmed = %v, err = %v, prompts = %d, lists = %d; want an error and no prompt",
+			active, confirmed, err, prompts, lists)
+	}
+}
+
+// What was in use before the prompt is still kept after it, whatever the
+// second read says: a Model deleted while the prompt is open, and an
+// operator whose Deployment is gone at the second read (a reinstall, a
+// replace), cost no copy in this run.
+func TestConfirmedOrphanActiveKeysKeepsWhatEitherReadSaw(t *testing.T) {
+	ctx := context.Background()
+	const late = "/models/local-src/late.gguf"
+	for name, during := range map[string]func(t *testing.T, c client.Client){
+		"a Model deleted during the prompt": func(t *testing.T, c client.Client) {
+			if err := c.Delete(ctx, copyModel("team-a", "local", copyLocal)); err != nil {
+				t.Fatalf("delete the Model: %v", err)
+			}
+		},
+		"the operator's Deployment gone at the second read": func(t *testing.T, c client.Client) {
+			if err := c.Delete(ctx, copyController(copyOperatorNS, modelCachePVCName)); err != nil {
+				t.Fatalf("delete the Deployment: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lists, prompts := 0, 0
+			c := copyClient(nil, nil, &lists,
+				copyCacheClaim(copyOperatorNS),
+				copyController(copyOperatorNS, modelCachePVCName),
+				copyModel("team-a", "local", copyLocal),
+				copyModel("team-b", "late", late),
+			)
+			answerPrompt(t, &prompts, func() bool {
+				during(t, c)
+				return true
+			})
+			active, confirmed, err := confirmedOrphanActiveKeys(ctx, c, copyOperatorNS, false)
+			if err != nil || !confirmed || prompts != 1 {
+				t.Fatalf("confirmed = %v, err = %v, prompts = %d; want a yes after one prompt", confirmed, err, prompts)
+			}
+			want := map[string]bool{cachekey.Compute(copyLocal): true, cachekey.Compute(late): true}
+			if !reflect.DeepEqual(active, want) {
+				t.Errorf("active = %v, want %v: what the first read saw in use is kept", active, want)
+			}
+		})
+	}
+}
+
+// The MODELS cell is cut at 40 characters, but never where a namespace's
+// listing names Models of other namespaces: a cut there hides whose copy a
+// `cache clear --model` takes.
+func TestModelsColumn(t *testing.T) {
+	local := []string{"qwen-coder-32b-q4", "qwen-coder-32b-q8", "qwen-coder-32b-f16"}
+	shared := []string{"qwen-coder-32b-q4", "qwen-coder-32b-q8", "team-ml/qwen"}
+	every := []string{"llmkube-system/qwen-coder-32b-q4", "team-ml/qwen-coder"}
+	for _, tc := range []struct {
+		name          string
+		names         []string
+		allNamespaces bool
+		want          string
+	}{
+		{"short", []string{"own", "team-a/local"}, false, "own, team-a/local"},
+		{"long, the namespace's own Models only", local, false, "qwen-coder-32b-q4, qwen-coder-32b-q8,..."},
+		{"long, with a Model of another namespace", shared, false, "qwen-coder-32b-q4, qwen-coder-32b-q8, team-ml/qwen"},
+		{"long, in the listing of all namespaces", every, true, "llmkube-system/qwen-coder-32b-q4, tea..."},
+	} {
+		if got := modelsColumn(tc.names, tc.allNamespaces); got != tc.want {
+			t.Errorf("%s: modelsColumn = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A user who loses the right to list the Models of every namespace while the
+// prompt is open cannot tell the copies from orphans any more: the yes is
+// not acted on with the keys read before it.
+func TestConfirmedOrphanActiveKeysRefusesWhenTheSecondReadFails(t *testing.T) {
+	ctx := context.Background()
+	var denied error
+	scheme := newCLIScheme()
+	_ = appsv1.AddToScheme(scheme)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		copyCacheClaim(copyOperatorNS),
+		copyController(copyOperatorNS, modelCachePVCName),
+		copyModel("team-a", "local", copyLocal),
+	).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lo := &client.ListOptions{}
+			lo.ApplyOptions(opts)
+			if _, ok := list.(*inferencev1alpha1.ModelList); ok && lo.Namespace == "" && denied != nil {
+				return denied
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	prompts := 0
+	answerPrompt(t, &prompts, func() bool {
+		denied = errors.New("models is forbidden")
+		return true
+	})
+
+	active, confirmed, err := confirmedOrphanActiveKeys(ctx, c, copyOperatorNS, false)
+	if err == nil || confirmed || active != nil || prompts != 1 {
+		t.Fatalf("active = %v, confirmed = %v, err = %v, prompts = %d; want a refusal after the one prompt",
+			active, confirmed, err, prompts)
+	}
+	for _, want := range []string{"refusing to clear orphaned entries", "models is forbidden"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
 	}
 }

@@ -117,7 +117,9 @@ warning.
 
 In the namespace the operator runs in, the controller's copies of the
 local-source Models of every namespace are listed as active, with those Models
-as namespace/name.`,
+as namespace/name. Where a Model of that namespace shares a copy with Models
+of other namespaces, the line names it first and the others as namespace/name,
+in full: clearing the entry takes the copy from all of them.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withCacheImage(image, func() error {
 				return runCacheList(namespace, allNamespaces, orphanedOnly)
@@ -262,7 +264,7 @@ func runCacheList(namespace string, allNamespaces bool, orphanedOnly bool) error
 			fmt.Fprintf(os.Stderr, "warning: %v\n"+
 				"warning: an entry shown as orphaned may be the controller's copy of a local-source Model\n", err)
 		}
-		addControllerCopies(cacheEntries, copies)
+		addControllerCopies(cacheEntries, copies, namespace)
 		pvcEntries, err := inspectPVCCache(ctx, cfg, k8sClient, namespace)
 		if err != nil {
 			return fmt.Errorf("cannot read the model cache: %w", err)
@@ -317,10 +319,7 @@ func runCacheList(namespace string, allNamespaces bool, orphanedOnly bool) error
 	var activeCount, orphanedCount int
 	var totalBytes int64
 	for _, entry := range cacheEntries {
-		models := strings.Join(entry.ModelNames, ", ")
-		if len(models) > 40 {
-			models = models[:37] + "..."
-		}
+		models := modelsColumn(entry.ModelNames, allNamespaces)
 
 		source := entry.Source
 		if len(source) > 50 {
@@ -399,8 +398,9 @@ func seedCacheEntries(models []inferencev1alpha1.Model, allNamespaces bool, entr
 	}
 }
 
-// confirm prints prompt and reads a yes/no answer from stdin.
-func confirm(prompt string) bool {
+// confirm prints prompt and reads a yes/no answer from stdin. It is a
+// variable so that a test can answer, and act while the prompt is open.
+var confirm = func(prompt string) bool {
 	fmt.Printf("%s [y/N] ", prompt)
 	var response string
 	_, _ = fmt.Scanln(&response)
@@ -450,17 +450,14 @@ func runCacheClear(opts *cacheClearOptions) error {
 			}
 		}
 	case opts.orphaned:
-		// Before the prompt: a command that cannot tell what is in use asks
-		// nothing and removes nothing.
-		active, err = orphanActiveKeys(ctx, k8sClient, opts.namespace)
+		var confirmed bool
+		active, confirmed, err = confirmedOrphanActiveKeys(ctx, k8sClient, opts.namespace, opts.force)
 		if err != nil {
 			return err
 		}
-		if !opts.force {
-			if !confirm("This will remove every cache entry that no Model references.") {
-				fmt.Println("Cancelled.")
-				return nil
-			}
+		if !confirmed {
+			fmt.Println("Cancelled.")
+			return nil
 		}
 	default:
 		if !opts.force {

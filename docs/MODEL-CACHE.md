@@ -1130,7 +1130,8 @@ claim: a `ReadWriteMany` or `ReadOnlyMany` claim is never pinned.
 `<isvc>-model-cache`. In the operator's namespace `--orphaned` keeps the
 controller's copies of the local-source Models of every namespace: it lists
 the namespace's Deployments and, where the operator mounts a cache claim, the
-Models of all namespaces, and clears nothing when it may not. `cache clear --model` and `delete --purge-cache` target
+Models of all namespaces, and clears nothing when it may not.
+`cache clear --model` and `delete --purge-cache` target
 only the claims that can hold that model's files: the
 `spec.modelCache.claimName` of the InferenceServices that serve the model, the
 `<isvc>-model-cache` of those services in `perService` mode, and the shared

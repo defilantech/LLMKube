@@ -19,7 +19,9 @@ package cli
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -146,13 +148,75 @@ func orphanActiveKeys(ctx context.Context, k8sClient client.Client, namespace st
 	return active, nil
 }
 
-// addControllerCopies marks the controller's copies as active in a namespace's
-// listing: an entry no Model of the namespace references is added with the
-// Models of the other namespaces that it is the copy for.
-func addControllerCopies(entries, copies map[string]*CacheEntry) {
-	for key, entry := range copies {
-		if _, ok := entries[key]; !ok {
-			entries[key] = entry
+// confirmedOrphanActiveKeys is orphanActiveKeys for `cache clear --orphaned`,
+// asked on both sides of the confirmation prompt. The first answer is the
+// gate: a command that cannot tell what is in use asks nothing and removes
+// nothing. The prompt then stays open for as long as the user reads it, and
+// a local-source Model created meanwhile has a copy the first answer does not
+// know, so the keys are read again once the user has said yes. What was in
+// use at either read is kept: an entry is removed only when it was an orphan
+// both before and after the prompt. So neither a Model created meanwhile nor
+// an operator Deployment that is being replaced at the second read costs a
+// copy, and the entry of a Model deleted meanwhile stays until the next run.
+// confirmed is false when the user declined. With force there is no prompt
+// and one read.
+func confirmedOrphanActiveKeys(
+	ctx context.Context, k8sClient client.Client, namespace string, force bool,
+) (active map[string]bool, confirmed bool, err error) {
+	active, err = orphanActiveKeys(ctx, k8sClient, namespace)
+	if err != nil {
+		return nil, false, err
+	}
+	if force {
+		return active, true, nil
+	}
+	if !confirm("This will remove every cache entry that no Model references.") {
+		return nil, false, nil
+	}
+	again, err := orphanActiveKeys(ctx, k8sClient, namespace)
+	if err != nil {
+		return nil, false, err
+	}
+	for key := range again {
+		active[key] = true
+	}
+	return active, true, nil
+}
+
+// modelsColumn is the MODELS cell of a `cache list` line. A long list is cut
+// short, except where one namespace's listing names Models of other
+// namespaces: those are the Models the controller's copy is for, and the line
+// is where a user learns whose copy `cache clear --model` would take.
+func modelsColumn(names []string, allNamespaces bool) string {
+	models := strings.Join(names, ", ")
+	if len(models) <= 40 || (!allNamespaces && strings.Contains(models, "/")) {
+		return models
+	}
+	return models[:37] + "..."
+}
+
+// addControllerCopies marks the controller's copies as active in the listing
+// of namespace. An entry no Model of the namespace references is added with
+// the Models it is the copy for, as "namespace/name". An entry the
+// namespace's own Models already account for keeps their names and gains the
+// Models of other namespaces that share its source: the listing is what a
+// user reads before `cache clear --model`, which takes the copy from all of
+// them. On such a line a Model of namespace is named as the namespace's own
+// Models are, without the prefix, and not twice.
+func addControllerCopies(entries, copies map[string]*CacheEntry, namespace string) {
+	for key, held := range copies {
+		entry, ok := entries[key]
+		if !ok {
+			entries[key] = held
+			continue
+		}
+		for _, name := range held.ModelNames {
+			if local, here := strings.CutPrefix(name, namespace+"/"); here {
+				name = local
+			}
+			if !slices.Contains(entry.ModelNames, name) {
+				entry.ModelNames = append(entry.ModelNames, name)
+			}
 		}
 	}
 }

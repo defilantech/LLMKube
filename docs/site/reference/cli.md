@@ -286,7 +286,9 @@ warning.
 
 In the namespace the operator runs in, the controller's copies of the
 local-source Models of every namespace are listed as active, with those Models
-as namespace/name.
+as namespace/name. Where a Model of that namespace shares a copy with Models
+of other namespaces, the line names it first and the others as namespace/name,
+in full: clearing the entry takes the copy from all of them.
 ```
 
 **Usage**
