@@ -89,14 +89,38 @@ spec:
       enabled: true
 ```
 
+A runtime with no built-in list of cache variables opts in with `mountPath`:
+the operator mounts and creates the per-service directory there, and you point
+the image at it with `spec.env` or the image's own configuration. A `generic`
+service needs `stageModel: true` beside it: without staging the pod mounts no
+cache claim. `mountPath`
+defaults to `/runtime-cache`; built-in runtimes may set it too, and their
+variables then name paths under it.
+
+```yaml
+spec:
+  runtime: generic
+  stageModel: true
+  env:
+    - name: HOME
+      value: /state
+  modelCache:
+    runtimeCache:
+      enabled: true
+      mountPath: /state
+```
+
 Where the runtime cache is applied, the pod mounts
 `_runtime-cache/<namespace>/<name>` from the cache claim, read-write, at
-`/runtime-cache`, beside the read-only `/models` mount. The directory is per
+`/runtime-cache` (or at `mountPath`), beside the read-only `/models` mount. The directory is per
 InferenceService and is never shared: these caches hold compiled objects the
 runtime loads, so two services must never write to one. It counts against the
 claim's size alongside the weights, and the operator never deletes it.
 
-The caches are relocated with the runtime's own environment variables:
+The caches are relocated with the runtime's own environment variables. With a
+`mountPath`, every path below is relative to it instead of to
+`/runtime-cache`; a runtime that opted in with `mountPath` gets no variables
+at all, only the mount:
 
 | Runtime | Variable | Cache under `/runtime-cache` |
 | --- | --- | --- |
@@ -128,13 +152,15 @@ Three overrides, in the order they win:
   `/root/.cache/flashinfer`, `/root/.cache/sglang`): that one cache is left
   alone and the others are still relocated. A mount above one of them, such as
   an emptyDir at `/tmp` or at `/root/.cache`, does not take the cache over;
-- a volume in `spec.extraVolumeMounts` at `/runtime-cache`: the operator adds
+- a volume in `spec.extraVolumeMounts` at `/runtime-cache` (or at your
+  `mountPath`): the operator adds
   nothing, no mount, no variables and no init container.
 
-The field applies to vLLM and SGLang only, and only where the pod mounts a
+The field applies to vLLM and SGLang, and to any other runtime that opts in
+with a `mountPath`, and only where the pod mounts a
 writable cache claim. Everywhere else it is reported as ignored with a
 `RuntimeCacheUnsupported` warning event: a runtime with no persistent compile
-cache (llama.cpp and TGI need none), a Metal Model (no serving container to
+cache and no `mountPath` (llama.cpp and TGI need none), a Metal Model (no serving container to
 keep a cache from), a pre-staged `pvc://` or `oci://` source,
 `spec.skipModelInit`, caching disabled on the operator, or `persistence:
 Ephemeral`. With `--model-cache-prep=never` the operator declines it with
