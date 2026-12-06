@@ -78,6 +78,14 @@ jobs:
         # make docs-reference leaves llmkube.com describing the old behavior.
         run: make check-docs-reference
 
+      - name: Check third-party license tree
+        # The release generates third_party_licenses/ in goreleaser's before
+        # hook; a dependency go-licenses cannot classify or load would
+        # otherwise merge green and block the next release (#2569). No paths
+        # filter: every go.mod change is a signal, and merge_group ignores
+        # paths filters anyway.
+        run: make check-third-party-licenses
+
       - name: Check new Go file copyright headers
         # A new file copies its header from a neighbor, so a stale year spreads
         # unless each added file is checked (#2298). The base SHA is the PR's
