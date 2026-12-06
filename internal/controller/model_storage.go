@@ -2633,6 +2633,27 @@ func ensureSharedModelCachePVC(ctx context.Context, c client.Client, namespace, 
 	return nil
 }
 
+// checkUserCacheClaim verifies a user-owned cache claim (field names where it
+// was set) exists. A missing one is an error plus a ModelCachePVCNotFound event,
+// so the service fails with a reason instead of a pod stuck Pending.
+func (r *InferenceServiceReconciler) checkUserCacheClaim(ctx context.Context, isvc *inferencev1alpha1.InferenceService, claim, field string) error {
+	err := r.Get(ctx, types.NamespacedName{Name: claim, Namespace: isvc.Namespace}, &corev1.PersistentVolumeClaim{})
+	if err == nil {
+		return nil
+	}
+	if apierrors.IsNotFound(err) {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCachePVCNotFound", "Reconcile",
+				"%s %q does not exist in namespace %q; create the PVC or remove the field",
+				field, claim, isvc.Namespace)
+		}
+		return fmt.Errorf(
+			"model cache PVC %q (%s) not found in namespace %q: the claim is user-owned and must be created before use",
+			claim, field, isvc.Namespace)
+	}
+	return fmt.Errorf("failed to check user model cache PVC %q: %w", claim, err)
+}
+
 func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache) error {
 	log := logf.FromContext(ctx)
 
@@ -2642,22 +2663,7 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 	// an error (-> Degraded condition + event) rather than silently falling
 	// back to the shared cache.
 	if claim := cache.claimName(); claim != "" {
-		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, types.NamespacedName{Name: claim, Namespace: isvc.Namespace}, pvc)
-		if err == nil {
-			return nil
-		}
-		if apierrors.IsNotFound(err) {
-			if r.Recorder != nil {
-				r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCachePVCNotFound", "Reconcile",
-					"spec.modelCache.claimName %q does not exist in namespace %q; create the PVC or remove the field",
-					claim, isvc.Namespace)
-			}
-			return fmt.Errorf(
-				"model cache PVC %q (spec.modelCache.claimName) not found in namespace %q: the claim is user-owned and must be created before use",
-				claim, isvc.Namespace)
-		}
-		return fmt.Errorf("failed to check user model cache PVC %q: %w", claim, err)
+		return r.checkUserCacheClaim(ctx, isvc, claim, "spec.modelCache.claimName")
 	}
 
 	shared := resolveCacheMode(r.ModelCacheMode) == ModelCacheModeShared

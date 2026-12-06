@@ -704,3 +704,41 @@ func TestRadianceAdditionalModelProvisionsTheCacheClaim(t *testing.T) {
 		t.Errorf("the pod mounts %d model cache claims, want 1", claims)
 	}
 }
+
+// An additional Model that names its own cache claim needs that claim to exist,
+// like the primary's: the service fails with the claim named instead of the pod
+// sitting Pending on a volume nobody created.
+func TestRadianceAdditionalModelWithAMissingClaimFailsTheService(t *testing.T) {
+	f := newRadianceFixture(t, "radiance-noclaim", nil)
+	claim := "radiance-noclaim-extra-claim"
+	extra := readyRadianceModel(t, f.c, "radiance-noclaim-extra", func(m *inferencev1alpha1.Model) {
+		m.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{ClaimName: claim}
+	})
+	f.update(t, func(isvc *inferencev1alpha1.InferenceService) {
+		isvc.Spec.RadianceConfig.AdditionalModels = []inferencev1alpha1.RadianceModel{{Name: "extra", ModelRef: extra.Name}}
+	})
+	f.reconcile(t)
+
+	if err := f.c.Get(f.ctx, f.key, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Deployment exists while the additional Model's claim is missing (get err = %v)", err)
+	}
+	isvc := f.isvc(t)
+	cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionDegraded)
+	if isvc.Status.Phase != PhaseFailed || cond == nil || !strings.Contains(cond.Message, claim) {
+		t.Errorf("phase = %q, Degraded = %+v; want Failed naming claim %s", isvc.Status.Phase, cond, claim)
+	}
+
+	if err := f.c.Create(f.ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claim, Namespace: f.key.Namespace},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("1Gi"),
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("create claim: %v", err)
+	}
+	f.reconcile(t)
+	f.deployment(t)
+}

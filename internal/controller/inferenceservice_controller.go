@@ -592,8 +592,9 @@ func (r *InferenceServiceReconciler) resolveExtraModels(ctx context.Context, isv
 // rather than serve without it. So does a Model staged from its own prefetch
 // whose entry is not Succeeded and current (prefetchEntryCurrent): its pod
 // mounts the claim with no downloader, so rolling it before the files land
-// would only fail the pod's verify step. A non-nil result stops the pass with
-// it (and err).
+// would only fail the pod's verify step. A Model naming a cache claim that
+// does not exist fails the service, as spec.modelCache.claimName does
+// (checkUserCacheClaim). A non-nil result stops the pass with it (and err).
 func (r *InferenceServiceReconciler) getRadianceAdditionalModels(ctx context.Context, isvc *inferencev1alpha1.InferenceService) ([]*inferencev1alpha1.Model, *ctrl.Result, error) {
 	if isvc.Spec.RadianceConfig == nil {
 		return nil, nil, nil
@@ -604,6 +605,15 @@ func (r *InferenceServiceReconciler) getRadianceAdditionalModels(ctx context.Con
 		m, result, err := r.getRequiredModel(ctx, isvc, "Additional", am.ModelRef, field)
 		if m == nil {
 			return nil, cmp.Or(result, &ctrl.Result{}), err
+		}
+		// Before the prefetch wait: a claim nobody created would hold that wait
+		// forever. A pvc:// or oci:// Model mounts no cache, so its claim is moot.
+		if own := resolveEffectiveModelCache(nil, m); own.claimName() != "" && modelNeedsCachePVC(m, own, r.ModelCachePath) {
+			if err := r.checkUserCacheClaim(ctx, isvc, own.claimName(), fmt.Sprintf("Model %q spec.modelCache.claimName", m.Name)); err != nil {
+				res, uerr := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, false, 0, isvc.Status.Replicas, 0, "",
+					fmt.Sprintf("Failed to ensure model cache PVC: %v", err), nil)
+				return nil, &res, uerr
+			}
 		}
 		if claim := ownPrefetchClaim(m); claim != "" && !prefetchEntryCurrent(m, findPrefetchStatus(m, claim)) {
 			logf.FromContext(ctx).Info("Additional Model's prefetch has not landed yet", "model", m.Name, "claim", claim)
