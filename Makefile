@@ -388,28 +388,47 @@ install-cli: build-cli ## Install llmkube CLI to /usr/local/bin (requires sudo).
 # Generated at build time and never committed: the tree goes stale with every
 # dependency bump. .goreleaser.yaml ships it in each archive and image (#2564).
 THIRD_PARTY_LICENSES_DIR ?= third_party_licenses
-# The four binaries .goreleaser.yaml builds; one tree covers their union.
-THIRD_PARTY_LICENSES_PKGS ?= ./cmd ./cmd/cli ./cmd/metal-agent ./cmd/router-proxy
-# The windows cli links a module the linux and darwin builds do not (cobra's
-# mousetrap), so every shipped GOOS gets a pass and the trees are merged.
-THIRD_PARTY_LICENSES_GOOS ?= linux darwin windows
+# One pass per GOOS/GOARCH pair .goreleaser.yaml ships, loading only the mains
+# it builds for that pair with CGO_ENABLED=0, so an import limited to one OS
+# never fails another OS's pass. The trees are merged: the windows cli links a
+# module the other builds do not (cobra's mousetrap). The lists are checked
+# against .goreleaser.yaml in both directions by
+# TestThirdPartyLicensesCoverEveryShippedBuild (#2569).
+THIRD_PARTY_LICENSES_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+THIRD_PARTY_LICENSES_PKGS_linux_amd64 ?= ./cmd ./cmd/cli ./cmd/metal-agent ./cmd/router-proxy
+THIRD_PARTY_LICENSES_PKGS_linux_arm64 ?= ./cmd ./cmd/cli ./cmd/metal-agent ./cmd/router-proxy
+THIRD_PARTY_LICENSES_PKGS_darwin_amd64 ?= ./cmd/cli ./cmd/metal-agent
+THIRD_PARTY_LICENSES_PKGS_darwin_arm64 ?= ./cmd/cli ./cmd/metal-agent
+THIRD_PARTY_LICENSES_PKGS_windows_amd64 ?= ./cmd/cli
 
+# Staged outside the repo, so a killed run leaves nothing that dirties the
+# tree goreleaser checks. The ignore ends in a slash because go-licenses
+# matches it as a prefix: without it, a dependency whose path starts with this
+# module's would be dropped silently. Every binary statically links the Go
+# runtime and standard library, which go-licenses skips, so Go's own license
+# comes from the toolchain that builds the release.
 .PHONY: third-party-licenses
 third-party-licenses: go-licenses ## Generate the third-party license tree the release archives and images ship.
-	@staging="$(THIRD_PARTY_LICENSES_DIR).tmp"; rm -rf "$$staging"; \
-		trap 'rm -rf "$$staging" $(THIRD_PARTY_LICENSES_DIR).tmp.*' EXIT; \
-		for os in $(THIRD_PARTY_LICENSES_GOOS); do \
-			out="$(THIRD_PARTY_LICENSES_DIR).tmp.$$os"; \
-			rm -rf "$$out"; \
-			echo "Collecting third-party licenses (GOOS=$$os)"; \
-			GOOS=$$os $(GO_LICENSES) save $(THIRD_PARTY_LICENSES_PKGS) \
-				--save_path "$$out" --ignore $$(go list -m) || exit 1; \
-			mkdir -p "$$staging"; \
-			cp -Rf "$$out/." "$$staging/" || exit 1; \
-		done; \
+	@staging="$$(mktemp -d)"; trap 'rm -rf "$$staging"' EXIT; \
+		ignore="$$(GOWORK=off go list -m)/"; \
+		pass() { \
+			echo "Collecting third-party licenses ($$1/$$2)"; \
+			GOOS=$$1 GOARCH=$$2 CGO_ENABLED=0 $(GO_LICENSES) save $$3 \
+				--save_path "$$staging/$$1_$$2" --ignore "$$ignore" || return 1; \
+			mkdir -p "$$staging/tree"; \
+			cp -Rf "$$staging/$$1_$$2/." "$$staging/tree/"; \
+		}; \
+		$(foreach p,$(THIRD_PARTY_LICENSES_PLATFORMS),pass $(subst /, ,$(p)) "$(THIRD_PARTY_LICENSES_PKGS_$(subst /,_,$(p)))" || exit 1;) \
+		mkdir -p "$$staging/tree/go"; \
+		cp "$$(go env GOROOT)/LICENSE" "$$staging/tree/go/LICENSE" || exit 1; \
 		rm -rf "$(THIRD_PARTY_LICENSES_DIR)"; \
-		mv "$$staging" "$(THIRD_PARTY_LICENSES_DIR)"
+		mv "$$staging/tree" "$(THIRD_PARTY_LICENSES_DIR)"
 	@echo "✅ $(THIRD_PARTY_LICENSES_DIR)/ ready"
+
+.PHONY: check-third-party-licenses
+check-third-party-licenses: ## Fail if the third-party license tree the release generates cannot be generated.
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+		$(MAKE) --no-print-directory third-party-licenses THIRD_PARTY_LICENSES_DIR="$$tmp/third_party_licenses"
 
 ##@ Metal Agent (macOS only)
 
