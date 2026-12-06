@@ -11,8 +11,10 @@ another workflow, by another repository under the same owner, or by this
 workflow run from any other branch fails them.
 
 Every release archive and image also carries the license and NOTICE files of
-the third-party Go modules the release links: `third_party_licenses/` next to
-`LICENSE` in each archive, and `/licenses/` in each image.
+the third-party Go modules the release links, and the license of the Go
+toolchain whose runtime and standard library every binary links
+(`go/LICENSE`): `third_party_licenses/` next to `LICENSE` in each archive, and
+`/licenses/` in each image.
 
 ## Verify the image signature
 

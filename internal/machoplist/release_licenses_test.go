@@ -41,9 +41,14 @@ type licensesConfig struct {
 		Hooks []string `json:"hooks"`
 	} `json:"before"`
 	Builds []struct {
-		ID   string   `json:"id"`
-		Main string   `json:"main"`
-		GOOS []string `json:"goos"`
+		ID     string   `json:"id"`
+		Main   string   `json:"main"`
+		GOOS   []string `json:"goos"`
+		GOARCH []string `json:"goarch"`
+		Ignore []struct {
+			GOOS   string `json:"goos"`
+			GOARCH string `json:"goarch"`
+		} `json:"ignore"`
 	} `json:"builds"`
 	Archives []struct {
 		ID    string   `json:"id"`
@@ -161,42 +166,81 @@ func TestGoreleaserImagesShipLicenses(t *testing.T) {
 	}
 }
 
-// TestThirdPartyLicensesCoverEveryShippedBuild pins the generator's package and
-// GOOS lists against the builds and platforms goreleaser ships: a build whose
-// modules no pass visits would ship a dependency's notice nowhere.
+// TestThirdPartyLicensesCoverEveryShippedBuild pins the generator's per-pair
+// package lists against the builds goreleaser ships, in both directions: a
+// shipped build no pass visits would ship a dependency's notice nowhere, and a
+// pass that loads a main goreleaser does not build for that pair can fail on an
+// import limited to another OS and block a release goreleaser would build
+// (#2569).
 func TestThirdPartyLicensesCoverEveryShippedBuild(t *testing.T) {
 	cfg := loadLicensesConfig(t)
 	if len(cfg.Builds) == 0 {
 		t.Fatal(".goreleaser.yaml has no builds")
 	}
-	makefile := readRepoFile(t, "Makefile")
 
-	pkgsValue, ok := makefileVar(t, makefile, "THIRD_PARTY_LICENSES_PKGS")
-	if !ok {
-		t.Fatalf("Makefile has no THIRD_PARTY_LICENSES_PKGS assignment")
-	}
-	goosValue, ok := makefileVar(t, makefile, "THIRD_PARTY_LICENSES_GOOS")
-	if !ok {
-		t.Fatalf("Makefile has no THIRD_PARTY_LICENSES_GOOS assignment")
-	}
-	pkgs := strings.Fields(pkgsValue)
-	for i, p := range pkgs {
-		pkgs[i] = strings.TrimPrefix(p, "./")
-	}
-	gooses := strings.Fields(goosValue)
-
+	// GOOS/GOARCH pair -> mains goreleaser builds for it.
+	shipped := map[string][]string{}
 	for _, b := range cfg.Builds {
+		if len(b.GOOS) == 0 || len(b.GOARCH) == 0 {
+			t.Errorf("build %q leaves goos or goarch to goreleaser's defaults; list them so this test can read them", b.ID)
+			continue
+		}
 		main := b.Main
 		if strings.HasSuffix(main, ".go") {
 			main = path.Dir(main)
 		}
-		main = strings.TrimPrefix(main, "./")
-		if !slices.Contains(pkgs, main) {
-			t.Errorf("build %q (%s) is not in THIRD_PARTY_LICENSES_PKGS", b.ID, b.Main)
-		}
+		main = "./" + strings.TrimPrefix(main, "./")
 		for _, goos := range b.GOOS {
-			if !slices.Contains(gooses, goos) {
-				t.Errorf("build %q ships %s but THIRD_PARTY_LICENSES_GOOS does not generate a tree for it", b.ID, goos)
+			for _, goarch := range b.GOARCH {
+				ignored := false
+				for _, i := range b.Ignore {
+					if (i.GOOS == "" || i.GOOS == goos) && (i.GOARCH == "" || i.GOARCH == goarch) {
+						ignored = true
+					}
+				}
+				if ignored {
+					continue
+				}
+				pair := goos + "/" + goarch
+				if !slices.Contains(shipped[pair], main) {
+					shipped[pair] = append(shipped[pair], main)
+				}
+			}
+		}
+	}
+
+	makefile := readRepoFile(t, "Makefile")
+	platformsValue, ok := makefileVar(t, makefile, "THIRD_PARTY_LICENSES_PLATFORMS")
+	if !ok {
+		t.Fatalf("Makefile has no THIRD_PARTY_LICENSES_PLATFORMS assignment")
+	}
+	platforms := strings.Fields(platformsValue)
+
+	for pair := range shipped {
+		if !slices.Contains(platforms, pair) {
+			t.Errorf(".goreleaser.yaml ships %s (%v) but THIRD_PARTY_LICENSES_PLATFORMS has no pass for it", pair, shipped[pair])
+		}
+	}
+	for _, pair := range platforms {
+		name := "THIRD_PARTY_LICENSES_PKGS_" + strings.ReplaceAll(pair, "/", "_")
+		pkgsValue, ok := makefileVar(t, makefile, name)
+		if !ok {
+			t.Errorf("THIRD_PARTY_LICENSES_PLATFORMS lists %s but the Makefile has no %s assignment", pair, name)
+			continue
+		}
+		pkgs := strings.Fields(pkgsValue)
+		if _, ok := shipped[pair]; !ok {
+			t.Errorf("THIRD_PARTY_LICENSES_PLATFORMS lists %s, which .goreleaser.yaml does not ship", pair)
+			continue
+		}
+		for _, main := range shipped[pair] {
+			if !slices.Contains(pkgs, main) {
+				t.Errorf("goreleaser builds %s for %s but %s does not load it", main, pair, name)
+			}
+		}
+		for _, p := range pkgs {
+			if !slices.Contains(shipped[pair], p) {
+				t.Errorf("%s loads %s, which goreleaser does not build for %s", name, p, pair)
 			}
 		}
 	}

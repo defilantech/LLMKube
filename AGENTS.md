@@ -70,6 +70,7 @@ contributors share. The human onboarding narrative lives in
 | Regenerate DeepCopy methods         | `make generate`         |
 | Regenerate CRDs into the Helm chart | `make chart-crds`       |
 | Check AGENTS.md references resolve  | `make check-agents-md`  |
+| Third-party license tree generates  | `make check-third-party-licenses` |
 | New Go file headers carry the template's year | `make check-copyright` |
 | Go builder images match `go.mod`    | `make check-go-version` |
 | Chart metal-agent RBAC and write policy vs manifests | `make check-metal-agent-rbac` |
