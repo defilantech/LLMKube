@@ -413,7 +413,7 @@ var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 				Config: "scheduler:\n  warm-up: false\n",
 				AdditionalModels: []inferencev1alpha1.RadianceModel{
 					{Name: "qwen-3.8", ModelRef: "qwen38-27b"},
-					{Name: "org/model:v1", ModelRef: "other-model"},
+					{Name: "org/model-v1", ModelRef: "other-model"},
 				},
 			}
 		}))
@@ -455,6 +455,12 @@ var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 		{"an additional model name outside the pattern", "rad-extra-bad-name", func(s *inferencev1alpha1.InferenceServiceSpec) {
 			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
 				{Name: "-bad", ModelRef: "model-a"},
+			}}
+		}, "spec.radianceConfig.additionalModels[0].name in body should match"},
+		// Radiance reserves a colon for base:adapter and refuses such an id at start.
+		{"an additional model name with a colon", "rad-extra-colon", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
+				{Name: "qwen:27b", ModelRef: "model-a"},
 			}}
 		}, "spec.radianceConfig.additionalModels[0].name in body should match"},
 		{"a config over 64 KiB", "rad-config-too-long", func(s *inferencev1alpha1.InferenceServiceSpec) {

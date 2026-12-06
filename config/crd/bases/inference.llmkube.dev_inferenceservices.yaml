@@ -5050,10 +5050,11 @@ spec:
                         name:
                           description: |-
                             Name is the model id requests use: the key under models: in the
-                            rendered file.
+                            rendered file. No ':': Radiance reserves it for base:adapter ids and
+                            refuses such a name at startup.
                           maxLength: 128
                           minLength: 1
-                          pattern: ^[A-Za-z0-9][A-Za-z0-9._:/-]*$
+                          pattern: ^[A-Za-z0-9][A-Za-z0-9._/-]*$
                           type: string
                       required:
                       - modelRef

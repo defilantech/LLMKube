@@ -2049,10 +2049,11 @@ type RadianceConfig struct {
 // RadianceModel is one extra model a Radiance process serves.
 type RadianceModel struct {
 	// Name is the model id requests use: the key under models: in the
-	// rendered file.
+	// rendered file. No ':': Radiance reserves it for base:adapter ids and
+	// refuses such a name at startup.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._/-]*$`
 	Name string `json:"name"`
 
 	// ModelRef names a Model in this namespace. Several entries may name the
