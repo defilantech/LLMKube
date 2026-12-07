@@ -17,7 +17,7 @@ The operator's own namespace is always part of a non-empty list: its
 leader-election and watch-canary Leases and the model-cache PVC live there.
 So is every other namespace the chart points the operator at, since the
 scoped cache refuses a namespace outside the list and no Role is rendered
-there: the watch-canary Lease namespace, the Grafana dashboard source
+there: the watch-canary Lease namespace while the canary is on, the Grafana dashboard source
 namespace in auto mode, and the namespace of the attestation trusted-keys
 ConfigMap.
 */}}
@@ -26,8 +26,8 @@ ConfigMap.
 {{- with .Values.controllerManager.watchNamespaces -}}
 {{- $namespaces = append . (include "llmkube.namespace" $) -}}
 {{- $wc := $.Values.controllerManager.watchCanary | default dict -}}
-{{- with $wc.namespace -}}
-{{- $namespaces = append $namespaces . -}}
+{{- if and $wc.namespace $wc.interval (ne (toString $wc.interval) "0s") -}}
+{{- $namespaces = append $namespaces $wc.namespace -}}
 {{- end -}}
 {{- $dashboards := $.Values.grafana.dashboards -}}
 {{- if and $dashboards.enabled $dashboards.operator.enabled (eq $dashboards.operator.mode "auto") $dashboards.namespace -}}

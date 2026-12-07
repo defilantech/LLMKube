@@ -41,13 +41,18 @@ grants and admission cannot disagree.
 The list always includes the release namespace, and every other namespace the
 chart points the operator at:
 
-- `controllerManager.watchCanary.namespace`, where the watch-canary Lease lives
+- `controllerManager.watchCanary.namespace`, where the watch-canary Lease lives,
+  while the canary is on
 - `grafana.dashboards.namespace`, when the grafana-operator dashboards run in
   `auto` mode and the operator reads the dashboard source from there
 - the namespace of `modelAttestation.trustedKeysConfigMap`, when attestation is
   `warn` or `enforce`
 
-Each of them gets a Role like the listed namespaces do.
+Each of them gets a Role like the listed namespaces do, and is fully watched,
+not just readable: the operator reconciles LLMKube objects there and can read
+Secrets there. That is still narrower than a cluster-wide install, but if you
+chose a scoped install for least privilege, point these values at namespaces
+you're willing to grant that access to.
 
 ## What stays cluster-wide
 
