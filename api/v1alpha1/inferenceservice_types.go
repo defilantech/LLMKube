@@ -213,16 +213,20 @@ type RuntimeCacheSpec struct {
 	//
 	// The path must be a clean absolute path: no empty, . or .. segments
 	// and no trailing slash, so what admission checks is what the Pod
-	// mounts. It must not be /, and not /models or anything under it: that
-	// is the read-only weights mount. The reconciler additionally declines
+	// mounts. Control characters have no place in a mount path. It must
+	// not be /, and not /models or anything under it: that is the read-only
+	// weights mount. The reconciler additionally declines
 	// a path that names, after cleaning, or lands under a directory the
 	// Pod owns: /dev (device nodes), /proc, /sys, /run (including the
 	// shared-memory and endpoint-key mounts), and /draft (the draft-model
-	// remount). As with the default, the directory stays per service,
+	// remount). A runtime that stages no model by itself — generic, TGI,
+	// PersonaPlex — needs spec.stageModel: true, or the Pod mounts no claim.
+	// As with the default, the directory stays per service,
 	// and a volume in extraVolumeMounts mounted exactly at MountPath takes
 	// the feature over.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="self.matches('^/([^./][^/]*|[.][^./][^/]*|[.][.][^./][^/]*)(/([^./][^/]*|[.][^./][^/]*|[.][.][^./][^/]*))*$') && self != '/' && self != '/dev/shm' && self != '/models' && !self.startsWith('/models/')",message="mountPath must be a clean absolute path without empty, . or .. segments and without a trailing slash, and it cannot be /, /dev/shm, /models or anything under /models: a dirty path would mount somewhere other than what admission checked, and those paths hide the Pod filesystem, the operator's shared-memory mount, or the read-only weights mount"
+	// +kubebuilder:validation:MaxLength=4096
+	// +kubebuilder:validation:XValidation:rule="self.matches('^/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*)(/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*))*$') && self != '/' && self != '/dev/shm' && self != '/models' && !self.startsWith('/models/')",message="mountPath must be a clean absolute path without empty, . or .. segments, control characters, or a trailing slash, and it cannot be /, /dev/shm, /models or anything under /models: a dirty path would mount somewhere other than what admission checked, and those paths hide the Pod filesystem, the operator's shared-memory mount, or the read-only weights mount"
 	MountPath string `json:"mountPath,omitempty"`
 }
 
