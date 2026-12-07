@@ -19,6 +19,7 @@ package controller
 import (
 	"errors"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -476,6 +477,117 @@ func TestMergeStorageConfigs(t *testing.T) {
 			t.Errorf("target was appended to in place")
 		}
 	})
+}
+
+// Radiance additional models are merged one after another, each under its own
+// prefix, so two extras that both arrive as a "model-cache" volume at /models
+// must land on distinct names and paths, and one on the target's own claim must
+// share it like a draft does.
+func TestMergeStorageConfigsAsSeveralExtras(t *testing.T) {
+	cacheOn := func(claim, key string, readsPrefetched bool) modelStorageConfig {
+		return modelStorageConfig{
+			modelPath: "/models/" + key + "/model.rad",
+			initContainers: []corev1.Container{{
+				Name:         "model-downloader",
+				Image:        "curl",
+				Env:          []corev1.EnvVar{{Name: "MODEL_PATH", Value: "/models/" + key + "/model.rad"}},
+				VolumeMounts: []corev1.VolumeMount{{Name: "model-cache", MountPath: "/models"}},
+			}},
+			volumes: []corev1.Volume{{
+				Name: "model-cache",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+				},
+			}},
+			volumeMounts:         []corev1.VolumeMount{{Name: "model-cache", MountPath: "/models", ReadOnly: true}},
+			readsPrefetchedCache: readsPrefetched,
+		}
+	}
+
+	merged := cacheOn("shared-cache", "primary", false)
+	extras := []modelStorageConfig{
+		cacheOn("claim-one", "one", true),
+		cacheOn("claim-two", "two", false),
+		cacheOn("shared-cache", "three", false),
+	}
+	placed := make([]modelStorageConfig, 0, len(extras))
+	for i, extra := range extras {
+		n := strconv.Itoa(i + 1)
+		var p modelStorageConfig
+		merged, p = mergeStorageConfigsAs(merged, extra, radianceAdditionalPrefix+n+"-", "/"+radianceAdditionalPrefix+n)
+		placed = append(placed, p)
+	}
+
+	wantPaths := []string{"/radiance-m1/models/one/model.rad", "/radiance-m2/models/two/model.rad", "/models/three/model.rad"}
+	for i, want := range wantPaths {
+		if placed[i].modelPath != want {
+			t.Errorf("extra %d modelPath = %q, want %q", i+1, placed[i].modelPath, want)
+		}
+	}
+
+	mounts := map[string]string{}
+	for _, m := range merged.volumeMounts {
+		if prev, dup := mounts[m.MountPath]; dup {
+			t.Errorf("mount path %s used by %s and %s", m.MountPath, prev, m.Name)
+		}
+		mounts[m.MountPath] = m.Name
+	}
+	wantMounts := map[string]string{
+		"/models":             "model-cache",
+		"/radiance-m1/models": "radiance-m1-model-cache",
+		"/radiance-m2/models": "radiance-m2-model-cache",
+	}
+	if len(mounts) != len(wantMounts) {
+		t.Errorf("mounts = %v, want %v (the extra on the target's claim shares its mount)", mounts, wantMounts)
+	}
+	for path, name := range wantMounts {
+		if mounts[path] != name {
+			t.Errorf("mount at %s = %q, want %q", path, mounts[path], name)
+		}
+	}
+
+	claims := map[string]string{}
+	for _, v := range merged.volumes {
+		if _, dup := claims[v.Name]; dup {
+			t.Errorf("volume name %s is not unique", v.Name)
+		}
+		if len(v.Name) > 63 {
+			t.Errorf("volume name %s is longer than 63 characters", v.Name)
+		}
+		claims[v.Name] = v.PersistentVolumeClaim.ClaimName
+	}
+	wantClaims := map[string]string{"model-cache": "shared-cache", "radiance-m1-model-cache": "claim-one", "radiance-m2-model-cache": "claim-two"}
+	if len(claims) != len(wantClaims) {
+		t.Errorf("volumes = %v, want %v", claims, wantClaims)
+	}
+	for name, claim := range wantClaims {
+		if claims[name] != claim {
+			t.Errorf("volume %s claim = %q, want %q", name, claims[name], claim)
+		}
+	}
+
+	names := map[string]bool{}
+	for _, c := range merged.initContainers {
+		if names[c.Name] {
+			t.Errorf("init container name %s is not unique", c.Name)
+		}
+		if len(c.Name) > 63 {
+			t.Errorf("init container name %s is longer than 63 characters", c.Name)
+		}
+		names[c.Name] = true
+	}
+	if len(merged.initContainers) != 4 {
+		t.Errorf("init containers = %d, want 4 (one download per model)", len(merged.initContainers))
+	}
+	// An init container's mounts follow its volume's rename: the second
+	// extra's downloader must write into claim-two, not the target's cache.
+	if got := placed[1].initContainers[0].VolumeMounts[0].Name; got != "radiance-m2-model-cache" {
+		t.Errorf("extra 2 downloader mounts volume %q, want radiance-m2-model-cache", got)
+	}
+
+	if !merged.readsPrefetchedCache {
+		t.Error("readsPrefetchedCache = false, want true: extra 1 mounts a prefetched claim and needs the prefetch group")
+	}
 }
 
 // A glob in spec.files whose expansion the Model has not recorded for its

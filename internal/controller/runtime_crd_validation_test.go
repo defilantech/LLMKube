@@ -365,3 +365,112 @@ var _ = Describe("InferenceService spec.tensorFoldConfig.dropPageCacheBeforeBoot
 		Expect(k8sClient.Delete(context.Background(), isvc)).To(Succeed())
 	})
 })
+
+// These specs run runtime radiance and spec.radianceConfig through the envtest
+// apiserver, so they pin the generated CRD schema: the enum value, the
+// CEL rules on the spec and the bounds on RadianceConfig and RadianceModel.
+var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
+	ctx := context.Background()
+
+	newRadISvc := func(name string, mutate func(*inferencev1alpha1.InferenceServiceSpec)) *inferencev1alpha1.InferenceService {
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				ModelRef: "rad-crd-model",
+				Runtime:  "radiance",
+				Image:    "example.com/radiance:test",
+			},
+		}
+		mutate(&isvc.Spec)
+		return isvc
+	}
+
+	// The expected value is copied before Create, which overwrites isvc with
+	// the server's reply: comparing against isvc afterwards would compare the
+	// stored object with itself.
+	admitsRoundTrip := func(isvc *inferencev1alpha1.InferenceService) {
+		want := isvc.Spec.RadianceConfig.DeepCopy()
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+
+		stored := &inferencev1alpha1.InferenceService{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: "default"}, stored)).To(Succeed())
+		Expect(stored.Spec.Runtime).To(Equal("radiance"))
+		Expect(stored.Spec.RadianceConfig).To(Equal(want))
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	}
+
+	It("admits runtime radiance and stores radianceConfig as written", func() {
+		admitsRoundTrip(newRadISvc("rad-config", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{
+				Config: "models:\n  rad-crd-model:\n    aliases: [default]\n",
+			}
+		}))
+	})
+
+	It("admits runtime radiance with two additional models", func() {
+		admitsRoundTrip(newRadISvc("rad-two-extra", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{
+				Config: "scheduler:\n  warm-up: false\n",
+				AdditionalModels: []inferencev1alpha1.RadianceModel{
+					{Name: "qwen-3.8", ModelRef: "qwen38-27b"},
+					{Name: "org/model-v1", ModelRef: "other-model"},
+				},
+			}
+		}))
+	})
+
+	skip := true
+	for _, tc := range []struct {
+		desc, name string
+		mutate     func(*inferencev1alpha1.InferenceServiceSpec)
+		want       string
+	}{
+		{"radianceConfig on another runtime", "rad-on-vllm", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Runtime = "vllm"
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{Config: "x: 1"}
+		}, "spec.radianceConfig is only used with runtime radiance"},
+		{"extraArgs", "rad-extra-args", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.ExtraArgs = []string{"--foo"}
+		}, "runtime radiance takes no command-line options besides --config"},
+		{"args", "rad-args", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Args = []string{"--foo"}
+		}, "runtime radiance takes no command-line options besides --config"},
+		{"no image", "rad-no-image", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Image = ""
+		}, "runtime radiance needs spec.image"},
+		{"skipModelInit", "rad-skip-init", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.SkipModelInit = &skip
+		}, "runtime radiance needs LLMKube to stage the .rad file"},
+		{"an additional model named like spec.modelRef", "rad-extra-is-primary", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
+				{Name: "rad-crd-model", ModelRef: "other-model"},
+			}}
+		}, "spec.radianceConfig.additionalModels names must differ from spec.modelRef"},
+		{"two additional models with one name", "rad-extra-dup", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
+				{Name: "qwen-3.8", ModelRef: "model-a"},
+				{Name: "qwen-3.8", ModelRef: "model-b"},
+			}}
+		}, "spec.radianceConfig.additionalModels[1]: Duplicate value"},
+		{"an additional model name outside the pattern", "rad-extra-bad-name", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
+				{Name: "-bad", ModelRef: "model-a"},
+			}}
+		}, "spec.radianceConfig.additionalModels[0].name in body should match"},
+		// Radiance reserves a colon for base:adapter and refuses such an id at start.
+		{"an additional model name with a colon", "rad-extra-colon", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{AdditionalModels: []inferencev1alpha1.RadianceModel{
+				{Name: "qwen:27b", ModelRef: "model-a"},
+			}}
+		}, "spec.radianceConfig.additionalModels[0].name in body should match"},
+		{"a config over 64 KiB", "rad-config-too-long", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.RadianceConfig = &inferencev1alpha1.RadianceConfig{Config: strings.Repeat("x", 65537)}
+		}, "spec.radianceConfig.config: Too long"},
+	} {
+		It("rejects "+tc.desc, func() {
+			err := k8sClient.Create(ctx, newRadISvc(tc.name, tc.mutate))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(tc.want))
+		})
+	}
+})

@@ -88,12 +88,21 @@ func agentGatewayModelName(mr *inferencev1alpha1.ModelRouter, backend string) st
 
 // agentGatewayModelProvider maps an InferenceService's runtime and serving mode
 // to agentgateway's provider identity and API formats. ok is false for other
-// runtimes: a guessed format would fail every request.
+// runtimes, and for radiance outside chat mode: a guessed format would fail
+// every request.
 func agentGatewayModelProvider(isvc *inferencev1alpha1.InferenceService) (provider string, formats []string, ok bool) {
 	var chat []string
 	switch runtimeNameLabel(isvc) {
 	case "llamacpp":
 		provider, chat = "llamacpp", []string{"Completions"}
+	case RuntimeRadiance:
+		// Radiance answers vLLM's chat surface; hand-written AgentgatewayModels
+		// already run against it as provider vllm. Its embedding and rerank
+		// paths are unverified, so those modes stay unmapped.
+		if resolveServingMode(isvc) != servingModeChat {
+			return "", nil, false
+		}
+		fallthrough
 	case RuntimeVLLM:
 		// vLLM serves Messages and Responses itself.
 		provider, chat = "vllm", []string{"Completions", "Messages", "AnthropicTokenCount", "Responses"}
@@ -249,7 +258,7 @@ func vllmServesModel(isvc *inferencev1alpha1.InferenceService, model string) boo
 }
 
 // resolveAgentGatewayModelBackends returns an agentGatewayRefusalError for an
-// unmapped runtime.
+// unmapped runtime, or a served name the runtime does not answer to.
 func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 	ctx context.Context,
 	mr *inferencev1alpha1.ModelRouter,
@@ -265,7 +274,7 @@ func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 			return nil, &agentGatewayRefusalError{
 				reason: modelRouterAgentGatewayReasonUnsupportedRuntime,
 				message: fmt.Sprintf("backend %q: InferenceService %q runs runtime %q, which agentGatewayRef.routing: "+
-					"Model has no agentgateway provider mapping for (supported: llamacpp, vllm); use routing: "+
+					"Model has no agentgateway provider mapping for (supported: llamacpp, vllm, radiance in chat mode); use routing: "+
 					"InferencePool for it", b.Name, isvc.Name, runtimeNameLabel(isvc)),
 			}
 		}
@@ -275,6 +284,12 @@ func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 				reason: modelRouterAgentGatewayReasonUnsupportedRuntime,
 				message: fmt.Sprintf("backend %q: vLLM InferenceService %q does not serve model %q, so every request "+
 					"would get a 404; add \"--served-model-name=%s\" to its extraArgs", b.Name, isvc.Name, served, served),
+			}
+		}
+		if msg := radianceUnservedModel(isvc, served); msg != "" {
+			return nil, &agentGatewayRefusalError{
+				reason:  modelRouterAgentGatewayReasonUnsupportedRuntime,
+				message: fmt.Sprintf("backend %q: %s", b.Name, msg),
 			}
 		}
 		resolved = append(resolved, agentGatewayModelBackend{

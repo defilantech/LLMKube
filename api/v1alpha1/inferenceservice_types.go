@@ -619,6 +619,11 @@ type MultiNodeRecreateStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.endpoint) || !has(self.endpoint.apiKeySecretRef) || !has(self.runtime) || self.runtime != 'sglang' || !has(self.command) || self.command.size() == 0",message="with spec.command set, LLMKube cannot configure SGLang endpoint authentication; drop spec.command, or remove endpoint.apiKeySecretRef and configure authentication in your custom command"
 // +kubebuilder:validation:XValidation:rule="!has(self.tensorFoldConfig) || (has(self.runtime) && self.runtime == 'tensorfold')",message="tensorFoldConfig is only used with runtime tensorfold"
 // +kubebuilder:validation:XValidation:rule="!has(self.tensorFoldConfig) || !has(self.tensorFoldConfig.unifiedMemory) || !self.tensorFoldConfig.unifiedMemory || (has(self.resources) && (has(self.resources.memory) || has(self.resources.hostMemory)))",message="tensorFoldConfig.unifiedMemory needs resources.memory or resources.hostMemory: the engine's CUDA cap is derived from the pod's memory limit"
+// +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || (has(self.runtime) && self.runtime == 'radiance')",message="spec.radianceConfig is only used with runtime radiance"
+// +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || ((!has(self.extraArgs) || size(self.extraArgs) == 0) && (!has(self.args) || size(self.args) == 0))",message="runtime radiance takes no command-line options besides --config, which LLMKube sets; put settings in spec.radianceConfig.config"
+// +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || (has(self.image) && size(self.image) > 0)",message="runtime radiance needs spec.image: LLMKube ships no default Radiance image"
+// +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || !has(self.skipModelInit) || !self.skipModelInit",message="runtime radiance needs LLMKube to stage the .rad file; remove spec.skipModelInit"
+// +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || !has(self.radianceConfig.additionalModels) || self.radianceConfig.additionalModels.all(m, m.name != self.modelRef)",message="spec.radianceConfig.additionalModels names must differ from spec.modelRef, the id of the primary model"
 type InferenceServiceSpec struct {
 	// ModelRef references the Model CR that contains the model to serve
 	// +kubebuilder:validation:Required
@@ -634,13 +639,14 @@ type InferenceServiceSpec struct {
 	// "vllm": vLLM OpenAI-compatible server with PagedAttention.
 	// "tgi": HuggingFace Text Generation Inference server.
 	// "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching.
+	// "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig.
 	// Metal-agent only (the Model must set hardware.accelerator: metal):
 	// "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
 	// exact speculative decoding on MLX; serves an MLX model directory). The
 	// agent must have the matching binary configured.
 	// No schema default: an unset value must reach the metal-agent as empty so
 	// its --runtime flag applies (#525).
-	// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;generic;mlx-server;omlx;vllm-swift;ollama;tensorfold
+	// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;radiance;generic;mlx-server;omlx;vllm-swift;ollama;tensorfold
 	// +optional
 	Runtime string `json:"runtime,omitempty"`
 
@@ -973,7 +979,9 @@ type InferenceServiceSpec struct {
 	// Supported by the "llamacpp", "llamacpp-router", "sglang", "tgi" and
 	// "vllm" runtimes. Ignored by "generic" (which takes spec.args instead)
 	// and "personaplex" — except that whenever spec.command is set, extraArgs
-	// are appended after spec.args regardless of runtime.
+	// are appended after spec.args regardless of runtime. Rejected for
+	// "radiance", which takes no command-line options besides --config: put its
+	// settings in spec.radianceConfig.config.
 	// Example: ["--seed", "42", "--log-disable"]
 	// +optional
 	ExtraArgs []string `json:"extraArgs,omitempty"`
@@ -1175,6 +1183,11 @@ type InferenceServiceSpec struct {
 	// Metal Model (those are served by the metal-agent).
 	// +optional
 	TensorFoldConfig *TensorFoldConfig `json:"tensorFoldConfig,omitempty"`
+
+	// RadianceConfig configures the radiance runtime.
+	// Only used when Runtime is "radiance".
+	// +optional
+	RadianceConfig *RadianceConfig `json:"radianceConfig,omitempty"`
 
 	// ImagePullSecrets for pulling container images from private registries.
 	// +optional
@@ -2031,6 +2044,65 @@ type TensorFoldConfig struct {
 	// spec.multiNode.memory.dropPageCacheBeforeBoot.
 	// +optional
 	DropPageCacheBeforeBoot bool `json:"dropPageCacheBeforeBoot,omitempty"`
+}
+
+// RadianceConfig configures Radiance (codeberg.org/StillDeadcode/radiance), which
+// reads one YAML file and takes no other command-line options.
+type RadianceConfig struct {
+	// Config is Radiance YAML (server, cards, memory, scheduler, defaults,
+	// groups, models, ...), merged over the file LLMKube generates: mappings
+	// merge key by key, any other value replaces the generated one.
+	// LLMKube owns server.port (the container port), server.host
+	// (spec.bindAddress) and the model of every entry it serves
+	// (spec.modelRef and each additionalModels name); setting them here is
+	// rejected. server.api-key is rejected too: keep the key in a Secret,
+	// expose it through spec.env, and name that variable in
+	// server.api-key-env. YAML anchors, aliases and merge keys (<<) are
+	// expanded before the merge. The pod restarts when this changes:
+	// Radiance does not reload its config.
+	// +kubebuilder:validation:MaxLength=65536
+	// +optional
+	Config string `json:"config,omitempty"`
+
+	// ModelFile picks which file of spec.modelRef's Model is served, for a
+	// Model that stages several (spec.files): a name as staged, such as
+	// "qwen3.8-27b-iq5r-v4.rad". Empty serves the Model's primary file.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	ModelFile string `json:"modelFile,omitempty"`
+
+	// AdditionalModels are further Models this Radiance process serves
+	// beside spec.modelRef. Each Model's file is staged and mounted
+	// read-only, and LLMKube writes its path into the models: entry called
+	// Name. Radiance loads a model when a request names it.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	AdditionalModels []RadianceModel `json:"additionalModels,omitempty"`
+}
+
+// RadianceModel is one extra model a Radiance process serves.
+type RadianceModel struct {
+	// Name is the model id requests use: the key under models: in the
+	// rendered file. No ':': Radiance reserves it for base:adapter ids and
+	// refuses such a name at startup.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._/-]*$`
+	Name string `json:"name"`
+
+	// ModelRef names a Model in this namespace. Several entries may name the
+	// same Model to serve different files of it.
+	// +kubebuilder:validation:MinLength=1
+	ModelRef string `json:"modelRef"`
+
+	// File picks which file of the Model is served, for a Model that stages
+	// several (spec.files): a name as staged. Empty serves the Model's
+	// primary file.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	File string `json:"file,omitempty"`
 }
 
 // TGIConfig holds configuration for the HuggingFace Text Generation Inference server.

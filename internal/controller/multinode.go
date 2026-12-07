@@ -503,7 +503,13 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	}
 	pinned.Spec.VLLMConfig.TensorParallelSize = &tp
 	pinned.Spec.VLLMConfig.PipelineParallelSize = &pp
-	tmpl := r.constructDeploymentForCache(pinned, model, cache, draftModel, 1, hfEndpoint, draftHFEndpoint, runtimeCache).Spec.Template
+	// No additional Models and no radiance config here: only vllm runs
+	// multiNode.
+	dep, _, err := r.constructDeploymentForCache(pinned, model, cache, draftModel, nil, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
+	if err != nil {
+		return nil, "", err
+	}
+	tmpl := dep.Spec.Template
 
 	// The group hash must describe intent, not observation. The template
 	// reads InferenceService status in places (the disruption-protection
@@ -513,7 +519,11 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	// blank status so only spec (service, model, image) feeds it.
 	statusless := pinned.DeepCopy()
 	statusless.Status = inferencev1alpha1.InferenceServiceStatus{}
-	hashTmpl := r.constructDeploymentForCache(statusless, model, cache, draftModel, 1, hfEndpoint, draftHFEndpoint, runtimeCache).Spec.Template
+	hashDep, _, err := r.constructDeploymentForCache(statusless, model, cache, draftModel, nil, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
+	if err != nil {
+		return nil, "", err
+	}
+	hashTmpl := hashDep.Spec.Template
 
 	pods := make([]*corev1.Pod, 0, len(mn.Members))
 	h := sha256.New()
