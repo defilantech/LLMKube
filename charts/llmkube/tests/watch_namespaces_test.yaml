@@ -33,10 +33,8 @@ tests:
   - it: passes no --watch-namespaces flag by default
     template: deployment.yaml
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --watch-namespaces=
-          any: true
+      - notExists:
+          path: spec.template.spec.containers[0].args[?(@ =~ /^--watch-namespaces/)]
 
   # The point of the feature: with a list, the ClusterRole holds only rules a
   # Role cannot grant. Any namespaced rule left here would keep the operator's
@@ -236,10 +234,32 @@ tests:
       modelAttestation.mode: warn
       modelAttestation.trustedKeysConfigMap: keys/trusted
     asserts:
-      - notContains:
+      - notExists:
+          path: spec.template.spec.containers[0].args[?(@ =~ /^--watch-namespaces/)]
+
+  - it: leaves the watch-canary namespace out when the canary is off
+    template: deployment.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      controllerManager.watchCanary.namespace: canary
+      controllerManager.watchCanary.interval: 0s
+    asserts:
+      - contains:
           path: spec.template.spec.containers[0].args
-          content: --watch-namespaces=
-          any: true
+          content: --watch-namespaces=NAMESPACE,team-a
+
+  - it: leaves the dashboard namespace out when the operator dashboards are not in auto mode
+    template: deployment.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      grafana.dashboards.enabled: true
+      grafana.dashboards.operator.enabled: true
+      grafana.dashboards.operator.mode: all
+      grafana.dashboards.namespace: monitoring
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --watch-namespaces=NAMESPACE,team-a
 
   - it: renders a Role in the trusted-keys namespace
     template: manager-namespaced-rbac.yaml
