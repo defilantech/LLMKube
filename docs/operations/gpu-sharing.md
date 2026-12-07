@@ -587,7 +587,8 @@ that does not route to the new Pod yet. The same check decides whether a member
 that is already `Ready` when the router starts, such as a warmed `spec.default`,
 is resident. A resident member whose `Service` still refuses the connection,
 because the node has not yet programmed the new endpoint, is redialed for up to
-5 seconds before the request fails.
+5 seconds before the request fails. A rule with a fallback backend falls through
+to it only after those redials.
 
 `swapBudget` also bounds the swap itself, not just the request holding on it. If
 the target is not resident within the budget, the router abandons the

@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,6 +200,27 @@ func (h *issue2647LogHook) Handle(ctx context.Context, rec slog.Record) error {
 	return h.Handler.Handle(ctx, rec)
 }
 
+// countDispatcherLogs counts the dispatcher's log records whose message
+// starts with prefix.
+func (r *issue2647Router) countDispatcherLogs(prefix string) *atomic.Int64 {
+	n := &atomic.Int64{}
+	r.p.disp.logger = slog.New(&issue2647LogCounter{Handler: slog.Default().Handler(), prefix: prefix, n: n})
+	return n
+}
+
+type issue2647LogCounter struct {
+	slog.Handler
+	prefix string
+	n      *atomic.Int64
+}
+
+func (h *issue2647LogCounter) Handle(ctx context.Context, rec slog.Record) error {
+	if strings.HasPrefix(rec.Message, h.prefix) {
+		h.n.Add(1)
+	}
+	return h.Handler.Handle(ctx, rec)
+}
+
 type issue2647Result struct {
 	code int
 	body string
@@ -263,19 +285,26 @@ func (r *issue2647Router) assertServed(results []issue2647Result, member string,
 // for a member that is Ready while its Service still lists no ready endpoint,
 // and so refuses connections, must be held until the Service does, whether the
 // member is the target of a swap or a Ready default a cold router would adopt
-// as resident. Each request is then dialed once.
+// as resident. Each request is then dialed once. The Services are named
+// apart from their members, so the router must read the ones the pool config
+// names.
 func TestIssue2647HeldUntilServiceRoutes(t *testing.T) {
+	services := map[string]string{"coder": "coder-svc", "judge": "judge-svc"}
 	for _, tc := range []struct {
 		name   string
 		member string
 		setup  func(t *testing.T, rb *reviveBackend) (client.Client, *Config)
 	}{
 		{"swap to a non-resident member", "coder", func(t *testing.T, rb *reviveBackend) (client.Client, *Config) {
-			c := issue2647Pool(t, issue2647RouteOn("coder", 2, rb))
+			c := issue2647Cluster(t, issue2647RouteOn("coder-svc", 2, rb),
+				memberISVC("coder", ptr.To(int32(0)), "Stopped"),
+				memberISVC("judge", ptr.To(int32(1)), modelReadyPhase),
+				memberSlice("judge-slice", "judge-svc", ptr.To(true)),
+			)
 			return c, issue2579Config(false, rb.url(), newFakeBackend(t).URL(), 10*time.Second)
 		}},
 		{"Ready default on a cold router", "judge", func(t *testing.T, rb *reviveBackend) (client.Client, *Config) {
-			c := issue2647Cluster(t, issue2647RouteOn("judge", 2, rb),
+			c := issue2647Cluster(t, issue2647RouteOn("judge-svc", 2, rb),
 				memberISVC("coder", ptr.To(int32(0)), "Stopped"),
 				memberISVC("judge", ptr.To(int32(1)), modelReadyPhase),
 			)
@@ -287,6 +316,9 @@ func TestIssue2647HeldUntilServiceRoutes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rb := newReviveBackend(t)
 			c, cfg := tc.setup(t, rb)
+			for i := range cfg.Backends {
+				cfg.Backends[i].Pool.Services = services
+			}
 			r := newIssue2647Router(t, NewKubeMemberController(c, time.Millisecond), cfg, rb, nil)
 
 			r.assertServed(r.serve("work", 3), tc.member, rb)
@@ -321,7 +353,7 @@ func TestIssue2647HoldBudgetWhileServiceNeverRoutes(t *testing.T) {
 	// The swap goroutine scales the target down at its own deadline, which
 	// can land just after the request's hold ran out.
 	deadline := time.Now().Add(5 * time.Second)
-	for liveReplicas(t, c) != 0 {
+	for liveReplicas(t, c, "coder") != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("coder was not scaled back to zero after its swap ran out of budget")
 		}
@@ -329,33 +361,46 @@ func TestIssue2647HoldBudgetWhileServiceNeverRoutes(t *testing.T) {
 	}
 }
 
-// TestIssue2647SwapFailsWhenEndpointSlicesUnreadable: a router that cannot
-// list EndpointSlices fails the swap with an error naming them, instead of
-// dispatching on the phase alone.
-func TestIssue2647SwapFailsWhenEndpointSlicesUnreadable(t *testing.T) {
-	rb := newReviveBackend(t)
-	if err := rb.start(); err != nil {
-		t.Fatalf("start member: %v", err)
-	}
-	judge := newFakeBackend(t)
-	c := issue2647Pool(t, func(_ context.Context, _ client.WithWatch, service string, _ int) error {
-		if service != "coder" {
-			return nil
-		}
+// TestIssue2647EndpointSlicesForbidden: a router denied the EndpointSlice
+// list, such as one pinned newer than the operator that renders its Role, goes
+// by the member's phase as before #2647. A swap target is served once Ready
+// and stays up, and a Ready default on a cold router is served instead of
+// being taken for a failed swap and scaled to zero.
+func TestIssue2647EndpointSlicesForbidden(t *testing.T) {
+	forbidden := func(context.Context, client.WithWatch, string, int) error {
 		return apierrors.NewForbidden(discoveryv1.Resource("endpointslices"), "", errors.New("no list verb"))
-	})
-	r := newIssue2647Router(t, NewKubeMemberController(c, time.Millisecond),
-		issue2579Config(false, rb.url(), judge.URL(), 10*time.Second), rb, nil)
+	}
+	for _, tc := range []struct {
+		name   string
+		member string
+		setup  func(t *testing.T, rb *reviveBackend) (client.Client, *Config)
+	}{
+		{"swap to a non-resident member", "coder", func(t *testing.T, rb *reviveBackend) (client.Client, *Config) {
+			return issue2647Pool(t, forbidden), issue2579Config(false, rb.url(), newFakeBackend(t).URL(), 10*time.Second)
+		}},
+		{"Ready default on a cold router", "judge", func(t *testing.T, rb *reviveBackend) (client.Client, *Config) {
+			c := issue2647Cluster(t, forbidden,
+				memberISVC("coder", ptr.To(int32(0)), "Stopped"),
+				memberISVC("judge", ptr.To(int32(1)), modelReadyPhase),
+			)
+			cfg := issue2579Config(false, newFakeBackend(t).URL(), rb.url(), 10*time.Second)
+			cfg.DefaultRoute = "judge"
+			return c, cfg
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rb := newReviveBackend(t)
+			if err := rb.start(); err != nil {
+				t.Fatalf("start member: %v", err)
+			}
+			c, cfg := tc.setup(t, rb)
+			r := newIssue2647Router(t, NewKubeMemberController(c, time.Millisecond), cfg, rb, nil)
 
-	res := <-r.send(t.Context(), "work", "")
-	if res.code == http.StatusOK || !strings.Contains(res.body, "list EndpointSlices of member lab/coder") {
-		t.Errorf("status = %d, body = %s; want the swap failure naming the EndpointSlices list", res.code, res.body)
-	}
-	if got := r.dials.count(); got != 0 {
-		t.Errorf("coder dialed %d times, want 0", got)
-	}
-	if got := liveReplicas(t, c); got != 0 {
-		t.Errorf("coder replicas = %d, want 0 (a failed swap scales its target back down)", got)
+			r.assertServed(r.serve("work", 3), tc.member, rb)
+			if got := liveReplicas(t, c, tc.member); got != 1 {
+				t.Errorf("%s replicas = %d, want 1 (still up after serving)", tc.member, got)
+			}
+		})
 	}
 }
 
@@ -417,7 +462,8 @@ func TestIssue2647NewcomerDuringLagServed(t *testing.T) {
 // TestIssue2647RedialGraceExpires: a member whose Service keeps refusing is
 // redialed only until memberRouteGrace or the swap budget, whichever ends
 // first. The request then gets the dial error and the member stays
-// quarantined, as any dead backend does.
+// quarantined, as any dead backend does. Only the refusal before the re-hold
+// and the last redial log the quarantine.
 func TestIssue2647RedialGraceExpires(t *testing.T) {
 	const interval = 10 * time.Millisecond
 	for _, tc := range []struct {
@@ -436,6 +482,7 @@ func TestIssue2647RedialGraceExpires(t *testing.T) {
 			r.p.memberRedialInterval = interval
 			r.p.memberRouteGrace = tc.grace
 			bound := min(tc.grace, tc.budget)
+			quarantines := r.countDispatcherLogs("router quarantined upstream")
 
 			start := time.Now()
 			res := <-r.send(t.Context(), "work", "")
@@ -445,6 +492,9 @@ func TestIssue2647RedialGraceExpires(t *testing.T) {
 			}
 			if r.p.Dispatcher().IsHealthy("coder") {
 				t.Error("coder is healthy after its redials ran out; want it quarantined")
+			}
+			if got := quarantines.Load(); got != 2 {
+				t.Errorf("logged %d quarantines, want 2 (the refusal before the re-hold and the last redial)", got)
 			}
 			// Two refusals before the redials, then at most one per interval.
 			if got, most := r.dials.count(), 2+int(bound/interval); got < 3 || got > most {
@@ -492,6 +542,9 @@ func TestIssue2647ClientLeavesDuringRedial(t *testing.T) {
 	}
 	if invalidated {
 		t.Error("residency was invalidated by a client leaving")
+	}
+	if !r.p.Dispatcher().IsHealthy("coder") {
+		t.Error("coder quarantined by a client leaving")
 	}
 }
 

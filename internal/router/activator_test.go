@@ -116,7 +116,7 @@ func (f *fakeMemberController) Deactivate(ctx context.Context, namespace, isvc s
 	return nil
 }
 
-func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc string) error {
+func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc, _ string) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -143,7 +143,7 @@ func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc st
 	}
 }
 
-func (f *fakeMemberController) Serving(ctx context.Context, namespace, isvc string) (bool, error) {
+func (f *fakeMemberController) Serving(ctx context.Context, namespace, isvc, _ string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.phase[isvc] == modelReadyPhase, nil

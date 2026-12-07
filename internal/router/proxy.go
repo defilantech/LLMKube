@@ -1078,6 +1078,9 @@ func (p *Proxy) attemptBackend(
 
 	for attempt := 0; ; attempt++ {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		// A redial's connection failure is quarantined only once the redials
+		// end (#2647).
+		attemptCtx, applyQuarantine := handOffQuarantine(attemptCtx, ctx, attempt > 0)
 		var headerTimedOut atomic.Bool
 		headerTimer := time.AfterFunc(resolveDispatchTimeout(dec, b, p.disp.ResponseHeaderTimeout()), func() {
 			headerTimedOut.Store(true)
@@ -1122,20 +1125,18 @@ func (p *Proxy) attemptBackend(
 						"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member,
 						"grace", time.Until(routeDeadline).Round(time.Millisecond).String())
 				}
-				// Clear the quarantine the refusal set, so requests arriving
-				// meanwhile reach the member too.
-				p.disp.clearQuarantine(b.Name)
 				select {
 				case <-time.After(p.memberRedialInterval):
 					continue
 				case <-ctx.Done():
 				}
 			}
-			// Out of grace, the last refusal's quarantine stands, as for any
-			// dead backend. A client that left during the wait leaves it
-			// cleared.
 			retry = false
 		}
+		// Out of grace, or failed otherwise, the last redial is quarantined as
+		// any dead backend. A client that left during the wait leaves the
+		// backend unquarantined.
+		applyQuarantine()
 		// On the retry path the slot is released only once the hold below has
 		// taken a new one, so it is kept on every path (#2533).
 		held := release

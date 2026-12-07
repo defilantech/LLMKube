@@ -13,10 +13,12 @@ package router
 import (
 	"context"
 	"fmt"
-	"strings"
+	"log/slog"
+	"sync"
 	"time"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +42,11 @@ var routerFieldOwner = client.FieldOwner(inferencev1alpha1.RouterProxyFieldManag
 type kubeMemberController struct {
 	client       client.Client
 	pollInterval time.Duration
+	logger       *slog.Logger
+
+	// sliceListDenied holds the "namespace/service" keys whose missing
+	// EndpointSlice permission was already logged, so it is logged once.
+	sliceListDenied sync.Map
 }
 
 // NewKubeMemberController builds a MemberController backed by cl. pollInterval
@@ -48,7 +55,7 @@ func NewKubeMemberController(cl client.Client, pollInterval time.Duration) Membe
 	if pollInterval <= 0 {
 		pollInterval = time.Second
 	}
-	return &kubeMemberController{client: cl, pollInterval: pollInterval}
+	return &kubeMemberController{client: cl, pollInterval: pollInterval, logger: slog.Default()}
 }
 
 func (k *kubeMemberController) Activate(ctx context.Context, namespace, isvc string) error {
@@ -83,11 +90,11 @@ func (k *kubeMemberController) Deactivate(ctx context.Context, namespace, isvc s
 	return nil
 }
 
-func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc string) error {
+func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc, service string) error {
 	ticker := time.NewTicker(k.pollInterval)
 	defer ticker.Stop()
 	for {
-		serving, err := k.Serving(ctx, namespace, isvc)
+		serving, err := k.Serving(ctx, namespace, isvc, service)
 		if err != nil {
 			return err
 		}
@@ -109,7 +116,11 @@ func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc st
 // those of the Service the router dials. For a Metal member in relay mode that
 // Service selects the relay pods, so a ready endpoint says the relay is up,
 // not the engine on the Mac.
-func (k *kubeMemberController) Serving(ctx context.Context, namespace, isvc string) (bool, error) {
+//
+// A proxy denied the list, such as one pinned newer than the operator that
+// renders its Role, goes by the phase alone, as before the slice check, so it
+// still serves a Ready member instead of failing every swap to it.
+func (k *kubeMemberController) Serving(ctx context.Context, namespace, isvc, service string) (bool, error) {
 	cur := &inferencev1alpha1.InferenceService{}
 	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
 		return false, fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
@@ -119,7 +130,15 @@ func (k *kubeMemberController) Serving(ctx context.Context, namespace, isvc stri
 	}
 	list := &discoveryv1.EndpointSliceList{}
 	if err := k.client.List(ctx, list, client.InNamespace(namespace),
-		client.MatchingLabels{discoveryv1.LabelServiceName: memberServiceName(isvc)}); err != nil {
+		client.MatchingLabels{discoveryv1.LabelServiceName: service}); err != nil {
+		if apierrors.IsForbidden(err) {
+			if _, logged := k.sliceListDenied.LoadOrStore(namespace+"/"+service, struct{}{}); !logged {
+				k.logger.Warn("router cannot list EndpointSlices; treating a Ready model pool member as Serving without checking that its Service routes to it",
+					"verb", "list", "group", discoveryv1.GroupName, "resource", "endpointslices",
+					"namespace", namespace, "service", service, "member", isvc, "error", err)
+			}
+			return true, nil
+		}
 		return false, fmt.Errorf("list EndpointSlices of member %s/%s: %w", namespace, isvc, err)
 	}
 	ptrs := make([]*discoveryv1.EndpointSlice, 0, len(list.Items))
@@ -127,10 +146,4 @@ func (k *kubeMemberController) Serving(ctx context.Context, namespace, isvc stri
 		ptrs = append(ptrs, &list.Items[i])
 	}
 	return len(ReadyEndpoints(ptrs, 0)) > 0, nil
-}
-
-// memberServiceName mirrors sanitizeDNSName in internal/controller, which
-// names the Service the controller creates for an InferenceService.
-func memberServiceName(isvc string) string {
-	return strings.ReplaceAll(isvc, ".", "-")
 }

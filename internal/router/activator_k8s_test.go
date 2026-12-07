@@ -11,21 +11,26 @@ You may obtain a copy of the License at
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -75,11 +80,11 @@ func memberSlice(name, service string, ready *bool) *discoveryv1.EndpointSlice {
 }
 
 // liveReplicas reads kmcMember's spec.replicas, -1 when unset.
-func liveReplicas(t *testing.T, c client.Client) int32 {
+func liveReplicas(t *testing.T, c client.Client, member string) int32 {
 	t.Helper()
 	got := &inferencev1alpha1.InferenceService{}
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: kmcNS, Name: kmcMember}, got); err != nil {
-		t.Fatalf("get %s/%s: %v", kmcNS, kmcMember, err)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: kmcNS, Name: member}, got); err != nil {
+		t.Fatalf("get %s/%s: %v", kmcNS, member, err)
 	}
 	return ptr.Deref(got.Spec.Replicas, -1)
 }
@@ -92,7 +97,7 @@ func TestKubeMemberControllerActivate(t *testing.T) {
 	if err := k.Activate(context.Background(), kmcNS, kmcMember); err != nil {
 		t.Fatalf("Activate: %v", err)
 	}
-	if got := liveReplicas(t, c); got != 1 {
+	if got := liveReplicas(t, c, kmcMember); got != 1 {
 		t.Errorf("replicas after Activate = %d, want 1", got)
 	}
 
@@ -100,7 +105,7 @@ func TestKubeMemberControllerActivate(t *testing.T) {
 	if err := k.Activate(context.Background(), kmcNS, kmcMember); err != nil {
 		t.Fatalf("Activate (already up): %v", err)
 	}
-	if got := liveReplicas(t, c); got != 1 {
+	if got := liveReplicas(t, c, kmcMember); got != 1 {
 		t.Errorf("replicas after second Activate = %d, want 1", got)
 	}
 
@@ -118,7 +123,7 @@ func TestKubeMemberControllerDeactivate(t *testing.T) {
 	if err := k.Deactivate(context.Background(), kmcNS, kmcMember); err != nil {
 		t.Fatalf("Deactivate: %v", err)
 	}
-	if got := liveReplicas(t, c); got != 0 {
+	if got := liveReplicas(t, c, kmcMember); got != 0 {
 		t.Errorf("replicas after Deactivate = %d, want 0", got)
 	}
 
@@ -157,7 +162,7 @@ func TestKubeMemberControllerServing(t *testing.T) {
 			[]*discoveryv1.EndpointSlice{elsewhere}, false},
 		{"routed but not Ready", kmcMember, "Progressing",
 			[]*discoveryv1.EndpointSlice{memberSlice("s1", kmcMember, ptr.To(true))}, false},
-		{"dotted name reads the sanitized Service", "coder.v2", "Ready",
+		{"reads the Service it is given", "coder.v2", "Ready",
 			[]*discoveryv1.EndpointSlice{memberSlice("s1", "coder-v2", ptr.To(true))}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -168,7 +173,7 @@ func TestKubeMemberControllerServing(t *testing.T) {
 			}
 			k := NewKubeMemberController(b.Build(), 0) // exercise the default pollInterval branch
 
-			got, err := k.Serving(context.Background(), kmcNS, tc.member)
+			got, err := k.Serving(context.Background(), kmcNS, tc.member, (&BackendPool{}).MemberService(tc.member))
 			if err != nil {
 				t.Fatalf("Serving: %v", err)
 			}
@@ -179,8 +184,60 @@ func TestKubeMemberControllerServing(t *testing.T) {
 	}
 
 	k := NewKubeMemberController(fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).Build(), 0)
-	if _, err := k.Serving(context.Background(), kmcNS, "ghost"); err == nil {
+	if _, err := k.Serving(context.Background(), kmcNS, "ghost", "ghost"); err == nil {
 		t.Error("Serving of missing member = nil error, want error")
+	}
+}
+
+// TestKubeMemberControllerServingSliceListErrors: a denied EndpointSlice list
+// falls back to the phase, with one WARN per Service naming the missing
+// permission; any other list error still fails the check.
+func TestKubeMemberControllerServingSliceListErrors(t *testing.T) {
+	listErr := func(err error) client.Client {
+		return fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
+			WithObjects(memberISVC(kmcMember, ptr.To(int32(1)), "Ready")).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*discoveryv1.EndpointSliceList); ok {
+						return err
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			}).Build()
+	}
+
+	var logs bytes.Buffer
+	k := NewKubeMemberController(listErr(apierrors.NewForbidden(discoveryv1.Resource("endpointslices"), "", errors.New("no list verb"))), 0)
+	k.(*kubeMemberController).logger = slog.New(slog.NewTextHandler(&logs, nil))
+	for range 3 {
+		got, err := k.Serving(context.Background(), kmcNS, kmcMember, kmcMember)
+		if err != nil || !got {
+			t.Fatalf("Serving with the list denied = (%v, %v), want (true, nil) from the Ready phase", got, err)
+		}
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 1 {
+		t.Errorf("logged %d WARN lines over three checks, want 1:\n%s", n, logs.String())
+	}
+	for _, want := range []string{"verb=list", "group=discovery.k8s.io", "resource=endpointslices", "namespace=" + kmcNS} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("WARN does not name %s:\n%s", want, logs.String())
+		}
+	}
+
+	k = NewKubeMemberController(listErr(apierrors.NewInternalError(errors.New("etcd down"))), 0)
+	if _, err := k.Serving(context.Background(), kmcNS, kmcMember, kmcMember); err == nil ||
+		!strings.Contains(err.Error(), "list EndpointSlices of member "+kmcNS+"/"+kmcMember) {
+		t.Errorf("Serving with the list failing = %v, want the list error", err)
+	}
+}
+
+func TestBackendPoolMemberService(t *testing.T) {
+	p := &BackendPool{Services: map[string]string{"coder.v2": "coder-svc"}}
+	if got := p.MemberService("coder.v2"); got != "coder-svc" {
+		t.Errorf("MemberService of a listed member = %q, want coder-svc", got)
+	}
+	if got := p.MemberService("judge.v1"); got != "judge-v1" {
+		t.Errorf("MemberService of an unlisted member = %q, want judge-v1", got)
 	}
 }
 
@@ -189,7 +246,7 @@ func TestKubeMemberControllerWaitReadySucceeds(t *testing.T) {
 		WithObjects(memberISVC(kmcMember, ptr.To(int32(1)), "Ready"), memberSlice("s1", kmcMember, ptr.To(true))).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
-	if err := k.WaitReady(context.Background(), kmcNS, kmcMember); err != nil {
+	if err := k.WaitReady(context.Background(), kmcNS, kmcMember, kmcMember); err != nil {
 		t.Fatalf("WaitReady on a Serving member: %v", err)
 	}
 }
@@ -201,7 +258,7 @@ func TestKubeMemberControllerWaitReadyTimesOut(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	if err := k.WaitReady(ctx, kmcNS, kmcMember); err == nil {
+	if err := k.WaitReady(ctx, kmcNS, kmcMember, kmcMember); err == nil {
 		t.Fatal("WaitReady on a never-Ready member = nil, want context deadline error")
 	}
 }
@@ -210,7 +267,7 @@ func TestKubeMemberControllerWaitReadyPhaseError(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).Build() // no member present
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
-	if err := k.WaitReady(context.Background(), kmcNS, "ghost"); err == nil {
+	if err := k.WaitReady(context.Background(), kmcNS, "ghost", "ghost"); err == nil {
 		t.Error("WaitReady when the member does not exist = nil, want error")
 	}
 }
@@ -258,15 +315,36 @@ func TestKubeMemberControllerFieldOwner(t *testing.T) {
 // listing it as ready is no longer coalesced onto: a request for it is held
 // until the Service routes again.
 func TestActivatorResidentLosesReadyEndpoint(t *testing.T) {
+	// The Services are named apart from their members; every EndpointSlice
+	// read must be for a Service the pool names.
+	var listed sync.Map
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).WithObjects(
 		memberISVC("judge", ptr.To(int32(1)), modelReadyPhase),
 		memberISVC("coder", ptr.To(int32(0)), "Stopped"),
-		memberSlice("judge-slice", "judge", ptr.To(true)),
-	).Build()
+		memberSlice("judge-slice", "judge-svc", ptr.To(true)),
+	).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if lo := (&client.ListOptions{}).ApplyOptions(opts); lo.LabelSelector != nil {
+				if svc, ok := lo.LabelSelector.RequiresExactMatch(discoveryv1.LabelServiceName); ok {
+					listed.Store(svc, true)
+				}
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	t.Cleanup(func() {
+		listed.Range(func(svc, _ any) bool {
+			if svc != "judge-svc" && svc != "coder-svc" {
+				t.Errorf("listed the EndpointSlices of Service %q, want only the Services the pool names", svc)
+			}
+			return true
+		})
+	})
 	act := NewActivator(t.Context(), NewKubeMemberController(c, time.Millisecond), "r", nil)
 	act.resyncInterval = 0
 	pool := testPool("judge")
 	pool.SwapBudget = time.Second
+	pool.Services = map[string]string{"judge": "judge-svc", "coder": "coder-svc"}
 
 	rel, err := act.Acquire(t.Context(), pool)
 	if err != nil {

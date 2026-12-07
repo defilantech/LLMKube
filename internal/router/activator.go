@@ -58,13 +58,13 @@ type MemberController interface {
 	Deactivate(ctx context.Context, namespace, isvc string) error
 
 	// WaitReady blocks until isvc is Serving or ctx is done.
-	WaitReady(ctx context.Context, namespace, isvc string) error
+	WaitReady(ctx context.Context, namespace, isvc, service string) error
 
 	// Serving reports whether a request dispatched to isvc now reaches it: the
 	// member reports the Ready phase and its Service routes to a ready
-	// endpoint. Used to seed which member is resident on a cold proxy start and
-	// to re-verify that belief.
-	Serving(ctx context.Context, namespace, isvc string) (bool, error)
+	// endpoint. service names that Service. Used to seed which member is
+	// resident on a cold proxy start and to re-verify that belief.
+	Serving(ctx context.Context, namespace, isvc, service string) (bool, error)
 }
 
 // Activator owns the cross-pod sticky swap policy for every ModelPool the proxy
@@ -226,7 +226,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 
 	a.mu.Lock()
 	pr := a.runtime(p)
-	if err := a.reconcileResident(ctx, pr, p.Members); err != nil {
+	if err := a.reconcileResident(ctx, pr, p); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep
 		// the current belief (or treat the pool as cold) and let the next swap or
 		// resync converge residency.
@@ -339,7 +339,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 						delayC = delayTimer.C
 					}
 				} else {
-					a.startSwap(pr, incumbent, member, holdStart, p.SwapBudget)
+					a.startSwap(pr, incumbent, member, p.MemberService(member), holdStart, p.SwapBudget)
 				}
 			} else if mode == PoolActivationIfIdle {
 				prommetrics.ModelPoolBusySkipsTotal.WithLabelValues(a.router, pr.pool, member).Inc()
@@ -380,7 +380,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 // a target that never becomes Ready is abandoned at the deadline and the
 // resident's fast path reopens. A caller giving up does not end the swap: the
 // load keeps running so the target can come up warm for the retry.
-func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdStart time.Time, budget time.Duration) {
+func (a *Activator) startSwap(pr *poolRuntime, incumbent, target, service string, holdStart time.Time, budget time.Duration) {
 	swapCtx, cancel := context.WithTimeout(a.baseCtx, resolveSwapDeadline(budget))
 	pr.swapping = true
 	pr.swapTarget = target
@@ -396,7 +396,7 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 		swapStart := time.Now()
 		err := a.ctrl.Activate(swapCtx, pr.namespace, target)
 		if err == nil {
-			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target)
+			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target, service)
 		}
 
 		if err != nil && a.beforePublishFailure != nil {
@@ -527,7 +527,7 @@ func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, member string) {
 // resyncInterval per pool. A zero residentCheckedAt (a cold pool, or a belief
 // invalidated by InvalidateResident after a dispatch failure) forces an
 // immediate recheck. Caller holds mu.
-func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, members []string) error {
+func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, p *BackendPool) error {
 	// A swap the activator itself is driving owns pr.resident; its goroutine
 	// publishes the new owner on completion, so never second-guess it mid-flight.
 	if pr.swapping {
@@ -555,7 +555,7 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, memb
 	// gone (not Serving) is stale; drop the belief so it is re-derived below
 	// and the next request drives a corrective swap.
 	if pr.resident != "" {
-		serving, err := a.ctrl.Serving(ctx, pr.namespace, pr.resident)
+		serving, err := a.ctrl.Serving(ctx, pr.namespace, pr.resident, p.MemberService(pr.resident))
 		if err != nil {
 			return err
 		}
@@ -569,8 +569,8 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, memb
 	// instead of needlessly swapping. A member that is Ready but not yet
 	// routed to is not adopted: a request for it is held by a swap whose
 	// WaitReady covers the gap (#2647).
-	for _, m := range members {
-		serving, err := a.ctrl.Serving(ctx, pr.namespace, m)
+	for _, m := range p.Members {
+		serving, err := a.ctrl.Serving(ctx, pr.namespace, m, p.MemberService(m))
 		if err != nil {
 			return err
 		}
