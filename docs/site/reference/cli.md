@@ -220,13 +220,20 @@ Clear cached models
 Remove entries from the persistent model cache.
 
 Entries are removed through a short-lived pod that mounts the cache claim
-read-write; the controller does not mount it. That pod runs busybox:1.37.0
+read-write; the controller takes no part in it. That pod runs busybox:1.37.0
 unless --cache-image or LLMKUBE_CACHE_IMAGE names another image.
 
 By default, clears every entry of the cache claims `cache list` discovers.
 Use --model to clear a specific model's cache entry (which also reaches a
 spec.modelCache.claimName its InferenceService brings), or --orphaned to
 remove every entry no Model uses.
+
+In the namespace the operator runs in, the shared cache claim also holds the
+controller's copies of the local-source Models of every namespace. --orphaned
+keeps those. To find them it lists the Deployments of the namespace and, where
+the operator's Deployment mounts a cache claim, the Models of all namespaces;
+when it may not, it clears nothing and says why. --model and a clear of
+everything remove such a copy like any other entry.
 
 WARNING: Clearing the cache will cause models to be re-downloaded
 when InferenceServices restart or new pods are created.
@@ -276,6 +283,12 @@ names another image, which is what an air-gapped cluster needs. The command
 fails when no discovered claim can be read, rather than reporting the cache
 as empty; a claim that cannot be read while others can is skipped with a
 warning.
+
+In the namespace the operator runs in, the controller's copies of the
+local-source Models of every namespace are listed as active, with those Models
+as namespace/name. Where a Model of that namespace shares a copy with Models
+of other namespaces, the line names it first and the others as namespace/name,
+in full: clearing the entry takes the copy from all of them.
 ```
 
 **Usage**

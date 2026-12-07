@@ -926,7 +926,10 @@ removes only validated `/models/<key>` paths, and is deleted straight after.
 `spec.modelCache.claimName`, their `<isvc>-model-cache` in `perService` mode,
 and the shared `llmkube-model-cache` in the default `shared` mode),
 `--orphaned` clears every entry no Model references across the
-label-discovered claims,
+label-discovered claims (in the operator's namespace it keeps the controller's
+copies of the local-source Models of every namespace; for that it lists the
+namespace's Deployments and, where the operator mounts a cache claim, the
+Models of all namespaces, and it clears nothing when it may not),
 and `-n` picks the namespace. The command needs your own permission to create
 and exec into pods there, and strict RWO storage refuses the second attach while
 a serving pod holds the claim; delete the InferenceService first in that case.
