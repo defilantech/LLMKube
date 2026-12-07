@@ -91,8 +91,9 @@ spec:
 
 A runtime with no built-in list of cache variables opts in with `mountPath`:
 the operator mounts and creates the per-service directory there, and you point
-the image at it with `spec.env` or the image's own configuration. A `generic`
-service needs `stageModel: true` beside it: without staging the pod mounts no
+the image at it with `spec.env` or the image's own configuration. A
+`generic`, TGI or PersonaPlex service needs `stageModel: true` beside it:
+those runtimes stage nothing by themselves, so without it the pod mounts no
 cache claim. `mountPath`
 defaults to `/runtime-cache`; built-in runtimes may set it too, and their
 variables then name paths under it.

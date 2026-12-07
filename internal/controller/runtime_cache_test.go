@@ -183,8 +183,8 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			wantApplied: true,
 		},
 		{
-			// The CRD schema rejects this too; the plan guards a direct write
-			// to a cluster still running the previous schema.
+			// The CRD schema rejects this too; the plan is the backstop
+			// behind the CEL rule for a CRD whose rules were stripped.
 			name:    "a relative mountPath is declined",
 			runtime: RuntimeVLLM,
 			cache: &inferencev1alpha1.ModelCacheSpec{
@@ -195,10 +195,10 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			wantMessage: "absolute path",
 		},
 		{
-			// Admission rejects these shapes on the new schema; the plan's
-			// check is what keeps a cluster still on the previous schema from
-			// rendering a pod with a second mount at /models, which the API
-			// server would then reject on every sync.
+			// Admission refuses these shapes, but the CEL rule is schema-side:
+			// the plan's check is the backstop behind it, so a CRD with the
+			// rules stripped still cannot produce a pod with a second mount
+			// at /models that the API server then rejects on every sync.
 			name:    "a mountPath that cleans onto the weights mount is declined",
 			runtime: RuntimeVLLM,
 			cache: &inferencev1alpha1.ModelCacheSpec{
@@ -207,6 +207,18 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			wantApplied: false,
 			wantReason:  ReasonRuntimeCacheUnsupported,
 			wantMessage: "after cleaning",
+		},
+		{
+			// Cleaned, "/" and "//" both hide the whole container filesystem
+			// and would stack a second mount at /models over the weights.
+			name:    "a mountPath of / is declined",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/"},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "filesystem root",
 		},
 		{
 			name:    "a mountPath under a directory the Pod owns is declined",

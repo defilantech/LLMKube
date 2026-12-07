@@ -968,8 +968,9 @@ image — opts in with `mountPath` (#2636), the path its image already keeps
 state at, or one it is configured to use. The operator mounts the per-service
 directory there and creates it, but injects no variables, because it cannot
 know which ones the image reads: point the runtime at the path with `spec.env`
-or the image's own configuration. A `generic` service needs `stageModel: true`
-beside it: without staging the pod mounts no cache claim, and the operator
+or the image's own configuration. A `generic`, TGI or PersonaPlex service
+needs `stageModel: true` beside it: those runtimes stage nothing by
+themselves, so without it the pod mounts no cache claim, and the operator
 declines the request with a warning naming `spec.stageModel`.
 
 ```yaml
