@@ -198,8 +198,9 @@ func validateRadianceConfig(isvc *inferencev1alpha1.InferenceService) error {
 }
 
 // parseRadianceConfig validates the service and returns its config, with
-// anchors, aliases and merge keys expanded, as nodes (for rendering) and
-// decoded (for the checks), or nils for an empty config.
+// anchors, aliases and merge keys expanded, as a document node (for rendering:
+// it holds the comments set off by a blank line from the first or last key)
+// and decoded (for the checks), or nils for an empty config.
 // The config is untrusted input parsed by the shared operator, so it is
 // walked as a yaml.Node first (checkRadianceYAML), which bounds its expanded
 // size and depth before the decoder expands anything.
@@ -231,6 +232,7 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, 
 		return nil, nil, err
 	}
 	root = expandRadianceYAML(root)
+	doc.Content[0] = root
 	cfg := map[string]any{}
 	if err := root.Decode(&cfg); err != nil {
 		return nil, nil, fmt.Errorf("decode config: %w", err)
@@ -238,7 +240,7 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, 
 	if err := checkRadianceOwnedKeys(isvc, cfg); err != nil {
 		return nil, nil, err
 	}
-	return root, cfg, nil
+	return &doc, cfg, nil
 }
 
 // checkRadianceYAML refuses what the decoded value would hide from the
@@ -246,7 +248,9 @@ func parseRadianceConfig(isvc *inferencev1alpha1.InferenceService) (*yaml.Node, 
 // the checks do not match) and duplicate keys (a second server: the decoder
 // would keep one). It follows aliases, so the depth cap and the budget of
 // values it spends apply to the config as decoded, before anything decodes
-// it. A merge key (<<) is the one non-string key allowed.
+// it. A merge key (<<) is the one non-string key allowed, and must name what
+// yaml.v3 would merge: the expansion replaces yaml.v3's own check, which would
+// otherwise refuse a merged scalar.
 func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 	if *budget--; *budget < 0 {
 		return fmt.Errorf("config expands to more than %d values once its aliases are expanded", radianceMaxExpandedNodes)
@@ -265,6 +269,9 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 				return err
 			}
 			if k.Kind == yaml.ScalarNode && k.ShortTag() == "!!merge" {
+				if !radianceMergeable(n.Content[i+1]) {
+					return fmt.Errorf("%s: << must merge a mapping or a list of mappings", cmp.Or(at, "config"))
+				}
 				if err := checkRadianceYAML(n.Content[i+1], at, depth, budget); err != nil {
 					return err
 				}
@@ -289,6 +296,24 @@ func checkRadianceYAML(n *yaml.Node, at string, depth int, budget *int) error {
 		}
 	}
 	return nil
+}
+
+// radianceMergeable reports whether v, through aliases, is a mapping or a list
+// of mappings.
+func radianceMergeable(v *yaml.Node) bool {
+	mapping := func(n *yaml.Node) bool {
+		if n.Kind == yaml.AliasNode {
+			n = n.Alias
+		}
+		return n.Kind == yaml.MappingNode
+	}
+	if v.Kind == yaml.AliasNode {
+		v = v.Alias
+	}
+	if v.Kind == yaml.SequenceNode {
+		return !slices.ContainsFunc(v.Content, func(c *yaml.Node) bool { return !mapping(c) })
+	}
+	return mapping(v)
 }
 
 // checkRadianceOwnedKeys refuses keys LLMKube sets, and sections the merge
@@ -397,11 +422,16 @@ func renderRadianceConfig(isvc *inferencev1alpha1.InferenceService, port int32, 
 	}
 	base["models"] = served
 
-	var doc yaml.Node
-	if err := doc.Encode(base); err != nil {
+	var gen yaml.Node
+	if err := gen.Encode(base); err != nil {
 		return nil, fmt.Errorf("render radiance config: %w", err)
 	}
-	out, err := yaml.Marshal(mergeRadianceYAML(&doc, user))
+	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{&gen}}
+	if user != nil {
+		user.Content[0] = mergeRadianceYAML(&gen, user.Content[0])
+		doc = user
+	}
+	out, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("render radiance config: %w", err)
 	}

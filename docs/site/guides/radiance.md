@@ -85,8 +85,8 @@ scheduling status `InvalidRadianceConfig` and a Warning event). It must be:
 
 - at most 64 KiB, one YAML document, with a mapping at the top;
 - string keys only, no key set twice, at most 16 levels deep; anchors,
-  aliases and `<<` are allowed and expanded first, and excessive aliasing is
-  refused;
+  aliases and `<<` are allowed and expanded first (`<<` must name a mapping
+  or a list of mappings), and excessive aliasing is refused;
 - a mapping wherever LLMKube generates one: `server`, `defaults`, `models` and
   each served `models.<id>`;
 - such that any other `models.<id>` entry sets `model` or `pool` (Radiance

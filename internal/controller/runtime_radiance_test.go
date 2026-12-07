@@ -338,6 +338,10 @@ func TestValidateRadianceConfig(t *testing.T) {
 		// Owned keys are checked after anchors and merge keys are expanded.
 		{name: "server.port through a merge key", config: "scheduler: &s {port: 9000}\nserver: {<<: *s}\n", wantErr: "server.port"},
 		{name: "served model through a merge key", config: "models: {other: &o {model: /x.rad}, inkling2-mini: {<<: *o}}", wantErr: "models.inkling2-mini.model"},
+		// yaml.v3 refuses these when it decodes a merge key itself; the
+		// expansion runs first, so it has to refuse them too.
+		{name: "merge of a scalar", config: "x-s: &s 1\nscheduler: {<<: *s}\n", wantErr: "scheduler: << must merge a mapping or a list of mappings"},
+		{name: "merge of a list holding a scalar", config: "x-s: &s 1\nscheduler: {<<: [*s]}\n", wantErr: "scheduler: << must merge a mapping or a list of mappings"},
 		{name: "self-referencing anchor", config: "scheduler: &s {loop: *s}", wantErr: "nested deeper than"},
 		// A wide anchor referenced many times stays shallow and under yaml.v3's
 		// aliasing ratio, so only the expansion budget refuses it.
@@ -478,5 +482,56 @@ func TestRadianceServes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A comment above the first key and one after the last, each set off by a blank
+// line, belong to the YAML document rather than to a key; they stay too.
+func TestRenderRadianceConfigKeepsDocumentComments(t *testing.T) {
+	config := "# fleet notes\n\nscheduler:\n  warm-up: false\n\n# end of fleet\n"
+	out, err := renderRadianceConfig(radISvc(config, nil), 8000, radPaths())
+	if err != nil {
+		t.Fatalf("renderRadianceConfig: %v", err)
+	}
+	for _, want := range []string{"# fleet notes", "# end of fleet"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("rendered config lost %q:\n%s", want, out)
+		}
+	}
+}
+
+// expandRadianceYAML replaces yaml.v3's own merge-key handling, so it must
+// resolve the same values: a key set beside << wins wherever it sits, and in
+// <<: [...] the first source that sets a key wins.
+func TestExpandRadianceYAMLMatchesYAMLv3(t *testing.T) {
+	for _, src := range []string{
+		"a: &a {x: 1, y: 1}\nb: {<<: *a, x: 2}\n",
+		"a: &a {x: 1, y: 1}\nb: {x: 2, <<: *a}\n",
+		"a: &a {x: 1}\nc: &c {x: 3, z: 3}\nb: {<<: [*a, *c]}\n",
+		"a: &a {x: 1}\nb: &b {<<: *a, y: 2}\nc: {<<: *b, x: 4}\n",
+	} {
+		var want map[string]any
+		if err := yaml.Unmarshal([]byte(src), &want); err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		var got map[string]any
+		if err := expandRadianceYAML(doc.Content[0]).Decode(&got); err != nil {
+			t.Fatalf("%q: decode expanded: %v", src, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%q expands to %v, yaml.v3 decodes %v", src, got, want)
+		}
+	}
+	// The cases above only bite if yaml.v3 itself resolves them this way.
+	var first map[string]map[string]int
+	if err := yaml.Unmarshal([]byte("a: &a {x: 1}\nc: &c {x: 3}\nb: {x: 2, <<: [*a, *c]}\nd: {<<: [*a, *c]}\n"), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first["b"]["x"] != 2 || first["d"]["x"] != 1 {
+		t.Errorf("yaml.v3 resolved b.x = %d, d.x = %d; want the explicit 2 and the first source's 1", first["b"]["x"], first["d"]["x"])
 	}
 }
