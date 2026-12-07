@@ -143,10 +143,10 @@ func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc st
 	}
 }
 
-func (f *fakeMemberController) Phase(ctx context.Context, namespace, isvc string) (string, error) {
+func (f *fakeMemberController) Serving(ctx context.Context, namespace, isvc string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.phase[isvc], nil
+	return f.phase[isvc] == modelReadyPhase, nil
 }
 
 func testPool(member string) *BackendPool {

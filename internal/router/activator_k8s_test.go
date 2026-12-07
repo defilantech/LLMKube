@@ -12,12 +12,14 @@ package router
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,32 +44,49 @@ func kubeMCScheme(t *testing.T) *runtime.Scheme {
 	if err := corev1.AddToScheme(s); err != nil {
 		t.Fatalf("add core scheme: %v", err)
 	}
+	if err := discoveryv1.AddToScheme(s); err != nil {
+		t.Fatalf("add discovery scheme: %v", err)
+	}
 	return s
 }
 
-func memberISVC(replicas *int32, phase string) *inferencev1alpha1.InferenceService {
+func memberISVC(name string, replicas *int32, phase string) *inferencev1alpha1.InferenceService {
 	return &inferencev1alpha1.InferenceService{
-		ObjectMeta: metav1.ObjectMeta{Name: kmcMember, Namespace: kmcNS},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: kmcNS},
 		Spec:       inferencev1alpha1.InferenceServiceSpec{Replicas: replicas},
 		Status:     inferencev1alpha1.InferenceServiceStatus{Phase: phase},
 	}
 }
 
+// memberSlice is an EndpointSlice of the Service service in kmcNS with one
+// endpoint whose ready condition is ready (nil leaves it unset).
+func memberSlice(name, service string, ready *bool) *discoveryv1.EndpointSlice {
+	return &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: kmcNS,
+			Labels: map[string]string{discoveryv1.LabelServiceName: service},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"10.0.0.7"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ready},
+		}},
+	}
+}
+
+// liveReplicas reads kmcMember's spec.replicas, -1 when unset.
 func liveReplicas(t *testing.T, c client.Client) int32 {
 	t.Helper()
 	got := &inferencev1alpha1.InferenceService{}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: kmcNS, Name: kmcMember}, got); err != nil {
 		t.Fatalf("get %s/%s: %v", kmcNS, kmcMember, err)
 	}
-	if got.Spec.Replicas == nil {
-		return -1
-	}
-	return *got.Spec.Replicas
+	return ptr.Deref(got.Spec.Replicas, -1)
 }
 
 func TestKubeMemberControllerActivate(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
-		WithObjects(memberISVC(ptr.To(int32(0)), "Stopped")).Build()
+		WithObjects(memberISVC(kmcMember, ptr.To(int32(0)), "Stopped")).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
 	if err := k.Activate(context.Background(), kmcNS, kmcMember); err != nil {
@@ -93,7 +112,7 @@ func TestKubeMemberControllerActivate(t *testing.T) {
 
 func TestKubeMemberControllerDeactivate(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
-		WithObjects(memberISVC(ptr.To(int32(1)), "Ready")).Build()
+		WithObjects(memberISVC(kmcMember, ptr.To(int32(1)), "Ready")).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
 	if err := k.Deactivate(context.Background(), kmcNS, kmcMember); err != nil {
@@ -113,37 +132,71 @@ func TestKubeMemberControllerDeactivate(t *testing.T) {
 	}
 }
 
-func TestKubeMemberControllerPhase(t *testing.T) {
-	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
-		WithObjects(memberISVC(ptr.To(int32(1)), "Ready")).Build()
-	k := NewKubeMemberController(c, 0) // exercise the default pollInterval branch
+// TestKubeMemberControllerServing pins what counts as Serving: the Ready phase
+// and a ready endpoint in the member Service's EndpointSlices (#2647).
+func TestKubeMemberControllerServing(t *testing.T) {
+	elsewhere := memberSlice("s1", kmcMember, ptr.To(true))
+	elsewhere.Namespace = "other"
+	for _, tc := range []struct {
+		name   string
+		member string
+		phase  string
+		slices []*discoveryv1.EndpointSlice
+		want   bool
+	}{
+		{"ready with a ready endpoint", kmcMember, "Ready",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", kmcMember, ptr.To(true))}, true},
+		{"unset ready condition counts as ready", kmcMember, "Ready",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", kmcMember, nil)}, true},
+		{"ready before the Service lists the pod", kmcMember, "Ready", nil, false},
+		{"ready with only an unready endpoint", kmcMember, "Ready",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", kmcMember, ptr.To(false))}, false},
+		{"ready endpoint of another Service", kmcMember, "Ready",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", "judge", ptr.To(true))}, false},
+		{"ready endpoint of a same-name Service in another namespace", kmcMember, "Ready",
+			[]*discoveryv1.EndpointSlice{elsewhere}, false},
+		{"routed but not Ready", kmcMember, "Progressing",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", kmcMember, ptr.To(true))}, false},
+		{"dotted name reads the sanitized Service", "coder.v2", "Ready",
+			[]*discoveryv1.EndpointSlice{memberSlice("s1", "coder-v2", ptr.To(true))}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
+				WithObjects(memberISVC(tc.member, ptr.To(int32(1)), tc.phase))
+			for _, sl := range tc.slices {
+				b = b.WithObjects(sl)
+			}
+			k := NewKubeMemberController(b.Build(), 0) // exercise the default pollInterval branch
 
-	phase, err := k.Phase(context.Background(), kmcNS, kmcMember)
-	if err != nil {
-		t.Fatalf("Phase: %v", err)
-	}
-	if phase != "Ready" {
-		t.Errorf("Phase = %q, want Ready", phase)
+			got, err := k.Serving(context.Background(), kmcNS, tc.member)
+			if err != nil {
+				t.Fatalf("Serving: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("Serving = %v, want %v", got, tc.want)
+			}
+		})
 	}
 
-	if _, err := k.Phase(context.Background(), kmcNS, "ghost"); err == nil {
-		t.Error("Phase of missing member = nil error, want error")
+	k := NewKubeMemberController(fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).Build(), 0)
+	if _, err := k.Serving(context.Background(), kmcNS, "ghost"); err == nil {
+		t.Error("Serving of missing member = nil error, want error")
 	}
 }
 
 func TestKubeMemberControllerWaitReadySucceeds(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
-		WithObjects(memberISVC(ptr.To(int32(1)), "Ready")).Build()
+		WithObjects(memberISVC(kmcMember, ptr.To(int32(1)), "Ready"), memberSlice("s1", kmcMember, ptr.To(true))).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
 	if err := k.WaitReady(context.Background(), kmcNS, kmcMember); err != nil {
-		t.Fatalf("WaitReady on a Ready member: %v", err)
+		t.Fatalf("WaitReady on a Serving member: %v", err)
 	}
 }
 
 func TestKubeMemberControllerWaitReadyTimesOut(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
-		WithObjects(memberISVC(ptr.To(int32(1)), "Pending")).Build()
+		WithObjects(memberISVC(kmcMember, ptr.To(int32(1)), "Pending")).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -168,7 +221,7 @@ func TestKubeMemberControllerWaitReadyPhaseError(t *testing.T) {
 // API server names the write after the binary's user agent.
 func TestKubeMemberControllerFieldOwner(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).WithReturnManagedFields().
-		WithObjects(memberISVC(ptr.To(int32(0)), "Stopped")).Build()
+		WithObjects(memberISVC(kmcMember, ptr.To(int32(0)), "Stopped")).Build()
 	k := NewKubeMemberController(c, 10*time.Millisecond)
 
 	replicasOwners := func() []string {
@@ -197,5 +250,45 @@ func TestKubeMemberControllerFieldOwner(t *testing.T) {
 	}
 	if got := replicasOwners(); !slices.Equal(got, []string{inferencev1alpha1.RouterProxyFieldManager}) {
 		t.Errorf("spec.replicas owners after Deactivate = %v, want [%s]", got, inferencev1alpha1.RouterProxyFieldManager)
+	}
+}
+
+// TestActivatorResidentLosesReadyEndpoint: the resident re-check asks whether
+// the member is Serving, not only Ready. A resident whose Service stops
+// listing it as ready is no longer coalesced onto: a request for it is held
+// until the Service routes again.
+func TestActivatorResidentLosesReadyEndpoint(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).WithObjects(
+		memberISVC("judge", ptr.To(int32(1)), modelReadyPhase),
+		memberISVC("coder", ptr.To(int32(0)), "Stopped"),
+		memberSlice("judge-slice", "judge", ptr.To(true)),
+	).Build()
+	act := NewActivator(t.Context(), NewKubeMemberController(c, time.Millisecond), "r", nil)
+	act.resyncInterval = 0
+	pool := testPool("judge")
+	pool.SwapBudget = time.Second
+
+	rel, err := act.Acquire(t.Context(), pool)
+	if err != nil {
+		t.Fatalf("Acquire on the routed resident: %v", err)
+	}
+	rel()
+
+	slice := &discoveryv1.EndpointSlice{}
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: kmcNS, Name: "judge-slice"}, slice); err != nil {
+		t.Fatalf("get slice: %v", err)
+	}
+	slice.Endpoints[0].Conditions.Ready = ptr.To(false)
+	if err := c.Update(t.Context(), slice); err != nil {
+		t.Fatalf("mark endpoint unready: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if rel, err := act.Acquire(ctx, pool); !errors.Is(err, ErrHoldBudgetExceeded) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("Acquire for a resident whose Service no longer routes = %v, want it held to ErrHoldBudgetExceeded", err)
 	}
 }

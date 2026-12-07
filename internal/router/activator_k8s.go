@@ -13,8 +13,10 @@ package router
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,7 +32,7 @@ var routerFieldOwner = client.FieldOwner(inferencev1alpha1.RouterProxyFieldManag
 // kubeMemberController is the production MemberController: it drives ModelPool
 // swaps through the Kubernetes API. It scales a member InferenceService to one
 // replica (the activation commit the ModelPoolReconciler acts on) and polls the
-// member status until it reports Ready.
+// member status and its Service's EndpointSlices until it is Serving.
 //
 // This is the one place the router-proxy talks to the API server. It is only
 // constructed when activation is enabled (--enable-activation), so a router
@@ -85,11 +87,11 @@ func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc st
 	ticker := time.NewTicker(k.pollInterval)
 	defer ticker.Stop()
 	for {
-		phase, err := k.Phase(ctx, namespace, isvc)
+		serving, err := k.Serving(ctx, namespace, isvc)
 		if err != nil {
 			return err
 		}
-		if phase == modelReadyPhase {
+		if serving {
 			return nil
 		}
 		select {
@@ -100,10 +102,35 @@ func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc st
 	}
 }
 
-func (k *kubeMemberController) Phase(ctx context.Context, namespace, isvc string) (string, error) {
+// Serving requires a ready endpoint on top of the Ready phase. The phase turns
+// Ready with the pod, but the Service routes to the pod only once the
+// EndpointSlice controller lists it, which it may batch; a request dispatched
+// in that gap is refused or dropped by the Service (#2647). The slices read are
+// those of the Service the router dials. For a Metal member in relay mode that
+// Service selects the relay pods, so a ready endpoint says the relay is up,
+// not the engine on the Mac.
+func (k *kubeMemberController) Serving(ctx context.Context, namespace, isvc string) (bool, error) {
 	cur := &inferencev1alpha1.InferenceService{}
 	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
-		return "", fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
+		return false, fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
 	}
-	return cur.Status.Phase, nil
+	if cur.Status.Phase != modelReadyPhase {
+		return false, nil
+	}
+	list := &discoveryv1.EndpointSliceList{}
+	if err := k.client.List(ctx, list, client.InNamespace(namespace),
+		client.MatchingLabels{discoveryv1.LabelServiceName: memberServiceName(isvc)}); err != nil {
+		return false, fmt.Errorf("list EndpointSlices of member %s/%s: %w", namespace, isvc, err)
+	}
+	ptrs := make([]*discoveryv1.EndpointSlice, 0, len(list.Items))
+	for i := range list.Items {
+		ptrs = append(ptrs, &list.Items[i])
+	}
+	return len(ReadyEndpoints(ptrs, 0)) > 0, nil
+}
+
+// memberServiceName mirrors sanitizeDNSName in internal/controller, which
+// names the Service the controller creates for an InferenceService.
+func memberServiceName(isvc string) string {
+	return strings.ReplaceAll(isvc, ".", "-")
 }
