@@ -316,3 +316,50 @@ An `oci://` source carries every file in the image already, so
 per file. Use **explicit paths**: a glob cannot be expanded against an OCI
 image, which provides no file listing, and the Model fails loudly rather
 than serving a wrong path.
+
+### Per-file destinations (`spec.fileDestinations`)
+
+A repository may scatter a model's files across subdirectories, while the
+runtime expects all of them in one directory. `spec.fileDestinations` renames
+staged files. The map is keyed by a `spec.files` entry or `spec.mmproj`, and
+valued by the cache-relative path the file stages to. A file with no entry
+keeps the path it derives from.
+
+```yaml
+spec:
+  source: hf://unsloth/Qwen4-35B-A3B-GGUF
+  files:
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+    - mmproj-BF16.gguf
+  mmproj: mmproj-BF16.gguf
+  fileDestinations:
+    mmproj-BF16.gguf: UD-IQ4_XS/mmproj-BF16.gguf
+```
+
+This stages the projector beside the shards, under the name a runtime scans
+one directory for. `spec.fileSha256` keys remain source paths, so a renamed
+file keeps its pinned digest.
+
+The rules:
+
+- Every key must name a `spec.files` entry or `spec.mmproj`.
+- Every value is a `CacheDestPath`: a relative path inside the model's cache
+  directory, with no `..`, no leading or trailing `/`, no tab, carriage return
+  or line feed, and at most 512 characters. Admission rejects a value that
+  does not fit, and resolution re-checks every value fail-closed.
+- Two entries must not stage to one path, and a destination must not equal
+  another file's derived path. Resolution rejects both collisions and fails
+  the Model rather than staging a wrong layout.
+- `spec.fileDestinations` requires `spec.files` and concrete paths. A glob
+  cannot be keyed to an unknown expanded name, and a pre-staged `oci://`
+  artifact carries its own layout, so both are rejected at admission.
+- The cache key derives from the source only, so destinations never change
+  it. Changing a destination later leaves the old-named files in the shared
+  cache directory, the same as any `spec.files` change.
+- A rename changes the prefetch fingerprint, so a completed prefetch runs
+  once more after a destination change. A Model without renames keeps its
+  fingerprint, and an operator upgrade does not re-run its prefetch.
+- Any tooling that computes a Model's staged file set for cache maintenance
+  must resolve destinations too, or it will see renamed files as
+  unreferenced.

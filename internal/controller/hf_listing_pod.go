@@ -212,13 +212,14 @@ func RunListRepoFiles(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("list-repo-files", flag.ContinueOnError)
 	treeURL := flags.String("url", "", "Hub tree API URL to list")
 	filesJSON := flags.String("files", "", "spec.files as a JSON array")
+	destinationsJSON := flags.String("file-destinations", "", "spec.fileDestinations as a JSON object")
 	mmproj := flags.String("mmproj", "", "spec.mmproj")
 	caDir := flags.String("ca-directory", "", "Additional CA certificates")
 	result := flags.String("result", "/dev/termination-log", "Result file")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	msg, err := listRepoFilesResult(ctx, *treeURL, *filesJSON, *mmproj, *caDir)
+	msg, err := listRepoFilesResult(ctx, *treeURL, *filesJSON, *destinationsJSON, *mmproj, *caDir)
 	if err != nil {
 		msg = truncateUTF8(err.Error(), maxListingResultBytes)
 	}
@@ -239,10 +240,16 @@ func truncateUTF8(s string, n int) string {
 	return s[:n]
 }
 
-func listRepoFilesResult(ctx context.Context, treeURL, filesJSON, mmproj, caDir string) (string, error) {
+func listRepoFilesResult(ctx context.Context, treeURL, filesJSON, destinationsJSON, mmproj, caDir string) (string, error) {
 	var files []string
 	if err := json.Unmarshal([]byte(filesJSON), &files); err != nil {
 		return "", fmt.Errorf("decoding --files: %w", err)
+	}
+	var destinations map[string]inferencev1alpha1.CacheDestPath
+	if destinationsJSON != "" {
+		if err := json.Unmarshal([]byte(destinationsJSON), &destinations); err != nil {
+			return "", fmt.Errorf("decoding --file-destinations: %w", err)
+		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if caDir != "" {
@@ -259,15 +266,18 @@ func listRepoFilesResult(ctx context.Context, treeURL, filesJSON, mmproj, caDir 
 		return "", err
 	}
 	var res repoListingResult
-	if plan, err := ResolveFileSet(files, mmproj, hfFilePaths(entries)); err != nil {
+	if plan, err := ResolveFileSet(files, mmproj, hfFilePaths(entries), destinations); err != nil {
 		res.FileSetError = err.Error()
 	} else if plan != nil {
-		staged := make(map[string]bool, len(plan.Files))
-		for _, f := range plan.Files {
+		// Every listed file the set stages, matched by the names the listing
+		// knows: originNames, not the destinations, so a file renamed through
+		// spec.fileDestinations is still reported under its repo path.
+		staged := make(map[string]bool)
+		for _, f := range plan.originNames() {
 			staged[f] = true
 		}
-		// Every listed file the set stages: ResolveFileSet over these alone
-		// expands to the same plan, and hfTotalSize sizes it the same.
+		// ResolveFileSet over these alone expands to the same plan, and
+		// hfTotalSize sizes it the same.
 		for _, e := range entries {
 			if staged[e.Path] {
 				res.Files = append(res.Files, repoListedFile{Path: e.Path, Size: int64(e.Size)})
@@ -310,6 +320,11 @@ func (r *ModelReconciler) buildFileListingJob(model *inferencev1alpha1.Model, tr
 	}
 	if model.Spec.Mmproj != "" {
 		container.Args = append(container.Args, "--mmproj="+model.Spec.Mmproj)
+	}
+	if len(model.Spec.FileDestinations) > 0 {
+		if destinations, err := json.Marshal(model.Spec.FileDestinations); err == nil {
+			container.Args = append(container.Args, "--file-destinations="+string(destinations))
+		}
 	}
 	if auth && model.Spec.SourceSecretRef != nil && model.Spec.SourceSecretRef.Name != "" {
 		container.Env = []corev1.EnvVar{{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{

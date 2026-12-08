@@ -458,7 +458,8 @@ spec:
 
 For a vision model, `spec.mmproj` names the projector; the operator stages it
 into the same cache directory as `spec.files` and adds `--mmproj` to
-llama-server. See
+llama-server. If the mirror's layout scatters a model across subdirectories,
+`spec.fileDestinations` stages the files under one directory. See
 [Serving vision models](/docs/guides/vision-models).
 
 > `hf://org/repo` and bare `org/repo` sources do exist, but they

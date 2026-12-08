@@ -591,26 +591,46 @@ func (r *ModelReconciler) validateMultiFileStagingSource(ctx context.Context, mo
 	if err := validateExplicitFileSources(model); err != nil {
 		return true, r.failInvalidFileSet(ctx, model, err.Error())
 	}
+	// fileDestinations names where each staged artifact lands. An oci://
+	// artifact carries its own layout already, and a prefetchOCI publication
+	// has no stageable layout yet, so both are refused here as well as at
+	// admission (#2654).
+	if len(model.Spec.FileDestinations) > 0 {
+		if isOCISource(model.Spec.Source) {
+			return true, r.failInvalidFileSet(ctx, model, "fileDestinations cannot name destinations for a pre-staged oci:// source")
+		}
+		if model.Spec.PrefetchOCI != nil {
+			return true, r.failInvalidFileSet(ctx, model, "fileDestinations cannot be combined with spec.prefetchOCI")
+		}
+	}
 	// fileSha256 names the expected digest of each staged file. The CEL rules
 	// already constrain the keys and reject globs, but a stale object or a
 	// client that bypassed admission is re-checked here so the download never
 	// builds a gate for a key it cannot resolve (#1978).
-	if len(model.Spec.FileSHA256) > 0 {
-		plan, planErr := ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, nil)
+	if len(model.Spec.FileSHA256) > 0 || len(model.Spec.FileDestinations) > 0 {
+		plan, planErr := ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, nil, model.Spec.FileDestinations)
 		if planErr != nil {
 			return true, r.failInvalidFileSet(ctx, model, planErr.Error())
 		}
 		if plan == nil {
+			if len(model.Spec.FileDestinations) > 0 {
+				return true, r.failInvalidFileSet(ctx, model, "fileDestinations requires spec.files")
+			}
 			return true, r.failInvalidFileSet(ctx, model, "fileSha256 requires spec.files")
 		}
-		staged := make(map[string]struct{}, len(plan.Files))
-		for _, f := range plan.entries() {
-			staged[f] = struct{}{}
-		}
-		for k := range model.Spec.FileSHA256 {
-			if _, ok := staged[k]; !ok {
-				return true, r.failInvalidFileSet(ctx, model,
-					fmt.Sprintf("fileSha256 key %q is not one of the staged files", k))
+		// ResolveFileSet already re-checks the destination keys and their
+		// shapes; fileSha256 keys are not part of the plan, so they get the
+		// membership test here (#1978).
+		if len(model.Spec.FileSHA256) > 0 {
+			staged := make(map[string]struct{}, len(plan.Files))
+			for _, f := range plan.entries() {
+				staged[f] = struct{}{}
+			}
+			for k := range model.Spec.FileSHA256 {
+				if _, ok := staged[k]; !ok {
+					return true, r.failInvalidFileSet(ctx, model,
+						fmt.Sprintf("fileSha256 key %q is not one of the staged files", k))
+				}
 			}
 		}
 	}
@@ -1116,7 +1136,7 @@ func (r *ModelReconciler) reconcileRuntimeResolvedSource(ctx context.Context, mo
 			// The listing pod resolved spec.files against the full listing.
 			err = fileSetErr
 		} else {
-			plan, err = ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, hfFilePaths(repoFiles))
+			plan, err = ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, hfFilePaths(repoFiles), model.Spec.FileDestinations)
 		}
 		if err != nil {
 			model.Status.Phase = PhaseFailed
@@ -1128,7 +1148,7 @@ func (r *ModelReconciler) reconcileRuntimeResolvedSource(ctx context.Context, mo
 		}
 		r.setUnmatchedFilePatterns(model, plan)
 		model.Status.StagedFiles = plan.Files
-		if total, ok := hfTotalSize(repoFiles, plan.Files); ok {
+		if total, ok := hfTotalSize(repoFiles, plan.originNames()); ok {
 			stagedSize = formatBytes(total)
 		}
 	} else {

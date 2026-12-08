@@ -34,6 +34,19 @@ type ModelAttestation struct {
 // +kubebuilder:validation:Pattern=`^[a-fA-F0-9]{64}$`
 type SHA256Digest string
 
+// CacheDestPath is a cache-relative destination for a staged Model file:
+// a relative path inside the model's cache directory, with no leading or
+// trailing "/", no "..", no tab, carriage return or line feed, and at most
+// 512 characters. The pattern is slightly stricter than resolution, which
+// is the exact fail-closed authority: it also refuses any path with a
+// segment that begins with "." (".a/b", "sub/.hidden"), which resolution
+// would accept. That strictness is deliberate: cache-inspection tooling
+// enumerates with ls -1, which hides dotfiles, so a dotfile destination
+// would be invisible to cache maintenance.
+// +kubebuilder:validation:Pattern=`^[^./\t\r\n]$|^[^./\t\r\n]([^.\t\r\n]|\.[^.\t\r\n])*[^/\t\r\n]$`
+// +kubebuilder:validation:MaxLength=512
+type CacheDestPath string
+
 // ModelSpec defines the desired state of Model
 // +kubebuilder:validation:XValidation:rule="has(self.source) || (has(self.files) && self.files.size() > 0 && self.files.all(f, f.matches('^(https?|s3)://')) && !has(self.mmproj))",message="source is required unless every files entry is an absolute http(s) or s3 URL and mmproj is unset"
 // +kubebuilder:validation:XValidation:rule="!((has(self.sha256) && self.sha256.size() > 0) && ((has(self.files) && self.files.size() > 0) || (has(self.mmproj) && self.mmproj.size() > 0) || (has(self.source) && self.source.startsWith('oci://'))))",message="sha256 verifies a single artifact: it cannot be combined with files or mmproj, or with a pre-staged oci:// source (use fileSha256 for multi-file staging)"
@@ -42,6 +55,12 @@ type SHA256Digest string
 // +kubebuilder:validation:XValidation:rule="!has(self.fileSha256) || self.fileSha256.size() == 0 || !has(self.files) || self.files.all(f, f.matches('^(https?|s3)://') || (!f.contains('*') && !f.contains('?') && !f.contains('[')))",message="fileSha256 needs concrete file paths: a glob cannot be keyed to an unknown expanded name"
 // +kubebuilder:validation:XValidation:rule="!has(self.fileSha256) || self.fileSha256.size() == 0 || self.fileSha256.all(k, (has(self.files) && self.files.exists(f, f == k)) || (has(self.mmproj) && self.mmproj == k))",message="every fileSha256 key must name a spec.files entry or spec.mmproj"
 // +kubebuilder:validation:XValidation:rule="!has(self.fileSha256) || self.fileSha256.size() == 0 || self.fileSha256.all(k, !k.matches('[[:space:]]'))",message="fileSha256 keys must not contain whitespace"
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDestinations) || self.fileDestinations.size() == 0 || (has(self.files) && self.files.size() > 0)",message="fileDestinations requires spec.files: it names where each staged artifact lands in the model's cache directory"
+// +kubebuilder:validation:XValidation:rule="!(has(self.fileDestinations) && self.fileDestinations.size() > 0 && (has(self.source) && self.source.startsWith('oci://')))",message="fileDestinations cannot name destinations for a pre-staged oci:// artifact: the artifact carries its own fixed layout"
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDestinations) || self.fileDestinations.size() == 0 || !has(self.files) || self.files.all(f, f.matches('^(https?|s3)://') || (!f.contains('*') && !f.contains('?') && !f.contains('[')))",message="fileDestinations needs concrete file paths: a glob cannot be keyed to an unknown expanded name"
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDestinations) || self.fileDestinations.size() == 0 || self.fileDestinations.all(k, (has(self.files) && self.files.exists(f, f == k)) || (has(self.mmproj) && self.mmproj == k))",message="every fileDestinations key must name a spec.files entry or spec.mmproj"
+// +kubebuilder:validation:XValidation:rule="!has(self.fileDestinations) || self.fileDestinations.size() == 0 || self.fileDestinations.all(k, !k.matches('[[:space:]]'))",message="fileDestinations keys must not contain whitespace"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefetchOCI) || !has(self.fileDestinations) || self.fileDestinations.size() == 0",message="prefetchOCI cannot be combined with fileDestinations: the published artifact layout is not stageable yet"
 // +kubebuilder:validation:XValidation:rule="!has(self.downloadMaxInFlightSize) || (has(self.downloadConcurrency) && self.downloadConcurrency > 1)",message="downloadMaxInFlightSize caps what the downloadConcurrency workers hold at once: it requires downloadConcurrency above 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.downloadConcurrency) || (has(self.files) && self.files.size() > 0 && (!has(self.source) || (!self.source.startsWith('pvc://') && !self.source.startsWith('oci://'))))",message="downloadConcurrency sets how many spec.files the downloader stages at once: it requires spec.files, and a pvc:// or oci:// source is not downloaded"
 // +kubebuilder:validation:XValidation:rule="!(has(self.prefetch) && self.prefetch && has(self.modelCache) && has(self.modelCache.persistence) && self.modelCache.persistence == 'Ephemeral')",message="prefetch cannot be combined with modelCache.persistence Ephemeral: there is no cache volume to stage into"
@@ -313,6 +332,29 @@ type ModelSpec struct {
 	// +kubebuilder:validation:MaxProperties=256
 	// +optional
 	FileSHA256 map[string]SHA256Digest `json:"fileSha256,omitempty"`
+
+	// FileDestinations is an optional per-file destination map for multi-file
+	// staging, keyed by file entry (the exact path or URL in spec.files, or
+	// spec.mmproj) and valued by the cache-relative path the file stages to
+	// inside the model's cache directory. A file with no entry keeps the path
+	// it derives from today. Destinations let one runtime that expects a
+	// single model directory stage a multi-file set under the names it looks
+	// for, instead of the repository's own layout (#2654). It requires
+	// spec.files and concrete file paths: a glob cannot be keyed to an unknown
+	// expanded name, and a pre-staged oci:// artifact carries its own layout,
+	// so both are rejected at admission. Every key must name a spec.files
+	// entry or spec.mmproj, and every value is a CacheDestPath: relative, no
+	// "..", no leading or trailing "/". Collisions — two entries staging to
+	// one path, or a destination equal to another file's derived path —
+	// cannot be spelled in CEL, so resolution re-checks them and fails the
+	// Model rather than staging a wrong layout. spec.fileSha256 keys remain
+	// source paths, so a pinned file keeps its digest when renamed. Any
+	// tooling that computes a Model's staged file set for cache maintenance
+	// must resolve it through these destinations too, or it will see renamed
+	// files as unreferenced.
+	// +kubebuilder:validation:MaxProperties=256
+	// +optional
+	FileDestinations map[string]CacheDestPath `json:"fileDestinations,omitempty"`
 
 	// DownloadConcurrency is how many spec.files and spec.mmproj entries the
 	// downloader stages at once. Unset stages one at a time. A file's close,
