@@ -29,6 +29,7 @@ The operator's controller manager registers `ControllerCollectors` from [`intern
 | `llmkube_inferenceservice_phase` | gauge | `inferenceservice`, `namespace`, `phase` | Current phase of inference services. Value is always 1; use the phase label for filtering. |
 | `llmkube_inferenceservice_ready_duration_seconds` | histogram | `inferenceservice`, `namespace` | Time from InferenceService creation to Ready phase. |
 | `llmkube_inferenceservice_replicas` | gauge | `inferenceservice`, `namespace`, `state` | InferenceService replica counts. Use the state label: ready, desired. |
+| `llmkube_model_cache_orphan_reclaimed_bytes_total` | counter | `claim`, `namespace` | Total bytes of orphaned model cache entries (referenced by no Model) the orphan cache sweep removed, by cache claim. |
 | `llmkube_model_download_duration_seconds` | histogram | `model`, `namespace`, `source_type` | Duration of model download/copy operations. |
 | `llmkube_model_status` | gauge | `model`, `namespace`, `phase` | Current phase of models. Value is always 1; use the phase label for filtering. |
 | `llmkube_modelpool_reclaims_total` | counter | `from`, `namespace`, `pool`, `to` | Total number of ModelPool slot reclaims after the resident member went idle: to spec.default, or released to zero (empty to) under swapPolicy reclaim-down. |

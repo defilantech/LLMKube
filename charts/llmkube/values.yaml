@@ -73,6 +73,15 @@ controllerManager:
   # "0s" means the operator's default, 10m: a Model is never held for good.
   modelReclaimTimeout: "10m"
 
+  # Turns on the orphan cache sweep and sets its grace period (#2169): a cache
+  # entry that no Model has referenced for this long is removed from the
+  # operator's cache claims, for example "168h" (a Go duration: hours, not
+  # days). An entry a Model references again starts over, and one a pod or an
+  # unfinished Job still uses is kept. A claim an InferenceService or a Model
+  # brings with spec.modelCache.claimName is never swept. Empty, the default,
+  # leaves the sweep off.
+  orphanCacheGracePeriod: ""
+
   # Resource limits and requests
   resources:
     limits:

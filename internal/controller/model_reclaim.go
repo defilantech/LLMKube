@@ -400,6 +400,17 @@ func (r *ModelReconciler) localCopyLock(key string) *sync.RWMutex {
 	return lock.(*sync.RWMutex)
 }
 
+// StagerStartLocker is the lock this controller holds while it looks for a
+// writer of a cache directory and creates a prefetch or cleanup Job, for the
+// orphan cache sweep (#2169), which creates a Job that removes cache
+// directories: it has to read the Models and create that Job as one step
+// against the start of a prefetch.
+func (r *ModelReconciler) StagerStartLocker() sync.Locker { return &r.stagerStartMu }
+
+// LocalCopyLock is localCopyLock for the orphan cache sweep, which removes
+// the controller's copy of a local source no Model references any more.
+func (r *ModelReconciler) LocalCopyLock(key string) *sync.RWMutex { return r.localCopyLock(key) }
+
 // controllerCopySharers names what else uses the controller's copy in dir:
 // the other Models, in any namespace, with the same local source, since the
 // copy is keyed by the source alone. As in reclaimUsers, one that is being

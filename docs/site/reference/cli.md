@@ -235,6 +235,11 @@ the operator's Deployment mounts a cache claim, the Models of all namespaces;
 when it may not, it clears nothing and says why. --model and a clear of
 everything remove such a copy like any other entry.
 
+--orphaned acts at once and does not look at what pods use: the entry of a
+deleted Model that a pod still reads is removed with the others. The
+controller's orphan cache sweep (--orphan-cache-grace-period) is the same rule
+with a grace period, and keeps an entry a pod or a Job still uses.
+
 WARNING: Clearing the cache will cause models to be re-downloaded
 when InferenceServices restart or new pods are created.
 
