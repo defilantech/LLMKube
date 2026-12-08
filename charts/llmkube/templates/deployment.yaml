@@ -175,6 +175,9 @@ spec:
         - --dri-render-gid={{ .Values.controllerManager.driRenderGID }}
         {{- end }}
         - --router-proxy-image={{ include "llmkube.routerProxyImage" . }}
+        {{- with (.Values.controllerManager.modelPool | default dict).imagePullerImage }}
+        - --modelpool-image-puller-image={{ . }}
+        {{- end }}
         {{- with .Values.controllerManager.routerProxy.defaultLiteLLMURL }}
         - --default-litellm-url={{ . }}
         {{- end }}

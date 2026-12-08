@@ -24,6 +24,7 @@ import (
 	"sort"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -33,9 +34,11 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -99,6 +102,16 @@ type ModelPoolReconciler struct {
 	// keyed by member name so swap ordering is deterministic without a live
 	// llama-server. Nil in production (the real /slots probe is used).
 	IdleCheck func(ctx context.Context, isvc *inferencev1alpha1.InferenceService) (bool, error)
+
+	// ServerVersion is the control plane's gitVersion. spec.keepImagesPulled
+	// mounts member images as image volumes, so a control plane below the
+	// ImageVolume GA floor gets no puller. Empty leaves the gate open.
+	ServerVersion string
+
+	// ImagePullerImage is the container image the keepImagesPulled DaemonSets
+	// run beside the member image they mount. Empty uses
+	// DefaultImagePullerImage.
+	ImagePullerImage string
 }
 
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=modelpools,verbs=get;list;watch;create;update;patch;delete
@@ -107,6 +120,8 @@ type ModelPoolReconciler struct {
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=inferenceservices,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=inferenceservices/status,verbs=get
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=models,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 
 func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -124,9 +139,20 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Keeping member images pulled (#2648) is independent of who owns the slot,
+	// so it runs on every path, an invalid or metal pool included, for the
+	// members that resolve. A puller only saves a future swap its image pull:
+	// its failure is reported in ImagesPulled and retried, and never holds up
+	// the slot itself.
+	pullCond, pullErr := r.reconcileImagePullers(ctx, pool, members)
+	var pullRetry time.Duration
+	if pullErr != nil {
+		log.Error(pullErr, "keep member images pulled", "pool", pool.Name)
+		pullRetry = modelPoolImagePullerRetry
+	}
 	invalid, reason, messageFormat := validateMembers(pool, members, missing)
 	if len(invalid) > 0 {
-		return r.markInvalidMembers(ctx, pool, members, invalid, reason, messageFormat)
+		return r.markInvalidMembers(ctx, pool, members, invalid, reason, messageFormat, pullCond)
 	}
 
 	// Metal members have no device-plugin GPU gating, so the metal-agent (not
@@ -136,7 +162,9 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if metalMembers, err := r.metalMembers(ctx, pool, members); err != nil {
 		return ctrl.Result{}, err
 	} else if len(metalMembers) > 0 {
-		return r.markMetalUnsupported(ctx, pool, members, metalMembers)
+		res, err := r.markMetalUnsupported(ctx, pool, members, metalMembers, pullCond)
+		res.RequeueAfter = soonerRequeue(res.RequeueAfter, pullRetry)
+		return res, err
 	}
 
 	owner := resolveSlotOwner(pool, members)
@@ -264,8 +292,9 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		result.RequeueAfter = reclaimRequeue
 	}
 	result.RequeueAfter = soonerRequeue(result.RequeueAfter, externalScaleRequeue)
+	result.RequeueAfter = soonerRequeue(result.RequeueAfter, pullRetry)
 	statusOwner := reportedOwner(owner, unreclaimedOwner, deferReason)
-	if err := r.updateStatus(ctx, pool, statusBefore, members, statusOwner, ownerHeld, swapping, deferReason); err != nil {
+	if err := r.updateStatus(ctx, pool, statusBefore, members, statusOwner, ownerHeld, swapping, deferReason, pullCond); err != nil {
 		if apierrors.IsConflict(err) {
 			//nolint:staticcheck // SA1019: keep the rate-limited retry on a write conflict; RequeueAfter would swap backoff for a fixed delay.
 			return ctrl.Result{Requeue: true}, nil
@@ -887,7 +916,7 @@ func (r *ModelPoolReconciler) metalMembers(ctx context.Context, pool *inferencev
 // markMetalUnsupported reports a pool as unmanageable because one or more members
 // are metal-backed. The reconciler makes no replica changes in this state, so it
 // cannot cause a two-resident situation on a host it cannot GPU-gate.
-func (r *ModelPoolReconciler) markMetalUnsupported(ctx context.Context, pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, metal []string) (ctrl.Result, error) {
+func (r *ModelPoolReconciler) markMetalUnsupported(ctx context.Context, pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, metal []string, pullCond *metav1.Condition) (ctrl.Result, error) {
 	before := pool.DeepCopy()
 
 	memberStatuses := make([]inferencev1alpha1.ModelPoolMemberStatus, 0, len(pool.Spec.Members))
@@ -910,6 +939,7 @@ func (r *ModelPoolReconciler) markMetalUnsupported(ctx context.Context, pool *in
 		Message:            fmt.Sprintf("Metal-backed members are not supported in v1 (k8s GPU gating only): %v", metal),
 		ObservedGeneration: pool.Generation,
 	})
+	setImagesPulledCondition(pool, pullCond)
 
 	if apiequality.Semantic.DeepEqual(before.Status, pool.Status) {
 		return ctrl.Result{}, nil
@@ -934,7 +964,7 @@ func (r *ModelPoolReconciler) markMetalUnsupported(ctx context.Context, pool *in
 // whatever its own status still reports from before a drain, so the pool
 // reports it pending rather than resident, and the activation the hold
 // deferred stays recorded (#2578).
-func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, owner string, ownerHeld, swapping bool, deferReason string) error {
+func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, owner string, ownerHeld, swapping bool, deferReason string, pullCond *metav1.Condition) error {
 	memberStatuses := make([]inferencev1alpha1.ModelPoolMemberStatus, 0, len(pool.Spec.Members))
 	for _, m := range pool.Spec.Members {
 		name := m.InferenceServiceRef.Name
@@ -1024,6 +1054,7 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		Message:            "All members are k8s GPU-gated",
 		ObservedGeneration: pool.Generation,
 	})
+	setImagesPulledCondition(pool, pullCond)
 
 	pool.Status.ObservedGeneration = pool.Generation
 	r.observeResidency(pool, owner)
@@ -1034,7 +1065,7 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 	return r.Status().Patch(ctx, pool, client.MergeFrom(before))
 }
 
-func (r *ModelPoolReconciler) markInvalidMembers(ctx context.Context, pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, invalid []string, reason, messageFormat string) (ctrl.Result, error) {
+func (r *ModelPoolReconciler) markInvalidMembers(ctx context.Context, pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, invalid []string, reason, messageFormat string, pullCond *metav1.Condition) (ctrl.Result, error) {
 	before := pool.DeepCopy()
 	// Hold for every reason: an invalid pool drains nothing, so a router
 	// activation scaled up here would otherwise start next to the resident
@@ -1064,6 +1095,7 @@ func (r *ModelPoolReconciler) markInvalidMembers(ctx context.Context, pool *infe
 		Message:            fmt.Sprintf(messageFormat, invalid),
 		ObservedGeneration: pool.Generation,
 	})
+	setImagesPulledCondition(pool, pullCond)
 
 	if apiequality.Semantic.DeepEqual(before.Status, pool.Status) {
 		return ctrl.Result{RequeueAfter: modelPoolSwapRequeue}, nil
@@ -1205,6 +1237,16 @@ func (r *ModelPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&inferencev1alpha1.InferenceService{},
 			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsForInferenceService),
+		).
+		// keepImagesPulled (#2648): a puller's rollout reports through
+		// ImagesPulled, and a member Deployment re-rendered with a new image
+		// re-renders its puller. Only a spec change can re-render one, so the
+		// Deployment's status churn during a swap is filtered out.
+		Owns(&appsv1.DaemonSet{}).
+		Watches(
+			&appsv1.Deployment{},
+			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsForDeployment),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
 		Named("modelpool").
 		Complete(r)

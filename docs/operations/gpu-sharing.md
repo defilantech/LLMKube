@@ -651,6 +651,74 @@ It only helps if the requests you want to ignore give up before the delay ends.
 A probe that waits for its response (a 30-second timeout, say) is still held
 when a 5-second delay is up and swaps the slot like any other request.
 
+### keepImagesPulled: keeping a stopped member's image on the node
+
+A member that is not resident runs no Pod, so nothing on the node references
+its image and the kubelet's image garbage collection is free to remove it. A
+member whose image changes while it is stopped (a new `spec.image`, or a new
+operator default after an upgrade) does not pull it until its next swap. Either
+way the pull happens inside the swap and counts toward `swapBudget`: a 15 GB
+runtime image can take a minute, and a pull that outlasts the budget abandons
+the swap and fails the held requests with `503`.
+
+`keepImagesPulled: true` keeps every member's runtime image pulled ahead of the
+swap:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+metadata:
+  name: pro2000
+spec:
+  swapPolicy: reclaim
+  default: d3-flash
+  keepImagesPulled: true
+  members:
+    - inferenceServiceRef:
+        name: d3-flash
+    - inferenceServiceRef:
+        name: clairic-flash
+```
+
+For each member the operator runs a DaemonSet named `<pool>-pull-<member>`,
+owned by the pool. Its Pods mount the member's runtime image as a read-only
+[image volume](https://kubernetes.io/docs/concepts/storage/volumes/#image) and
+run only a `pause` container, so the kubelet pulls the image and keeps it
+referenced. Nothing from the member image ever runs, so an image without a
+shell works.
+
+- **Where it pulls:** on every node the member's Pod could schedule to. The
+  image, pull policy, image pull secrets, node selector, node affinity and
+  tolerations are read from the member's own Deployment, which the
+  InferenceService controller keeps at zero replicas while the member is
+  stopped. The GPU request, priority class, scheduler and runtime class are
+  not copied: the puller never competes for the slot it is warming.
+- **Image changes:** when the member's Deployment changes image, its puller
+  rolls out surge-first, so the new image is pulled before the old Pod (and
+  its hold on the old image) goes away.
+- **Cost:** node disk for every member image, a few MiB of memory per puller
+  Pod. No GPU.
+- **Status:** the pool's `ImagesPulled` condition is `True` once every puller
+  Pod is available, and otherwise `False` with a reason naming the members:
+  `Pulling`, `NoSchedulableNode` (no node matches the member's placement),
+  `MemberNotRendered` (the member has no Deployment yet, for example a
+  multi-node member), `DaemonSetNameTaken` (a DaemonSet the pool does not own
+  already has the name; the pool never overwrites it),
+  `ImageVolumeUnsupported`, or `ReconcileFailed` (the API server refused a
+  puller write, for example a policy that denies DaemonSets; retried every
+  30 seconds). A puller problem never holds up a swap: the pool manages its
+  slot exactly as it would with the option off.
+- **Requirements:** Kubernetes 1.36 or later (ImageVolume GA) with containerd
+  2.1.0+ or CRI-O 1.31+ on the nodes. Below 1.36 the operator creates no
+  puller and reports `ImageVolumeUnsupported`.
+- **Air-gapped clusters:** the `pause` image defaults to
+  `registry.k8s.io/pause:3.10`. Point it at a mirror with the controller flag
+  `--modelpool-image-puller-image`, or the chart value
+  `controllerManager.modelPool.imagePullerImage`.
+
+Turning the option off, or removing a member from `spec.members`, deletes the
+matching pullers.
+
 ### A pooled router runs one replica
 
 When any backend resolves to a ModelPool member, the operator pins the router

@@ -211,6 +211,14 @@ controllerManager:
     #   defaultLiteLLMURL: "http://litellm.litellm.svc.cluster.local:4000"
     defaultLiteLLMURL: ""
 
+  # ModelPool settings.
+  modelPool:
+    # Image the spec.keepImagesPulled DaemonSets run beside the member image
+    # they mount (#2648). It only has to stay running. Empty keeps the
+    # controller's default, registry.k8s.io/pause:3.10; set a mirror for an
+    # air-gapped cluster.
+    imagePullerImage: ""
+
 # Service account configuration
 serviceAccount:
   # Specifies whether a service account should be created

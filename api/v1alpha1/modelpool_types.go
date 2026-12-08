@@ -103,6 +103,12 @@ const (
 	// activates the member; the condition names the member and the manager, and
 	// clears after a quiet period with no further outside scale-up.
 	ConditionModelPoolExternallyScaled = "ExternallyScaled"
+
+	// ConditionModelPoolImagesPulled reports spec.keepImagesPulled (#2648). It is
+	// True when every member's runtime image is pulled on every node its Pod
+	// can schedule to, and False, naming the members, while a pull is pending
+	// or cannot run. It is absent when keepImagesPulled is off.
+	ConditionModelPoolImagesPulled = "ImagesPulled"
 )
 
 // Field managers LLMKube writes a pool member's spec.replicas under. The pool
@@ -218,6 +224,21 @@ type ModelPoolSpec struct {
 	// +kubebuilder:default="300s"
 	// +optional
 	ReclaimAfter *metav1.Duration `json:"reclaimAfter,omitempty"`
+
+	// KeepImagesPulled keeps every member's runtime container image pulled on
+	// each node the member's Pod can schedule to, including while the member
+	// is held at zero replicas. A member that runs no Pod holds no reference to
+	// its image, so the kubelet's image garbage collection may remove it, and
+	// an image changed through spec.image or a new operator default is not
+	// pulled until the next swap, where the pull counts toward swapBudget.
+	// When true, the operator runs one DaemonSet per member, owned by the
+	// pool, whose Pods mount the member's image as a read-only image volume
+	// and run nothing else; it follows the member's image and scheduling
+	// constraints as they change. It costs node disk, not GPU. Requires
+	// Kubernetes >= 1.36 (ImageVolume GA) and a node runtime that serves image
+	// volumes. Defaults to false.
+	// +optional
+	KeepImagesPulled bool `json:"keepImagesPulled,omitempty"`
 }
 
 // ModelPoolMemberStatus reports the observed state of one pool member.

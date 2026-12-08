@@ -159,6 +159,17 @@
             "digest": { "type": "string" },
             "defaultLiteLLMURL": { "type": "string" }
           }
+        },
+        "modelPool": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "ModelPool settings.",
+          "properties": {
+            "imagePullerImage": {
+              "type": "string",
+              "description": "Image the ModelPool spec.keepImagesPulled DaemonSets run beside the member image they mount. Empty keeps the controller default (registry.k8s.io/pause:3.10)."
+            }
+          }
         }
       }
     },

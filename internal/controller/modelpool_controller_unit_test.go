@@ -12,11 +12,13 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -667,4 +669,26 @@ func TestApplyReclaimOwnerReclaimDown(t *testing.T) {
 			t.Fatalf("with-default: owner=%q want %q", owner, reclaimDefault)
 		}
 	})
+}
+
+// #2648: the puller name is also its selector label, so it must fit a label
+// value however long the pool and member names are, and stay distinct.
+func TestImagePullerNameFitsALabelValue(t *testing.T) {
+	long := strings.Repeat("m", 60)
+	a := imagePullerName("pool", long+"-a")
+	b := imagePullerName("pool", long+"-b")
+	for _, name := range []string{a, b} {
+		if len(name) > 63 {
+			t.Fatalf("imagePullerName = %q (%d chars), want <= 63", name, len(name))
+		}
+		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+			t.Fatalf("imagePullerName = %q is not a DNS-1123 label: %v", name, errs)
+		}
+	}
+	if a == b {
+		t.Fatalf("members %q and %q share the puller name %q", long+"-a", long+"-b", a)
+	}
+	if got := imagePullerName("pro2000", "d3-flash"); got != "pro2000-pull-d3-flash" {
+		t.Fatalf("imagePullerName(pro2000, d3-flash) = %q, want pro2000-pull-d3-flash", got)
+	}
 }
