@@ -222,6 +222,15 @@ func (a *Activator) Acquire(ctx context.Context, p *BackendPool) (func(), error)
 // is warm. A swap already in flight is still waited on in both modes, because
 // the incumbent is unloading and cannot serve the request either way.
 func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode string) (func(), error) {
+	return a.acquire(ctx, p, mode, false)
+}
+
+// acquire is AcquireWithMode. skipSwapDelay lets this caller start a swap
+// without waiting out spec.swapDelay: the proxy sets it when it re-holds a
+// request whose dispatch was refused after its first hold. That request was
+// already admitted, so it is not the probe the delay protects the resident
+// from, and holding it for the delay again would only add latency.
+func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, skipSwapDelay bool) (func(), error) {
 	member := p.Member
 
 	a.mu.Lock()
@@ -242,6 +251,9 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 	// wanted for spec.swapDelay. The run of held requests this one joined
 	// cannot end while it is registered, so the time is fixed here.
 	swapAllowedAt := pr.waitingSince[member].Add(p.SwapDelay)
+	if skipSwapDelay {
+		swapAllowedAt = time.Time{}
+	}
 	var delayTimer *time.Timer
 	var delayC <-chan time.Time
 	defer func() {

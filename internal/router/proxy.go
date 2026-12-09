@@ -1059,20 +1059,23 @@ func (p *Proxy) attemptBackend(
 	// never aborts an in-progress load. The dispatch clock below starts only
 	// after the member is resident, so the swap wait never eats the generation
 	// budget.
-	hold := func() error {
+	//
+	// rehold marks the hold after a refused dispatch: it skips spec.swapDelay,
+	// since the request was already admitted by the first hold.
+	hold := func(rehold bool) error {
 		if !pooled {
 			return nil
 		}
 		holdCtx, holdCancel := context.WithDeadline(ctx, holdDeadline)
 		defer holdCancel()
-		rel, aerr := p.activator.AcquireWithMode(holdCtx, b.Pool, dec.PoolActivation)
+		rel, aerr := p.activator.acquire(holdCtx, b.Pool, dec.PoolActivation, rehold)
 		if aerr != nil {
 			return aerr
 		}
 		release = rel
 		return nil
 	}
-	if aerr := hold(); aerr != nil {
+	if aerr := hold(false); aerr != nil {
 		return nil, aerr, nil, nil
 	}
 
@@ -1165,7 +1168,7 @@ func (p *Proxy) attemptBackend(
 		// arriving while this one is held reaches the hold too instead of
 		// being skipped as unhealthy.
 		p.disp.clearQuarantine(b.Name)
-		aerr := hold()
+		aerr := hold(true)
 		if held != nil {
 			held()
 		}
