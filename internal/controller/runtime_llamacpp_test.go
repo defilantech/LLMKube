@@ -1056,4 +1056,38 @@ func TestResolveStagedCompanions_FileDestinations(t *testing.T) {
 			t.Errorf("mmprojPath = %q, want %q", mmprojPath, want)
 		}
 	})
+
+	// draftModel names a spec.files entry (#1495), so a destination rename
+	// must follow it or -md points at a path nothing was staged under.
+	sdIsvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			SpeculativeDecoding: &inferencev1alpha1.SpeculativeDecodingSpec{
+				Type:       "draft-dflash",
+				DraftModel: "drafts/dflash.gguf",
+			},
+		},
+	}
+	newDraftModel := func(dests map[string]inferencev1alpha1.CacheDestPath) *inferencev1alpha1.Model {
+		m := newModel(dests)
+		m.Spec.Files = append(m.Spec.Files, "drafts/dflash.gguf")
+		return m
+	}
+
+	t.Run("a renamed draft model resolves under its destination", func(t *testing.T) {
+		m := newDraftModel(map[string]inferencev1alpha1.CacheDestPath{
+			"drafts/dflash.gguf": "dflash.gguf",
+		})
+		draftPath, _ := resolveStagedCompanions(sdIsvc, m, modelPath, "")
+		if want := "/models/default-m/dflash.gguf"; draftPath != want {
+			t.Errorf("draftPath = %q, want %q", draftPath, want)
+		}
+	})
+
+	t.Run("a draft model without a destination keeps its derived path", func(t *testing.T) {
+		draftPath, _ := resolveStagedCompanions(sdIsvc, newDraftModel(nil), modelPath, "")
+		if want := "/models/default-m/drafts/dflash.gguf"; draftPath != want {
+			t.Errorf("draftPath = %q, want %q", draftPath, want)
+		}
+	})
 }

@@ -236,7 +236,10 @@ func resolveStagedCompanions(isvc *inferencev1alpha1.InferenceService, model *in
 	}
 	if draftPathOut == "" {
 		if sd := isvc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModel != "" {
-			draftPathOut = stagedCachePath(baseDir, sd.DraftModel)
+			// The drafter names a spec.files entry, so a destination
+			// rename follows it (#2654): stagedNameFor resolves the
+			// declared destination, else the path the entry derives.
+			draftPathOut = stagedCachePath(baseDir, stagedNameFor(model, sd.DraftModel))
 		}
 	}
 	return draftPathOut, mmprojPath
