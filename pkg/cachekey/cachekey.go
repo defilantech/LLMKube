@@ -29,6 +29,7 @@ package cachekey
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strings"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -84,13 +85,36 @@ func EffectiveKey(model *inferencev1alpha1.Model) string {
 	return ""
 }
 
-// ModelSourceKey includes explicit file origins so replacing an artifact URL
-// cannot reuse a different repository's cached bytes under IfNotPresent.
+// ModelSourceKey includes explicit file origins and per-file destinations so
+// replacing an artifact URL, or staging different files under the same
+// cache-relative name, cannot reuse another origin's (or another rename's)
+// cached bytes under IfNotPresent.
 func ModelSourceKey(model *inferencev1alpha1.Model) string {
+	key := model.Spec.Source
 	for _, entry := range model.Spec.Files {
 		if strings.Contains(entry, "://") {
-			return Compute(model.Spec.Source + "\n" + strings.Join(model.Spec.Files, "\n"))
+			key = model.Spec.Source + "\n" + strings.Join(model.Spec.Files, "\n")
+			break
 		}
 	}
-	return Compute(model.Spec.Source)
+	if pairs := destinationPairs(model.Spec.FileDestinations); len(pairs) > 0 {
+		key += "\n" + strings.Join(pairs, "\n")
+	}
+	return Compute(key)
+}
+
+// destinationPairs renders spec.fileDestinations as sorted
+// "source -> destination" lines, the key material that keeps two Models
+// renaming files differently out of one cache directory. Models without
+// destinations return no pairs and keep their source-only key.
+func destinationPairs(destinations map[string]inferencev1alpha1.CacheDestPath) []string {
+	if len(destinations) == 0 {
+		return nil
+	}
+	pairs := make([]string, 0, len(destinations))
+	for source, dest := range destinations {
+		pairs = append(pairs, source+" -> "+string(dest))
+	}
+	sort.Strings(pairs)
+	return pairs
 }

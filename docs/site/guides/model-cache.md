@@ -816,9 +816,11 @@ file keeps its pinned digest.
 - `spec.fileDestinations` requires `spec.files` and concrete paths: a glob
   cannot be keyed to an unknown expanded name, and a pre-staged `oci://`
   artifact carries its own layout. Both are rejected at admission.
-- The cache key derives from the source only, so destinations never change
-  it. Changing a destination later leaves the old-named files in the shared
-  cache directory, the same as any `spec.files` change.
+- The cache key derives from the source plus the sorted `source -> destination`
+  pairs of `spec.fileDestinations`, so two Models renaming files differently
+  never share a cache directory. Changing a destination moves the Model to a
+  new cache directory and re-stages there; the old directory keeps its files,
+  the same as any `spec.files` change.
 - A rename changes the prefetch fingerprint, so a completed prefetch runs
   once more after a destination change. A Model without renames keeps its
   fingerprint, and an operator upgrade does not re-run its prefetch.
