@@ -24,6 +24,7 @@ import (
 	"sort"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -59,6 +60,12 @@ const modelPoolReclaimPoll = 30 * time.Second
 // but spec.reclaimAfter is unset (the CRD default also supplies 300s; this
 // guards direct API writes and unit construction).
 const defaultReclaimAfter = 300 * time.Second
+
+// eventReasonForcedSwap is the Normal event raised on the pool on the pass
+// where the member pinned by spec.activeMember becomes the reported resident
+// (#2533). One event per transition; a deferred or still-loading swap reports
+// through the SwapDeferred condition and pendingMember instead.
+const eventReasonForcedSwap = "ForcedSwap"
 
 // ModelPoolReconciler enforces the exclusive-slot invariant for a ModelPool:
 // at most one member InferenceService is resident (Ready) at a time, and the
@@ -273,8 +280,33 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		log.Error(err, "update ModelPool status")
 		return ctrl.Result{}, err
 	}
+	r.reportForcedSwap(pool, statusBefore, members)
 	r.reportExternalScale(pool, externalScale)
 	return result, nil
+}
+
+// reportForcedSwap raises the one Normal ForcedSwap event for the pass in
+// which the member pinned by spec.activeMember became the reported resident
+// (#2533), so the audit trail names why the slot moved. A deferred or
+// still-loading swap raises nothing (the SwapDeferred condition and
+// pendingMember report those); the pass after the flip is silent because the
+// baseline already names the resident.
+func (r *ModelPoolReconciler) reportForcedSwap(
+	pool, before *inferencev1alpha1.ModelPool,
+	members map[string]*inferencev1alpha1.InferenceService,
+) {
+	if r.Recorder == nil || pool.Spec.ActiveMember == "" ||
+		pool.Status.ResidentMember != pool.Spec.ActiveMember ||
+		before.Status.ResidentMember == pool.Status.ResidentMember {
+		return
+	}
+	note := fmt.Sprintf("Member %q owns the shared GPU slot: spec.activeMember names it", pool.Status.ResidentMember)
+	if before.Status.ResidentMember != "" {
+		note = fmt.Sprintf("Member %q replaces %q as the resident named by spec.activeMember",
+			pool.Status.ResidentMember, before.Status.ResidentMember)
+	}
+	r.Recorder.Eventf(pool, members[pool.Status.ResidentMember], corev1.EventTypeNormal,
+		eventReasonForcedSwap, "Reconcile", "%s", note)
 }
 
 // resolveMembers loads the member InferenceServices, returning the resolved set
@@ -356,6 +388,19 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 	// the slot resolves the way a cold pool resolves it (#2309).
 	if _, ok := members[resident]; !ok && resident != "" {
 		resident = ""
+	}
+
+	// #2533: spec.activeMember pins the slot. While it names a member the pool
+	// resolves, that member owns the slot and every other member drains, giving
+	// operators a deterministic way to force a model resident for experimentation
+	// or troubleshooting. The pin outranks fresh activations, pending swaps,
+	// spec.default, and declaration order; activations of other members are
+	// reverted on the next pass. An unresolvable name (the member was removed
+	// from spec.members after admission) falls through to the rules below.
+	if active := pool.Spec.ActiveMember; active != "" {
+		if _, ok := members[active]; ok {
+			return active
+		}
 	}
 
 	// requested = members currently scaled up, in declaration order.
@@ -530,6 +575,17 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 	owner string,
 ) (string, time.Duration) {
 	log := logf.FromContext(ctx)
+
+	// #2533: a pinned slot is not reclaimed: the force holds the slot until the
+	// operator moves or clears it. The idle clock resets so that releasing the
+	// force starts a fresh reclaim grace rather than reclaiming on the first
+	// poll after release.
+	if active := pool.Spec.ActiveMember; active != "" {
+		if _, ok := members[active]; ok {
+			pool.Status.ResidentIdleSince = nil
+			return owner, 0
+		}
+	}
 
 	def := pool.Spec.Default
 	// Releasing to zero is an explicit opt-in (#1896): reclaim with no default
@@ -1154,7 +1210,13 @@ func (r *ModelPoolReconciler) settleOwner(
 	if err != nil {
 		return false, err
 	}
-	if othersClear && ownClear {
+	// The co-residence gate exists for an owner that is starting: it waits for
+	// the incumbent's Pods to clear before scaling up. An owner already serving
+	// as the recorded resident is not starting, so it keeps the slot even while
+	// another member's Pods are still present (#2533).
+	runningOwner := pool.Status.ResidentMember == owner &&
+		memberReady(members[owner]) && !drainedByPool(members[owner])
+	if (othersClear || runningOwner) && ownClear {
 		return false, r.scaleOwner(ctx, statusBefore, members, owner, 1)
 	}
 	if replicasOf(members[owner]) >= 1 {

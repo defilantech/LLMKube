@@ -987,6 +987,7 @@ Priority 0 columns show in `kubectl get`; the others only with `-o wide`.
 | Name | Type | JSONPath | Priority | Description |
 | --- | --- | --- | --- | --- |
 | Policy | `string` | `.spec.swapPolicy` | 0 |  |
+| Active | `string` | `.spec.activeMember` | 0 |  |
 | Resident | `string` | `.status.residentMember` | 0 |  |
 | Phase | `string` | `.status.phase` | 0 |  |
 | Age | `date` | `.metadata.creationTimestamp` | 0 |  |
@@ -997,9 +998,10 @@ spec defines the desired state of ModelPool
 
 | Field | Type | Required | Default | Validation | Description |
 | --- | --- | --- | --- | --- | --- |
+| `spec.activeMember` | string |  |  | max length 253 | ActiveMember names the member that should own the shared GPU slot while it is set. When it names a member of Members, the pool makes that member the owner: every other member is drained to zero replicas, subject to the usual idle gate (a busy incumbent defers the swap), and the named member loads once the incumbent's Pods are gone. Activations of other members are reverted on the next pass, so requests held for them wait out SwapBudget and then fail with 503 + Retry-After. Reclaim policies do not move the slot while ActiveMember is set. Clearing the field (empty string or removed) releases the force: normal selection resumes, the forced member keeps the slot once it is resident, and a swap still in flight completes. Admission keeps the name inside Members; if the named member's InferenceService is deleted the pool reports it missing and goes Degraded until the reference resolves or the force is cleared. It outranks Default while it is set. Must name one of the members' InferenceServiceRef names. |
 | `spec.default` | string |  |  |  | Default names the member to warm on a cold pool (before any request has picked an owner). When empty, the first request to arrive selects the owner. Must match one of the members' InferenceServiceRef names. Must be empty when SwapPolicy is "reclaim-down", which releases the slot to zero rather than returning it to a default. |
 | `spec.gpu` | integer (int32) |  | `1` | min 0 | GPU is the number of GPUs the shared slot occupies. Informational for the pool invariant (members declare their own resource requests); recorded so operators can see the slot size at a glance. |
-| `spec.members` | array of object | yes |  | min items 1 | Members lists the InferenceServices that share the pool's GPU slot. Each member is an ordinary single-model InferenceService with its own image, context size, and runtime. The pool owns each member's spec.replicas: leave it out of GitOps manifests, or every sync that restores it is read as a request for that member (docs/operations/gpu-sharing.md, "GitOps"). |
+| `spec.members` | array of object | yes |  | min items 1; max items 32 | Members lists the InferenceServices that share the pool's GPU slot. Each member is an ordinary single-model InferenceService with its own image, context size, and runtime. The pool owns each member's spec.replicas: leave it out of GitOps manifests, or every sync that restores it is read as a request for that member (docs/operations/gpu-sharing.md, "GitOps"). |
 | `spec.members[].inferenceServiceRef` | object | yes |  |  | InferenceServiceRef references the member InferenceService by name. The InferenceService must live in the same namespace as the ModelPool. |
 | `spec.members[].inferenceServiceRef.name` | string |  | `""` |  | Name of the referent. This field is effectively required, but due to backwards compatibility is allowed to be empty. Instances of this type with an empty value here are almost certainly wrong. More info: `https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names` |
 | `spec.nodeSelector` | map of string |  |  |  | NodeSelector pins the shared slot to a node (or node class). All members are expected to schedule onto the same node so they contend for the same device memory. Mirrors a standard Kubernetes node selector. |

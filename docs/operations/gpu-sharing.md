@@ -156,8 +156,8 @@ to land on that node so they genuinely contend for the same device memory.
 
 ```
 $ kubectl get modelpool coder-pool
-NAME          POLICY   RESIDENT      PHASE   AGE
-coder-pool    sticky   coder-small   Ready   4m
+NAME          POLICY   ACTIVE        RESIDENT      PHASE   AGE
+coder-pool    sticky                 coder-small   Ready   4m
 
 $ kubectl get isvc coder-small coder-large
 NAME          PHASE     ...
@@ -339,6 +339,78 @@ Two edits belong in the same apply:
 - **The `ModelRouter` rule.** A backend counts as pooled only while the pool
   lists it. Until the router's config catches up it can still scale the member
   to one, and once it is gone from the pool nothing scales it back down.
+
+### Forcing the resident: `spec.activeMember`
+
+Requests through the router pick the slot's owner, and a manual `kubectl scale`
+of a member does too (above). When you want to pick the owner directly, for
+experimentation or troubleshooting, set `spec.activeMember` to a member's name:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+metadata:
+  name: coder-pool
+spec:
+  gpu: 1
+  swapPolicy: sticky          # any policy works; see below for what the force does to it
+  default: coder-small
+  activeMember: coder-large   # force coder-large into the slot
+  members:
+    - inferenceServiceRef: {name: coder-small}
+    - inferenceServiceRef: {name: coder-large}
+```
+
+While `activeMember` names one of the pool's members, that member owns the
+shared GPU slot and every other member is drained to `replicas: 0`. The drain
+keeps the usual idle gate: an incumbent with requests in flight defers the swap
+(`SwapDeferred=True`, reason `PodsBusy`) instead of being scaled down, and the
+forced member loads once the incumbent's Pods are gone. Progress reads like any
+other swap: `status.pendingMember` names the target while it loads,
+`status.residentMember` flips once it reports Ready, and the pool raises one
+`Normal ForcedSwap` event on the pass where the forced member becomes the
+resident. The field lives in `spec`, so the force survives a controller
+restart and belongs in the manifest like `default` does.
+
+The force outranks `default` while it is set: on a cold pool the forced member
+warms instead of the default, and under `reclaim` or `reclaim-down` the idle
+reclaim does not move the slot. Requests routed to other members still activate
+them, but the pool drains those members back on the next pass (subject to the
+same idle gate), so a request held for a non-forced member waits out
+`swapBudget` (below) and then fails with `503` + `Retry-After` like any swap
+that does not complete.
+
+The force is inert on a metal-backed pool: the pool reports
+`MetalSupported=False` (reason `MetalMembersUnsupported`) and goes Degraded,
+and the pin does not move the slot. Independently, `spec.members` holds at
+most 32 members.
+
+Release the force by setting `activeMember` back to the empty string, or by
+removing the field: normal swap selection resumes and the reclaim idle clock
+starts over. The forced member keeps the slot once it is resident; a swap still
+in flight when you release completes, so the forced member still takes the
+slot. The API server rejects an `activeMember` that does not name one of
+`members`, so when you drop a member from the pool, repoint or clear the force
+in the same edit. If the named member's InferenceService is deleted while its
+name stays in `members`, the pool takes its existing missing-member path:
+`Phase=Degraded` with `MembersValid=False` (reason `MissingMembers`), nothing
+drained and no owner selected, until the reference resolves or the force is
+cleared. The departing member itself is left alone, as [Removing a
+member](#removing-a-member-stop-it-yourself) describes.
+
+The CLI sets the same field:
+
+```sh
+# Force coder-large into the slot, draining coder-small as it goes idle
+llmkube pool swap coder-pool --member coder-large
+
+# Release the force (normal swap selection resumes)
+llmkube pool swap coder-pool --member ""
+```
+
+The CLI patches `spec.activeMember` directly, and a `kubectl apply` of a
+manifest that omits the field leaves that force in place. Add `activeMember`
+to the manifest to keep the force reproducible under GitOps.
 
 ### Sticky is the default policy, and it means what it says
 

@@ -136,6 +136,7 @@ type ModelPoolMember struct {
 //
 // +kubebuilder:validation:XValidation:rule="!(has(self.swapPolicy) && self.swapPolicy == 'reclaim-down' && has(self.default) && size(self.default) > 0)",message="swapPolicy reclaim-down releases the slot to zero and cannot be combined with default, which would warm it straight back up; use swapPolicy reclaim to return the slot to default instead"
 // +kubebuilder:validation:XValidation:rule="!has(self.swapDelay) || duration(self.swapDelay) < (has(self.swapBudget) ? duration(self.swapBudget) : duration('300s'))",message="swapDelay must be shorter than swapBudget: the delay counts toward the budget, so a request held for it could never start a swap"
+// +kubebuilder:validation:XValidation:rule="!has(self.activeMember) || size(self.activeMember) == 0 || self.members.exists(m, m.inferenceServiceRef.name == self.activeMember)",message="activeMember must name one of the pool's members; set it to an empty string or remove it to release the forced member"
 type ModelPoolSpec struct {
 	// NodeSelector pins the shared slot to a node (or node class). All members
 	// are expected to schedule onto the same node so they contend for the same
@@ -169,6 +170,7 @@ type ModelPoolSpec struct {
 	// as a request for that member (docs/operations/gpu-sharing.md, "GitOps").
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	Members []ModelPoolMember `json:"members"`
 
@@ -179,6 +181,25 @@ type ModelPoolSpec struct {
 	// rather than returning it to a default.
 	// +optional
 	Default string `json:"default,omitempty"`
+
+	// ActiveMember names the member that should own the shared GPU slot while
+	// it is set. When it names a member of Members, the pool makes that member
+	// the owner: every other member is drained to zero replicas, subject to the
+	// usual idle gate (a busy incumbent defers the swap), and the named member
+	// loads once the incumbent's Pods are gone. Activations of other members
+	// are reverted on the next pass, so requests held for them wait out
+	// SwapBudget and then fail with 503 + Retry-After. Reclaim policies do not
+	// move the slot while ActiveMember is set. Clearing the field (empty string
+	// or removed) releases the force: normal selection resumes, the forced member
+	// keeps the slot once it is resident, and a swap still in flight completes.
+	// Admission keeps the name inside Members; if the named member's
+	// InferenceService is deleted the pool reports it missing and goes Degraded
+	// until the reference resolves or the force is cleared.
+	// It outranks Default while it is set. Must name one of the members'
+	// InferenceServiceRef names.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ActiveMember string `json:"activeMember,omitempty"`
 
 	// SwapBudget bounds how long the router holds a cross-model request open
 	// while it drains the incumbent and cold-loads the target member. It is
@@ -306,6 +327,7 @@ type ModelPoolStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=mpool
 // +kubebuilder:printcolumn:name="Policy",type=string,JSONPath=`.spec.swapPolicy`
+// +kubebuilder:printcolumn:name="Active",type=string,JSONPath=`.spec.activeMember`
 // +kubebuilder:printcolumn:name="Resident",type=string,JSONPath=`.status.residentMember`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
