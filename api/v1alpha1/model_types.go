@@ -35,15 +35,15 @@ type ModelAttestation struct {
 type SHA256Digest string
 
 // CacheDestPath is a cache-relative destination for a staged Model file:
-// a relative path inside the model's cache directory, with no leading or
-// trailing "/", no "..", no tab, carriage return or line feed, and at most
-// 512 characters. The pattern is slightly stricter than resolution, which
-// is the exact fail-closed authority: it also refuses any path with a
-// segment that begins with "." (".a/b", "sub/.hidden"), which resolution
-// would accept. That strictness is deliberate: cache-inspection tooling
-// enumerates with ls -1, which hides dotfiles, so a dotfile destination
-// would be invisible to cache maintenance.
-// +kubebuilder:validation:Pattern=`^[^./\t\r\n]$|^[^./\t\r\n]([^.\t\r\n]|\.[^.\t\r\n])*[^/\t\r\n]$`
+// a relative path inside the model's cache directory whose every
+// "/"-separated segment is non-empty, does not begin with ".", and
+// contains no whitespace, at most 512 characters. Refusing segments that
+// begin with "." (".a/b", "sub/.hidden") is deliberate: cache-inspection
+// tooling enumerates with ls -1, which hides dotfiles, so a dotfile
+// destination would be invisible to cache maintenance.
+// validateDestinationPath re-checks the same per-segment rules
+// fail-closed at resolution time.
+// +kubebuilder:validation:Pattern=`^[^./\s][^/\s]*(/[^./\s][^/\s]*)*$`
 // +kubebuilder:validation:MaxLength=512
 type CacheDestPath string
 
@@ -788,8 +788,9 @@ type ModelStatus struct {
 	// +optional
 	SHA256 string `json:"sha256,omitempty"`
 
-	// StagedFiles lists the repo-relative paths staged in the model cache.
-	// Populated when spec.files or spec.mmproj are set.
+	// StagedFiles lists the cache-relative paths staged in the model cache,
+	// which spec.fileDestinations renames. Populated when spec.files or
+	// spec.mmproj are set.
 	// +optional
 	StagedFiles []string `json:"stagedFiles,omitempty"`
 

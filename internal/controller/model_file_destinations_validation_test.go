@@ -140,15 +140,28 @@ var _ = Describe("Model fileDestinations CRD validation", func() {
 			Expect(err.Error()).To(ContainSubstring("fileDestinations"))
 		},
 		Entry("escapes with ..", inferencev1alpha1.CacheDestPath("../escape.gguf")),
-		Entry("embeds .. in a segment", inferencev1alpha1.CacheDestPath("a..b.gguf")),
 		Entry("is absolute", inferencev1alpha1.CacheDestPath("/models/a.gguf")),
 		Entry("has a trailing slash", inferencev1alpha1.CacheDestPath("trail/")),
+		Entry("has an empty segment", inferencev1alpha1.CacheDestPath("a//b.gguf")),
 		Entry("is the cache directory itself", inferencev1alpha1.CacheDestPath(".")),
+		Entry("has a dot segment", inferencev1alpha1.CacheDestPath("a/./b.gguf")),
+		Entry("ends a segment with a dot", inferencev1alpha1.CacheDestPath("a/.")),
 		Entry("is empty", inferencev1alpha1.CacheDestPath("")),
 		Entry("contains a tab", inferencev1alpha1.CacheDestPath("a\tb.gguf")),
 		Entry("begins its first segment with a dot", inferencev1alpha1.CacheDestPath(".a.gguf")),
+		Entry("begins a middle segment with a dot", inferencev1alpha1.CacheDestPath("sub/.hidden.gguf")),
+		Entry("begins with a space", inferencev1alpha1.CacheDestPath(" a.gguf")),
+		Entry("ends with a space", inferencev1alpha1.CacheDestPath("a.gguf ")),
 		Entry("exceeds 512 characters", inferencev1alpha1.CacheDestPath(strings.Repeat("a", 513))),
 	)
+
+	It("admits a destination with dots inside a segment", func() {
+		// The segment rules refuse segments that begin with "."; dots
+		// inside one ("a..b.gguf") are an ordinary file name.
+		m := newDestModel("dest-dotseg", []string{"a.gguf"}, "", map[string]inferencev1alpha1.CacheDestPath{"a.gguf": "a..b.gguf"})
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, m)).To(Succeed())
+	})
 
 	It("admits a nested destination and a destination with a dot segment", func() {
 		m := newDestModel("dest-nested-ok", []string{"a.gguf", "b.gguf"}, "", map[string]inferencev1alpha1.CacheDestPath{

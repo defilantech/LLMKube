@@ -961,7 +961,7 @@ status defines the observed state of Model
 | `status.size` | string |  |  |  | Size is a human-readable byte count such as "190.4 GiB": the downloaded file, the cache entry, the probed remote GGUF, or the total of the staged files when spec.files expands against a repository listing. Empty when the controller could not measure the source. |
 | `status.sourceContentLength` | integer (int64) |  |  |  | SourceContentLength is the upstream size recorded at the last revalidation. For http/https sources it is the Content-Length reported by a HEAD request; for local sources it is the file size on disk. Used together with SourceETag (or mtime for local sources) to detect upstream changes. |
 | `status.sourceETag` | string |  |  |  | SourceETag is the HTTP ETag recorded for the upstream source at the last revalidation. Used to detect upstream changes for http/https sources (HuggingFace serves the blob SHA as the ETag, so a moved branch is caught). |
-| `status.stagedFiles` | array of string |  |  |  | StagedFiles lists the repo-relative paths staged in the model cache. Populated when spec.files or spec.mmproj are set. |
+| `status.stagedFiles` | array of string |  |  |  | StagedFiles lists the cache-relative paths staged in the model cache, which spec.fileDestinations renames. Populated when spec.files or spec.mmproj are set. |
 
 ### ModelPool
 
