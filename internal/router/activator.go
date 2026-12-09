@@ -69,9 +69,9 @@ type MemberController interface {
 // fronts. It holds cross-model requests open while the incumbent drains and the
 // target loads (the activator pattern) and coalesces same-model demand to avoid
 // GPU ping-pong: a cross-model request flips the slot only once the incumbent
-// is fully idle. All swaps for a pool are serialized so at most one member is
-// ever made resident at a time, mirroring the controller-side exclusive-slot
-// invariant from the request path.
+// is fully idle. All swaps for a pool are serialized so at most one unit (see
+// poolRuntime.unitOf) is ever made resident at a time, mirroring the
+// controller-side exclusive-slot invariant from the request path.
 type Activator struct {
 	ctrl    MemberController
 	logger  *slog.Logger
@@ -109,16 +109,17 @@ type poolRuntime struct {
 	pool      string
 	members   []string
 
-	// resident is the member the activator believes owns the slot, or "" when
-	// the pool is cold. residentCheckedAt is when reconcileResident last verified
-	// that belief against the members' actual InferenceService phase; the zero
-	// value means never (a cold pool, or a belief invalidated by the
-	// dispatch-failure self-heal), which forces the next Acquire to re-verify.
+	// resident is the unit (see unitOf) the activator believes owns the slot,
+	// or "" when the pool is cold. residentCheckedAt is when reconcileResident
+	// last verified that belief against the members' actual InferenceService
+	// phase; the zero value means never (a cold pool, or a belief invalidated
+	// by the dispatch-failure self-heal), which forces the next Acquire to
+	// re-verify.
 	resident          string
 	residentCheckedAt time.Time
 
 	// swapping is true while a background goroutine is draining + loading a new
-	// owner; swapTarget names that owner. All callers wait until the swap
+	// owner; swapTarget names that owner's unit. All callers wait until the swap
 	// completes so no request is dispatched to a member that is being torn down.
 	// The swap runs under the Activator's baseCtx, not any caller context, so a
 	// client disconnecting mid-swap never aborts an in-progress load.
@@ -133,8 +134,8 @@ type poolRuntime struct {
 	swapGen uint64
 
 	// swapErr records the outcome of the most recent failed swap, keyed by the
-	// target member. An entry is never consumed on read, only superseded by the
-	// next failure for that member: the generation it carries is what tells a
+	// target unit. An entry is never consumed on read, only superseded by the
+	// next failure for that unit: the generation it carries is what tells a
 	// caller that waited on the failed swap from one that arrived afterwards.
 	swapErr map[string]swapFailure
 
@@ -143,10 +144,10 @@ type poolRuntime struct {
 	inflight map[string]int
 	waiting  map[string]int
 
-	// waitingSince is when the current run of held requests for a member
-	// began: set when waiting[member] goes from zero to one and cleared when it
-	// returns to zero. spec.swapDelay is timed from it, so a request that
-	// arrives while an earlier one for the same member is held inherits that
+	// waitingSince is when the current run of held requests for a unit began:
+	// set when the unit's held requests go from zero to one and cleared when
+	// they return to zero. spec.swapDelay is timed from it, so a request that
+	// arrives while an earlier one for the same unit is held inherits that
 	// request's clock, and one that arrives after they all left starts afresh.
 	waitingSince map[string]time.Time
 
@@ -195,6 +196,39 @@ func (a *Activator) runtime(p *BackendPool) *poolRuntime {
 	return pr
 }
 
+// unitOf returns the slot unit member belongs to: the members that are made
+// resident together and swapped out together. Swap state (resident,
+// swapTarget, swapErr, waitingSince) is kept per unit; request counts
+// (inflight, waiting) stay per member. Every member is its own unit until
+// ModelPool member groups (#2661) map several members to one.
+func (pr *poolRuntime) unitOf(member string) string {
+	return member
+}
+
+// unitMembers returns the members of unit: the ones a swap to it activates and
+// waits on, and the ones a swap away from it waits to go idle.
+func (pr *poolRuntime) unitMembers(unit string) []string {
+	return []string{unit}
+}
+
+// unitInflight sums the in-flight requests across unit's members.
+func (pr *poolRuntime) unitInflight(unit string) int {
+	n := 0
+	for _, m := range pr.unitMembers(unit) {
+		n += pr.inflight[m]
+	}
+	return n
+}
+
+// unitWaiting sums the held requests across unit's members.
+func (pr *poolRuntime) unitWaiting(unit string) int {
+	n := 0
+	for _, m := range pr.unitMembers(unit) {
+		n += pr.waiting[m]
+	}
+	return n
+}
+
 // notify wakes every waiter so it re-evaluates the pool state. Caller holds mu.
 func (pr *poolRuntime) notify() {
 	close(pr.change)
@@ -224,6 +258,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 
 	a.mu.Lock()
 	pr := a.runtime(p)
+	unit := pr.unitOf(member)
 	if err := a.reconcileResident(ctx, pr, p.Members); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep
 		// the current belief (or treat the pool as cold) and let the next swap or
@@ -231,15 +266,15 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 		a.logger.Warn("model pool resident reconcile failed", "pool", pr.pool, "error", err)
 	}
 
-	if pr.waiting[member] == 0 {
-		pr.waitingSince[member] = time.Now()
+	if pr.unitWaiting(unit) == 0 {
+		pr.waitingSince[unit] = time.Now()
 	}
 	pr.waiting[member]++
 	a.observeWaiting(pr, member)
-	// A swap away from an idle resident may start only once member has been
-	// wanted for spec.swapDelay. The run of held requests this one joined
+	// A swap away from an idle resident may start only once member's unit has
+	// been wanted for spec.swapDelay. The run of held requests this one joined
 	// cannot end while it is registered, so the time is fixed here.
-	swapAllowedAt := pr.waitingSince[member].Add(p.SwapDelay)
+	swapAllowedAt := pr.waitingSince[unit].Add(p.SwapDelay)
 	var delayTimer *time.Timer
 	var delayC <-chan time.Time
 	defer func() {
@@ -261,7 +296,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 		if pr.inflight[member] > 0 {
 			pr.inflight[member]--
 		}
-		if pr.inflight[member] == 0 {
+		if pr.unitInflight(unit) == 0 {
 			// The resident just went idle; wake waiters so a queued cross-model
 			// request can flip the slot.
 			pr.notify()
@@ -272,23 +307,23 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 	defer func() {
 		a.mu.Lock()
 		pr.waiting[member]--
-		if pr.waiting[member] == 0 {
-			delete(pr.waitingSince, member)
+		if pr.unitWaiting(unit) == 0 {
+			delete(pr.waitingSince, unit)
 		}
 		a.observeWaiting(pr, member)
 		// A started swap keeps loading: a target that comes up is warm for the
 		// retry, and spec.swapBudget is what bounds one that never does, so the
 		// lone caller that gave up does not throw away a load already paid for.
-		// Only a member no activation claims is scaled back down.
+		// Only a unit no activation claims is scaled back down.
 		//
 		// The deactivate stays asynchronous (it is a live API call and this is a
 		// request goroutine), but it must re-check pool state under the lock
 		// before patching: a request for the same member can arrive in this
 		// window, start a swap and scale the member up, and a stale deactivate
 		// landing afterwards would scale it back to zero.
-		if pr.waiting[member] == 0 && pr.resident != member {
+		if pr.unitWaiting(unit) == 0 && pr.resident != unit {
 			a.mu.Unlock()
-			go a.deactivateIfUnwanted(pr, member)
+			go a.deactivateIfUnwanted(pr, unit)
 			return
 		}
 		a.mu.Unlock()
@@ -298,35 +333,35 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 		// A swap this caller waited on may have failed. Every caller registered
 		// before the failure gets it, so this read must not consume the entry; a
 		// caller that arrived afterwards starts a fresh load instead.
-		if f, ok := pr.swapErr[member]; ok && f.gen >= arrivalGen {
+		if f, ok := pr.swapErr[unit]; ok && f.gen >= arrivalGen {
 			a.mu.Unlock()
 			return nil, f.err
 		}
 
-		// Fast path: our member already owns the slot and no swap is unwinding
-		// it. Coalesce onto it: same-model demand is always served on the warm
+		// Fast path: our member's unit already owns the slot and no swap is
+		// unwinding it. Coalesce onto it: same-model demand is always served on the warm
 		// member and never triggers a swap. A cross-model request cannot preempt
 		// the resident while it is busy; the flip happens only once the resident
 		// is fully idle (the swap branch below).
-		if !pr.swapping && pr.resident == member {
+		if !pr.swapping && pr.resident == unit {
 			pr.inflight[member]++
 			prommetrics.ModelPoolCoalescedTotal.WithLabelValues(a.router, pr.pool, member).Inc()
 			a.mu.Unlock()
 			return release, nil
 		}
 
-		// Start a swap to our member when none is running and the incumbent is
-		// idle (drain-before-swap; a busy incumbent is never preempted). The
-		// swap itself runs in the background under baseCtx; this caller just
-		// waits for it. An incumbent with requests still registered for it is
+		// Start a swap to our member's unit when none is running and the
+		// incumbent is idle (drain-before-swap; a busy incumbent is never
+		// preempted). The swap itself runs in the background under baseCtx; this
+		// caller just waits for it. An incumbent with requests still registered for it is
 		// not idle either: right after a swap makes it resident, the requests
 		// that waited for that swap are woken together with everyone else's,
 		// and until they take the lock they show no in-flight work. Swapping
 		// it out then would load the requested member and throw it away before
 		// it served anything (#2533).
-		if !pr.swapping && pr.resident != member {
+		if !pr.swapping && pr.resident != unit {
 			incumbent := pr.resident
-			if incumbent == "" || (pr.inflight[incumbent] == 0 && pr.waiting[incumbent] == 0) {
+			if incumbent == "" || (pr.unitInflight(incumbent) == 0 && pr.unitWaiting(incumbent) == 0) {
 				// spec.swapDelay: hold the swap until member has been wanted
 				// for the delay, so a client that gives up sooner (a probe
 				// with a short timeout) never unloads the resident. A cold
@@ -337,7 +372,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 						delayC = delayTimer.C
 					}
 				} else {
-					a.startSwap(pr, incumbent, member, holdStart, p.SwapBudget)
+					a.startSwap(pr, incumbent, unit, holdStart, p.SwapBudget)
 				}
 			} else if mode == PoolActivationIfIdle {
 				prommetrics.ModelPoolBusySkipsTotal.WithLabelValues(a.router, pr.pool, member).Inc()
@@ -367,10 +402,10 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 	}
 }
 
-// startSwap launches a background goroutine that drains the incumbent and loads
-// target under the Activator's baseCtx, then publishes the result. Caller holds
-// mu; startSwap sets the swapping flag and returns immediately so the caller can
-// wait on the change channel. Running the swap off the caller goroutine is what
+// startSwap launches a background goroutine that drains the incumbent unit and
+// loads every member of the target unit under the Activator's baseCtx, then
+// publishes the result. Caller holds mu; startSwap sets the swapping flag and
+// returns immediately so the caller can wait on the change channel. Running the swap off the caller goroutine is what
 // lets a caller give up (budget exceeded / disconnect) without aborting the
 // in-progress model load.
 //
@@ -392,9 +427,21 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 	go func() {
 		defer cancel()
 		swapStart := time.Now()
-		err := a.ctrl.Activate(swapCtx, pr.namespace, target)
+		// Activate every member before waiting on any, so a unit's members load
+		// side by side rather than one after another.
+		targets := pr.unitMembers(target)
+		var err error
+		for _, m := range targets {
+			if err = a.ctrl.Activate(swapCtx, pr.namespace, m); err != nil {
+				break
+			}
+		}
 		if err == nil {
-			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target)
+			for _, m := range targets {
+				if err = a.ctrl.WaitReady(swapCtx, pr.namespace, m); err != nil {
+					break
+				}
+			}
 		}
 
 		if err != nil && a.beforePublishFailure != nil {
@@ -430,12 +477,7 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 				// Scale the abandoned target back down. Done while still holding
 				// mu, so a waiter that is about to start a fresh swap for the
 				// same member cannot have its Activate undone by this patch.
-				if a.ctrl != nil {
-					if derr := a.ctrl.Deactivate(a.baseCtx, pr.namespace, target); derr != nil {
-						a.logger.Warn("model pool deactivate after abandoned swap failed",
-							"pool", pr.pool, "member", target, "error", derr)
-					}
-				}
+				a.deactivateUnit(pr, target, "model pool deactivate after abandoned swap failed")
 				pr.notify()
 				return
 			}
@@ -452,12 +494,7 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 			// branch above, and because this is the call that is guaranteed to
 			// land: the scale-down a waiter schedules when it leaves is skipped
 			// whenever another caller registers for the member in between.
-			if a.ctrl != nil {
-				if derr := a.ctrl.Deactivate(a.baseCtx, pr.namespace, target); derr != nil {
-					a.logger.Warn("model pool deactivate after failed swap failed",
-						"pool", pr.pool, "member", target, "error", derr)
-				}
-			}
+			a.deactivateUnit(pr, target, "model pool deactivate after failed swap failed")
 			pr.notify()
 			return
 		}
@@ -489,25 +526,37 @@ func resolveSwapDeadline(budget time.Duration) time.Duration {
 // defaultSwapDeadline bounds a swap for a pool that declares no swapBudget.
 const defaultSwapDeadline = 2 * defaultResponseHeaderTimeout
 
-// deactivateIfUnwanted scales member back to zero unless the pool has since
-// decided it wants that member after all: a new waiter arrived, the member
-// became resident, or an in-flight swap is activating it right now. The re-check
-// and the patch both happen under a.mu, and every path that issues an Activate
-// sets its swap state under a.mu before its goroutine calls the controller, so a
-// deactivate can only ever land on a member no activation claims. Caller must
-// not hold a.mu.
-func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, member string) {
+// deactivateIfUnwanted scales unit's members back to zero unless the pool has
+// since decided it wants that unit after all: a new waiter arrived for one of
+// its members, the unit became resident, or an in-flight swap is activating it
+// right now. The re-check and the patch both happen under a.mu, and every path
+// that issues an Activate sets its swap state under a.mu before its goroutine
+// calls the controller, so a deactivate can only ever land on a member no
+// activation claims. Caller must not hold a.mu.
+func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, unit string) {
 	if a.ctrl == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if pr.waiting[member] > 0 || pr.resident == member ||
-		(pr.swapping && pr.swapTarget == member) {
+	if pr.unitWaiting(unit) > 0 || pr.resident == unit ||
+		(pr.swapping && pr.swapTarget == unit) {
 		return
 	}
-	if err := a.ctrl.Deactivate(a.baseCtx, pr.namespace, member); err != nil {
-		a.logger.Warn("model pool deactivate failed", "pool", pr.pool, "member", member, "error", err)
+	a.deactivateUnit(pr, unit, "model pool deactivate failed")
+}
+
+// deactivateUnit scales every member of unit to zero, logging msg for each
+// member whose patch fails. A failure does not stop the rest: a member left
+// scaled up for nobody holds the slot. Caller holds a.mu.
+func (a *Activator) deactivateUnit(pr *poolRuntime, unit, msg string) {
+	if a.ctrl == nil {
+		return
+	}
+	for _, m := range pr.unitMembers(unit) {
+		if err := a.ctrl.Deactivate(a.baseCtx, pr.namespace, m); err != nil {
+			a.logger.Warn(msg, "pool", pr.pool, "member", m, "error", err)
+		}
 	}
 }
 
@@ -549,34 +598,51 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, memb
 		}
 	}()
 
-	// Verify the believed resident still owns the slot. A resident whose pod is
-	// gone (phase != Ready) is stale; drop the belief so it is re-derived below
-	// and the next request drives a corrective swap.
+	// Verify the believed resident still owns the slot. A resident unit with a
+	// member whose pod is gone (phase != Ready) is stale; drop the belief so it
+	// is re-derived below and the next request drives a corrective swap.
 	if pr.resident != "" {
-		phase, err := a.ctrl.Phase(ctx, pr.namespace, pr.resident)
+		ready, err := a.unitReady(ctx, pr, pr.resident)
 		if err != nil {
 			return err
 		}
-		if phase == modelReadyPhase {
+		if ready {
 			return nil
 		}
 		pr.resident = ""
 	}
-	// No trusted resident: adopt whichever member the controller currently
-	// reports Ready (for example spec.default warmed after a fallback) so a
+	// No trusted resident: adopt the first unit whose members the controller
+	// all reports Ready (for example spec.default warmed after a fallback) so a
 	// request for it coalesces instead of needlessly swapping.
 	for _, m := range members {
-		phase, err := a.ctrl.Phase(ctx, pr.namespace, m)
+		unit := pr.unitOf(m)
+		ready, err := a.unitReady(ctx, pr, unit)
 		if err != nil {
 			return err
 		}
-		if phase == modelReadyPhase {
-			pr.resident = m
+		if ready {
+			pr.resident = unit
 			break
 		}
 	}
 	a.observeResident(pr)
 	return nil
+}
+
+// unitReady reports whether every member of unit is in the Ready phase. It
+// stops at the first member that is not, so a unit of one costs one read.
+// Caller holds mu.
+func (a *Activator) unitReady(ctx context.Context, pr *poolRuntime, unit string) (bool, error) {
+	for _, m := range pr.unitMembers(unit) {
+		phase, err := a.ctrl.Phase(ctx, pr.namespace, m)
+		if err != nil {
+			return false, err
+		}
+		if phase != modelReadyPhase {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // InvalidateResident forces the next Acquire for p's pool to re-verify which
@@ -614,12 +680,14 @@ func (a *Activator) observeWaiting(pr *poolRuntime, member string) {
 func (a *Activator) observeResident(pr *poolRuntime) {
 	for _, m := range pr.members {
 		val := 0.0
-		if m == pr.resident {
+		if pr.resident != "" && pr.unitOf(m) == pr.resident {
 			val = 1.0
 		}
 		prommetrics.ModelPoolResident.WithLabelValues(pr.namespace, pr.pool, m).Set(val)
 	}
 	if pr.resident != "" {
-		prommetrics.ModelPoolResident.WithLabelValues(pr.namespace, pr.pool, pr.resident).Set(1.0)
+		for _, m := range pr.unitMembers(pr.resident) {
+			prommetrics.ModelPoolResident.WithLabelValues(pr.namespace, pr.pool, m).Set(1.0)
+		}
 	}
 }
