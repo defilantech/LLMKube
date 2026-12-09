@@ -57,12 +57,14 @@ type MemberController interface {
 	// nobody. Idempotent; scaling an already-zero member is a no-op.
 	Deactivate(ctx context.Context, namespace, isvc string) error
 
-	// WaitReady blocks until isvc reports the Ready phase or ctx is done.
-	WaitReady(ctx context.Context, namespace, isvc string) error
+	// WaitReady blocks until isvc is Serving or ctx is done.
+	WaitReady(ctx context.Context, namespace, isvc, service string) error
 
-	// Phase returns the member InferenceService's current status.phase, used to
-	// seed which member is resident on a cold proxy start.
-	Phase(ctx context.Context, namespace, isvc string) (string, error)
+	// Serving reports whether a request dispatched to isvc now reaches it: the
+	// member reports the Ready phase and its Service routes to a ready
+	// endpoint. service names that Service. Used to seed which member is
+	// resident on a cold proxy start and to re-verify that belief.
+	Serving(ctx context.Context, namespace, isvc, service string) (bool, error)
 }
 
 // Activator owns the cross-pod sticky swap policy for every ModelPool the proxy
@@ -79,10 +81,10 @@ type Activator struct {
 	baseCtx context.Context
 
 	// resyncInterval bounds how stale the activator's belief about a pool's
-	// resident member may be. reconcileResident re-reads member phase at most
-	// once per interval per pool (the proxy's Kubernetes client is direct, so a
-	// re-read is a live API call), trading a small self-heal latency for not
-	// adding an API round-trip to the hot path.
+	// resident member may be. reconcileResident re-checks whether members are
+	// Serving at most once per interval per pool (the proxy's Kubernetes
+	// client is direct, so a re-check is a live API call), trading a small
+	// self-heal latency for not adding an API round-trip to the hot path.
 	resyncInterval time.Duration
 
 	// beforePublishFailure, when non-nil, runs in the swap goroutine on a failed
@@ -111,9 +113,9 @@ type poolRuntime struct {
 
 	// resident is the member the activator believes owns the slot, or "" when
 	// the pool is cold. residentCheckedAt is when reconcileResident last verified
-	// that belief against the members' actual InferenceService phase; the zero
-	// value means never (a cold pool, or a belief invalidated by the
-	// dispatch-failure self-heal), which forces the next Acquire to re-verify.
+	// that belief against whether the members are Serving; the zero value
+	// means never (a cold pool, or a belief invalidated by the dispatch-failure
+	// self-heal), which forces the next Acquire to re-verify.
 	resident          string
 	residentCheckedAt time.Time
 
@@ -224,7 +226,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 
 	a.mu.Lock()
 	pr := a.runtime(p)
-	if err := a.reconcileResident(ctx, pr, p.Members); err != nil {
+	if err := a.reconcileResident(ctx, pr, p); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep
 		// the current belief (or treat the pool as cold) and let the next swap or
 		// resync converge residency.
@@ -337,7 +339,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 						delayC = delayTimer.C
 					}
 				} else {
-					a.startSwap(pr, incumbent, member, holdStart, p.SwapBudget)
+					a.startSwap(pr, incumbent, member, p.MemberService(member), holdStart, p.SwapBudget)
 				}
 			} else if mode == PoolActivationIfIdle {
 				prommetrics.ModelPoolBusySkipsTotal.WithLabelValues(a.router, pr.pool, member).Inc()
@@ -378,7 +380,7 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 // a target that never becomes Ready is abandoned at the deadline and the
 // resident's fast path reopens. A caller giving up does not end the swap: the
 // load keeps running so the target can come up warm for the retry.
-func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdStart time.Time, budget time.Duration) {
+func (a *Activator) startSwap(pr *poolRuntime, incumbent, target, service string, holdStart time.Time, budget time.Duration) {
 	swapCtx, cancel := context.WithTimeout(a.baseCtx, resolveSwapDeadline(budget))
 	pr.swapping = true
 	pr.swapTarget = target
@@ -394,7 +396,7 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 		swapStart := time.Now()
 		err := a.ctrl.Activate(swapCtx, pr.namespace, target)
 		if err == nil {
-			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target)
+			err = a.ctrl.WaitReady(swapCtx, pr.namespace, target, service)
 		}
 
 		if err != nil && a.beforePublishFailure != nil {
@@ -462,8 +464,8 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 			return
 		}
 		pr.resident = target
-		// The swap just made target Ready, so the belief is fresh: record the
-		// check so reconcileResident does not immediately re-read its phase.
+		// The swap just found target Serving, so the belief is fresh: record
+		// the check so reconcileResident does not immediately re-check it.
 		pr.residentCheckedAt = time.Now()
 		prommetrics.ModelPoolSwapsTotal.WithLabelValues(a.router, pr.pool, incumbent, target).Inc()
 		prommetrics.ModelPoolSwapDuration.WithLabelValues(a.router, pr.pool).Observe(time.Since(swapStart).Seconds())
@@ -512,20 +514,20 @@ func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, member string) {
 }
 
 // reconcileResident refreshes the activator's belief about which member owns a
-// pool's slot against the members' actual InferenceService phase, the truth the
-// controller publishes. It subsumes the cold-start seed (spec.default warmed by
-// the controller) and, crucially, self-heals after an out-of-band residency
-// change the activator did not drive: a resident pod rolled by a spec edit, an
-// OOM-kill, a node drain, or a controller fallback to spec.default. Without it
-// the fast path would keep dispatching to a member whose pod is gone, returning
-// instant 502s until the proxy restarts.
+// pool's slot against whether each member is Serving. It subsumes the
+// cold-start seed (spec.default warmed by the controller) and, crucially,
+// self-heals after an out-of-band residency change the activator did not
+// drive: a resident pod rolled by a spec edit, an OOM-kill, a node drain, or a
+// controller fallback to spec.default. Without it the fast path would keep
+// dispatching to a member whose pod is gone, returning instant 502s until the
+// proxy restarts.
 //
-// The proxy's Kubernetes client is direct (uncached), so a phase read is a live
-// API call; reconcileResident therefore verifies at most once per resyncInterval
-// per pool. A zero residentCheckedAt (a cold pool, or a belief invalidated by
-// InvalidateResident after a dispatch failure) forces an immediate recheck.
-// Caller holds mu.
-func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, members []string) error {
+// The proxy's Kubernetes client is direct (uncached), so a Serving check makes
+// live API calls; reconcileResident therefore verifies at most once per
+// resyncInterval per pool. A zero residentCheckedAt (a cold pool, or a belief
+// invalidated by InvalidateResident after a dispatch failure) forces an
+// immediate recheck. Caller holds mu.
+func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, p *BackendPool) error {
 	// A swap the activator itself is driving owns pr.resident; its goroutine
 	// publishes the new owner on completion, so never second-guess it mid-flight.
 	if pr.swapping {
@@ -550,27 +552,29 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, memb
 	}()
 
 	// Verify the believed resident still owns the slot. A resident whose pod is
-	// gone (phase != Ready) is stale; drop the belief so it is re-derived below
+	// gone (not Serving) is stale; drop the belief so it is re-derived below
 	// and the next request drives a corrective swap.
 	if pr.resident != "" {
-		phase, err := a.ctrl.Phase(ctx, pr.namespace, pr.resident)
+		serving, err := a.ctrl.Serving(ctx, pr.namespace, pr.resident, p.MemberService(pr.resident))
 		if err != nil {
 			return err
 		}
-		if phase == modelReadyPhase {
+		if serving {
 			return nil
 		}
 		pr.resident = ""
 	}
-	// No trusted resident: adopt whichever member the controller currently
-	// reports Ready (for example spec.default warmed after a fallback) so a
-	// request for it coalesces instead of needlessly swapping.
-	for _, m := range members {
-		phase, err := a.ctrl.Phase(ctx, pr.namespace, m)
+	// No trusted resident: adopt whichever member is Serving (for example
+	// spec.default warmed after a fallback) so a request for it coalesces
+	// instead of needlessly swapping. A member that is Ready but not yet
+	// routed to is not adopted: a request for it is held by a swap whose
+	// WaitReady covers the gap (#2647).
+	for _, m := range p.Members {
+		serving, err := a.ctrl.Serving(ctx, pr.namespace, m, p.MemberService(m))
 		if err != nil {
 			return err
 		}
-		if phase == modelReadyPhase {
+		if serving {
 			pr.resident = m
 			break
 		}

@@ -524,9 +524,11 @@ func (r *ModelRouterReconciler) resolveBackendPool(
 	for i := range pools.Items {
 		pool := &pools.Items[i]
 		members := make([]string, 0, len(pool.Spec.Members))
+		services := make(map[string]string, len(pool.Spec.Members))
 		isMember := false
 		for _, m := range pool.Spec.Members {
 			members = append(members, m.InferenceServiceRef.Name)
+			services[m.InferenceServiceRef.Name] = sanitizeDNSName(m.InferenceServiceRef.Name)
 			if m.InferenceServiceRef.Name == member {
 				isMember = true
 			}
@@ -539,6 +541,7 @@ func (r *ModelRouterReconciler) resolveBackendPool(
 			Namespace: pool.Namespace,
 			Member:    member,
 			Members:   members,
+			Services:  services,
 		}
 		if pool.Spec.SwapBudget != nil {
 			bp.SwapBudget = pool.Spec.SwapBudget.Duration

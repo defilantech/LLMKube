@@ -74,6 +74,11 @@ type Proxy struct {
 	procNetTCP        string
 	procNetTCP6       string
 	listeners         *listenerChecker
+	// memberRedialInterval paces the redials to a pooled member that is
+	// Serving but whose Service still refuses the connection, and
+	// memberRouteGrace bounds them (#2647). Tests shorten both.
+	memberRedialInterval time.Duration
+	memberRouteGrace     time.Duration
 }
 
 // budgetGaugeKey identifies one published token budget gauge series.
@@ -142,6 +147,9 @@ func NewProxy(cfg *Config, logger *slog.Logger, opts ...ProxyOption) *Proxy {
 
 		procNetTCP:  defaultProcNetTCP,
 		procNetTCP6: defaultProcNetTCP6,
+
+		memberRedialInterval: defaultMemberRedialInterval,
+		memberRouteGrace:     defaultMemberRouteGrace,
 	}
 	// Config.Validate rejects an unparseable entry, so the error is not
 	// checked again here.
@@ -918,9 +926,11 @@ func (p *Proxy) dispatchOrder(dec *MatchResult) []string {
 //
 // Per-backend retry: a pooled backend whose connection attempt failed before
 // the first request byte was written (a member the controller drained inside
-// the resident-resync window, a Pod that is gone) has the request held for that
-// member as a cold request is held, bounded by swapBudget, and dispatched once
-// more. A failure after any part of the request was written is never retried.
+// the resident-resync window, a Pod that is gone, a Service that does not route
+// to a new Pod yet) has the request held for that member as a cold request is
+// held, bounded by swapBudget, and dispatched again; a member the hold finds
+// Serving that still refuses is redialed for memberRouteGrace. A failure after
+// any part of the request was written is never retried.
 func (p *Proxy) dispatchWithFallback(
 	ctx context.Context,
 	dec *MatchResult,
@@ -1020,10 +1030,12 @@ func (p *Proxy) dispatchWithFallback(
 // attemptBackend runs one backend turn: it holds the request until a pooled
 // member is resident, dispatches under the per-attempt header deadline, and
 // returns the response with the release/cancel plumbing its caller must run
-// when done. Only a pooled member under the default activation whose first
-// attempt failed before a request byte was written is retried; the retry
-// re-holds the member exactly as a cold member is held, and the deadline shared
-// with the retry keeps the whole wait inside swapBudget.
+// when done. Only a pooled member under the default activation whose dispatch
+// failed before a request byte was written is retried. The first retry
+// re-holds the member exactly as a cold member is held; a member the hold found
+// Serving that still refuses is redialed for memberRouteGrace with the slot
+// kept. The deadline shared with the retries keeps the whole wait inside
+// swapBudget.
 func (p *Proxy) attemptBackend(
 	ctx context.Context,
 	tracer oteltrace.Tracer,
@@ -1036,7 +1048,7 @@ func (p *Proxy) attemptBackend(
 ) (*http.Response, error, func(), context.CancelFunc) {
 	pooled := b.Pool != nil && p.activator != nil
 	var release func()
-	var holdDeadline time.Time
+	var holdDeadline, routeDeadline time.Time
 	if pooled {
 		holdDeadline = time.Now().Add(resolveSwapBudget(b.Pool, p.disp.ResponseHeaderTimeout()))
 	}
@@ -1066,6 +1078,9 @@ func (p *Proxy) attemptBackend(
 
 	for attempt := 0; ; attempt++ {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		// A redial's connection failure is quarantined only once the redials
+		// end (#2647).
+		attemptCtx, applyQuarantine := handOffQuarantine(attemptCtx, ctx, attempt > 0)
 		var headerTimedOut atomic.Bool
 		headerTimer := time.AfterFunc(resolveDispatchTimeout(dec, b, p.disp.ResponseHeaderTimeout()), func() {
 			headerTimedOut.Store(true)
@@ -1095,9 +1110,39 @@ func (p *Proxy) attemptBackend(
 			return resp, nil, release, attemptCancel
 		}
 		attemptCancel()
-		if release != nil {
-			release()
-			release = nil
+		retry := pooled && dec.PoolActivation != PoolActivationIfIdle &&
+			errors.Is(derr, ErrRequestNotSent) && ctx.Err() == nil
+		if retry && attempt > 0 {
+			// The hold just found the member Serving, yet its Service refused
+			// the connection: the EndpointSlice lists the pod before this
+			// node's Service dataplane routes to it (#2647). Redial until
+			// routeDeadline, keeping the pool slot: released, a request queued
+			// for another member could swap this one out before it served
+			// anything (#2533).
+			if time.Now().Add(p.memberRedialInterval).Before(routeDeadline) {
+				if attempt == 1 {
+					p.logger.Info("model pool member is Serving but its Service refused the connection; redialing it",
+						"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member,
+						"grace", time.Until(routeDeadline).Round(time.Millisecond).String())
+				}
+				select {
+				case <-time.After(p.memberRedialInterval):
+					continue
+				case <-ctx.Done():
+				}
+			}
+			retry = false
+		}
+		// Out of grace, or failed otherwise, the last redial is quarantined as
+		// any dead backend. A client that left during the wait leaves the
+		// backend unquarantined.
+		applyQuarantine()
+		// On the retry path the slot is released only once the hold below has
+		// taken a new one, so it is kept on every path (#2533).
+		held := release
+		release = nil
+		if !retry && held != nil {
+			held()
 		}
 		if b.Pool != nil && p.activator != nil && ctx.Err() == nil {
 			// A connection-level failure to a pooled backend almost always
@@ -1108,23 +1153,40 @@ func (p *Proxy) attemptBackend(
 			// cancellation says nothing about the pod.
 			p.activator.InvalidateResident(b.Pool)
 		}
-		if attempt > 0 || !pooled || dec.PoolActivation == PoolActivationIfIdle ||
-			!errors.Is(derr, ErrRequestNotSent) || ctx.Err() != nil {
+		if !retry {
 			return nil, derr, nil, nil
 		}
 		// The member was drained under the cached belief (the resync window),
-		// so hold the request for it rather than failing it through.
+		// or its Service does not route to it yet, so hold the request for it
+		// rather than failing it through.
 		p.logger.Info("model pool member refused a dispatch before any request byte; holding the request for it again",
 			"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member)
 		// The refused dial quarantined the backend; clear it so a request
 		// arriving while this one is held reaches the hold too instead of
 		// being skipped as unhealthy.
 		p.disp.clearQuarantine(b.Name)
-		if aerr := hold(); aerr != nil {
+		aerr := hold()
+		if held != nil {
+			held()
+		}
+		if aerr != nil {
 			return nil, aerr, nil, nil
+		}
+		routeDeadline = time.Now().Add(p.memberRouteGrace)
+		if holdDeadline.Before(routeDeadline) {
+			routeDeadline = holdDeadline
 		}
 	}
 }
+
+// defaultMemberRedialInterval and defaultMemberRouteGrace pace and bound the
+// redials to a Serving member whose Service does not route to it yet. The wait
+// is for the node's Service dataplane, not a model load, so it is short and
+// independent of swapBudget.
+const (
+	defaultMemberRedialInterval = 250 * time.Millisecond
+	defaultMemberRouteGrace     = 5 * time.Second
+)
 
 // cancelOnClose pairs a response body with the cancel func of the
 // per-attempt context. The proxy's caller already does

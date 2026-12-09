@@ -595,6 +595,31 @@ func (d *Dispatcher) clearQuarantine(name string) {
 	d.markHealthy(name, "")
 }
 
+// quarantineHandoffKey carries a func(apply func()) in a dispatch context. A
+// connection-level failure then hands its quarantine to that func instead of
+// applying it, so a caller redialing a backend it expects to refuse for a
+// moment applies only the last one, and requests arriving meanwhile are not
+// skipped.
+type quarantineHandoffKey struct{}
+
+// handOffQuarantine returns ctx and a no-op unless hold is set. With hold, a
+// connection-level failure of a dispatch under the returned context hands its
+// quarantine over instead of applying it, and apply applies the last one handed
+// over, unless client is done: a client that left says nothing about the
+// backend.
+func handOffQuarantine(ctx, client context.Context, hold bool) (context.Context, func()) {
+	if !hold {
+		return ctx, func() {}
+	}
+	var pending func()
+	ctx = context.WithValue(ctx, quarantineHandoffKey{}, func(apply func()) { pending = apply })
+	return ctx, func() {
+		if pending != nil && client.Err() == nil {
+			pending()
+		}
+	}
+}
+
 // ErrRequestNotSent marks a dispatch that failed before the first byte of the
 // request reached the upstream. The upstream cannot have begun work on a
 // request it never received, so a caller may dispatch the same request again;
@@ -694,7 +719,12 @@ func (d *Dispatcher) Dispatch(
 		// backend. Closes #462.
 		if !errors.Is(err, context.DeadlineExceeded) &&
 			!errors.Is(err, context.Canceled) {
-			d.markUnhealthy(backend.Name, endpoint)
+			mark := func() { d.markUnhealthy(backend.Name, endpoint) }
+			if handoff, ok := ctx.Value(quarantineHandoffKey{}).(func(func())); ok {
+				handoff(mark)
+			} else {
+				mark()
+			}
 		}
 		reqCancel()
 		release()

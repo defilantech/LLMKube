@@ -38,9 +38,10 @@ func routerNeedsEndpointWatch(backends []inferencev1alpha1.RouterBackend) bool {
 // reconcileRouterActivationRBAC provisions the least-privilege RBAC the
 // router-proxy needs: a ServiceAccount, a namespaced Role, and a RoleBinding.
 // The Role carries what the proxy uses, ModelPool activation (get/list/watch/
-// update/patch on InferenceServices, get on their status) and endpoint
-// tracking (get/list/watch on EndpointSlices). All three objects are
-// owner-referenced to the ModelRouter so they are garbage-collected with it.
+// update/patch on InferenceServices, get on their status, list on
+// EndpointSlices) and endpoint tracking (get/list/watch on EndpointSlices).
+// All three objects are owner-referenced to the ModelRouter so they are
+// garbage-collected with it.
 //
 // When the router has neither pools nor endpoint backends it needs no API
 // access; this is a no-op (the proxy runs under the namespace default SA). The
@@ -84,11 +85,20 @@ func (r *ModelRouterReconciler) reconcileRouterActivationRBAC(
 				Verbs:     []string{"get"},
 			})
 	}
-	if watch {
+	// Endpoint tracking watches EndpointSlices; pool activation only lists a
+	// member's slices to hold a request until its Service routes (#2647).
+	switch {
+	case watch:
 		rules = append(rules, rbacv1.PolicyRule{
 			APIGroups: []string{"discovery.k8s.io"},
 			Resources: []string{"endpointslices"},
 			Verbs:     []string{"get", "list", "watch"},
+		})
+	case compiled.HasPools:
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups: []string{"discovery.k8s.io"},
+			Resources: []string{"endpointslices"},
+			Verbs:     []string{"list"},
 		})
 	}
 

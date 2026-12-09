@@ -34,6 +34,7 @@ import (
 	"syscall"
 	"time"
 
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -395,6 +396,11 @@ func newEndpointWatcher(cfg *router.Config, proxy *router.Proxy, logger *slog.Lo
 func newActivator(baseCtx context.Context, logger *slog.Logger) (*router.Activator, error) {
 	scheme := runtime.NewScheme()
 	if err := inferencev1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	// Whether a member is Serving reads its Service's EndpointSlices, for both
+	// the swap's WaitReady and the resident re-check (#2647).
+	if err := discoveryv1.AddToScheme(scheme); err != nil {
 		return nil, err
 	}
 	restCfg, err := ctrl.GetConfig()

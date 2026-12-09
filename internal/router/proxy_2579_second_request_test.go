@@ -52,6 +52,10 @@ func TestIssue2579RetriedDispatchFailureStillQuarantines(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	// A member still refusing once its redial grace runs out (#2647) is
+	// quarantined; a short grace keeps the test fast.
+	proxy.memberRedialInterval = 10 * time.Millisecond
+	proxy.memberRouteGrace = 50 * time.Millisecond
 	mux := http.NewServeMux()
 	proxy.Mount(mux)
 

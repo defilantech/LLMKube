@@ -581,8 +581,17 @@ for every request on the fleet. If the budget elapses before the target is
 resident, the held request fails with `503` and a `Retry-After`; the caller can
 retry, and the now-warm member serves the next one.
 
+The router counts a member as resident once it reports `Ready` and its
+`Service` lists a ready endpoint, so a held request is not sent to a `Service`
+that does not route to the new Pod yet. The same check decides whether a member
+that is already `Ready` when the router starts, such as a warmed `spec.default`,
+is resident. A resident member whose `Service` still refuses the connection,
+because the node has not yet programmed the new endpoint, is redialed for up to
+5 seconds before the request fails. A rule with a fallback backend falls through
+to it only after those redials.
+
 `swapBudget` also bounds the swap itself, not just the request holding on it. If
-the target has not reported `Ready` within the budget, the router abandons the
+the target is not resident within the budget, the router abandons the
 swap: it scales the target back to zero, logs `model pool swap abandoned` at
 `ERROR` with the pool, the two members and the elapsed time, counts it in
 `llmkube_modelpool_swap_failures_total{router,pool,member,reason}` (with
