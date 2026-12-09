@@ -85,6 +85,24 @@ func TestNewPoolSwapCommand(t *testing.T) {
 	}
 }
 
+func TestPoolSwapCommandRequiresMember(t *testing.T) {
+	// An omitted --member defaults to the empty string, which is the release
+	// value, so requiredness is the only guard between forcing a member and
+	// releasing the force. cobra validates it before RunE, so the command is
+	// refused before runPoolSwap reads the kubeconfig.
+	cmd := NewPoolSwapCommand()
+	cmd.SetArgs([]string{"coder-pool"})
+	cmd.SetOut(nil)
+	cmd.SetErr(nil)
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("Expected an error when --member is omitted")
+	}
+	if !strings.Contains(err.Error(), "member") {
+		t.Errorf("error = %q, want it to name the member flag", err.Error())
+	}
+}
+
 func TestPoolSwapCommandRequiresArg(t *testing.T) {
 	cmd := NewPoolSwapCommand()
 	cmd.SetArgs([]string{})

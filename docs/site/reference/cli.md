@@ -1245,8 +1245,8 @@ The command sets spec.activeMember on the ModelPool. While it names a
 member, the operator makes that member the slot owner and drains every
 other member to zero replicas (a busy incumbent defers its drain until
 it goes idle). Clear the force by running the command again with an empty
---member, which leaves the current resident in place and resumes normal
-swap selection.
+--member, which resumes normal swap selection. The forced member keeps the
+slot once it is resident; a swap still in flight completes.
 
 Examples:
   # Force coder-large into the slot, draining coder-small
@@ -1255,7 +1255,7 @@ Examples:
   # Same, in another namespace
   llmkube pool swap coder-pool --member coder-large --namespace production
 
-  # Release the force (the current resident keeps the slot)
+  # Release the force (normal swap selection resumes)
   llmkube pool swap coder-pool --member ""
 ```
 

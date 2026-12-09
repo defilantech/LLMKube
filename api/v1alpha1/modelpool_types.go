@@ -190,9 +190,11 @@ type ModelPoolSpec struct {
 	// are reverted on the next pass, so requests held for them wait out
 	// SwapBudget and then fail with 503 + Retry-After. Reclaim policies do not
 	// move the slot while ActiveMember is set. Clearing the field (empty string
-	// or removed) releases the force: the current resident keeps the slot and
-	// normal selection resumes. If the named member is removed from Members,
-	// the force stops applying and selection falls back to the normal rules.
+	// or removed) releases the force: normal selection resumes, the forced member
+	// keeps the slot once it is resident, and a swap still in flight completes.
+	// Admission keeps the name inside Members; if the named member's
+	// InferenceService is deleted the pool reports it missing and goes Degraded
+	// until the reference resolves or the force is cleared.
 	// It outranks Default while it is set. Must name one of the members'
 	// InferenceServiceRef names.
 	// +kubebuilder:validation:MaxLength=253

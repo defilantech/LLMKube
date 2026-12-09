@@ -156,8 +156,8 @@ to land on that node so they genuinely contend for the same device memory.
 
 ```
 $ kubectl get modelpool coder-pool
-NAME          POLICY   RESIDENT      PHASE   AGE
-coder-pool    sticky   coder-small   Ready   4m
+NAME          POLICY   ACTIVE        RESIDENT      PHASE   AGE
+coder-pool    sticky                 coder-small   Ready   4m
 
 $ kubectl get isvc coder-small coder-large
 NAME          PHASE     ...
@@ -380,14 +380,23 @@ same idle gate), so a request held for a non-forced member waits out
 `swapBudget` (below) and then fails with `503` + `Retry-After` like any swap
 that does not complete.
 
+The force is inert on a metal-backed pool: the pool reports
+`MetalSupported=False` (reason `MetalMembersUnsupported`) and goes Degraded,
+and the pin does not move the slot. Independently, `spec.members` holds at
+most 32 members.
+
 Release the force by setting `activeMember` back to the empty string, or by
-removing the field: the current resident keeps the slot, normal swap selection
-resumes, and the reclaim idle clock starts over. The API server rejects an
-`activeMember` that does not name one of `members`, so when you drop a member
-from the pool, repoint or clear the force in the same edit. If a force ever
-names a member the pool no longer resolves, the pool ignores it and picks an
-owner by the normal rules; the departing member itself is left alone, as
-[Removing a member](#removing-a-member-stop-it-yourself) describes.
+removing the field: normal swap selection resumes and the reclaim idle clock
+starts over. The forced member keeps the slot once it is resident; a swap still
+in flight when you release completes, so the forced member still takes the
+slot. The API server rejects an `activeMember` that does not name one of
+`members`, so when you drop a member from the pool, repoint or clear the force
+in the same edit. If the named member's InferenceService is deleted while its
+name stays in `members`, the pool takes its existing missing-member path:
+`Phase=Degraded` with `MembersValid=False` (reason `MissingMembers`), nothing
+drained and no owner selected, until the reference resolves or the force is
+cleared. The departing member itself is left alone, as [Removing a
+member](#removing-a-member-stop-it-yourself) describes.
 
 The CLI sets the same field:
 
@@ -395,9 +404,13 @@ The CLI sets the same field:
 # Force coder-large into the slot, draining coder-small as it goes idle
 llmkube pool swap coder-pool --member coder-large
 
-# Release the force (the current resident keeps the slot)
+# Release the force (normal swap selection resumes)
 llmkube pool swap coder-pool --member ""
 ```
+
+The CLI patches `spec.activeMember` directly, and a `kubectl apply` of a
+manifest that omits the field leaves that force in place. Add `activeMember`
+to the manifest to keep the force reproducible under GitOps.
 
 ### Sticky is the default policy, and it means what it says
 

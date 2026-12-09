@@ -66,8 +66,8 @@ The command sets spec.activeMember on the ModelPool. While it names a
 member, the operator makes that member the slot owner and drains every
 other member to zero replicas (a busy incumbent defers its drain until
 it goes idle). Clear the force by running the command again with an empty
---member, which leaves the current resident in place and resumes normal
-swap selection.
+--member, which resumes normal swap selection. The forced member keeps the
+slot once it is resident; a swap still in flight completes.
 
 Examples:
   # Force coder-large into the slot, draining coder-small
@@ -76,7 +76,7 @@ Examples:
   # Same, in another namespace
   llmkube pool swap coder-pool --member coder-large --namespace production
 
-  # Release the force (the current resident keeps the slot)
+  # Release the force (normal swap selection resumes)
   llmkube pool swap coder-pool --member ""`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -89,7 +89,10 @@ Examples:
 		"Member InferenceService to force resident; pass an empty string to release the force")
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "default", "Kubernetes namespace")
 	if err := cmd.MarkFlagRequired("member"); err != nil {
-		// MarkFlagRequired only fails on a flag-name typo, which the tests catch.
+		// MarkFlagRequired only fails on a flag-name typo, a programming error.
+		// An omitted --member is the release value, so the required behavior is
+		// the guard between forcing and releasing; TestPoolSwapCommandRequiresMember
+		// pins that it is refused rather than silently releasing the force.
 		panic(err)
 	}
 
@@ -146,7 +149,7 @@ func applyPoolSwap(ctx context.Context, k8sClient client.Client, opts *poolSwapO
 	}
 
 	if opts.member == "" {
-		fmt.Printf("Released the forced member on ModelPool '%s'; the current resident keeps the slot\n", opts.pool)
+		fmt.Printf("Released the forced member on ModelPool '%s'; normal swap selection resumes\n", opts.pool)
 	} else {
 		fmt.Printf("Forced member '%s' into ModelPool '%s'; the other members are"+
 			" drained as they go idle\n", opts.member, opts.pool)

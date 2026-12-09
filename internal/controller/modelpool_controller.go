@@ -1210,7 +1210,13 @@ func (r *ModelPoolReconciler) settleOwner(
 	if err != nil {
 		return false, err
 	}
-	if othersClear && ownClear {
+	// The co-residence gate exists for an owner that is starting: it waits for
+	// the incumbent's Pods to clear before scaling up. An owner already serving
+	// as the recorded resident is not starting, so it keeps the slot even while
+	// another member's Pods are still present (#2533).
+	runningOwner := pool.Status.ResidentMember == owner &&
+		memberReady(members[owner]) && !drainedByPool(members[owner])
+	if (othersClear || runningOwner) && ownClear {
 		return false, r.scaleOwner(ctx, statusBefore, members, owner, 1)
 	}
 	if replicasOf(members[owner]) >= 1 {

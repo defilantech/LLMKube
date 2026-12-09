@@ -185,6 +185,66 @@ var _ = Describe("ModelPool #2533 forced resident member", func() {
 		Expect(residentFlags[c]).To(BeFalse())
 	})
 
+	It("keeps the pinned resident serving when another member is activated", func() {
+		a, b, c := poolName+"-a", poolName+"-b", poolName+"-c"
+		createMembers(map[string]int32{a: 1, b: 0, c: 0})
+		createPool(a, b, c)
+
+		// Establish a as the resident, then pin b: b takes the slot and becomes
+		// the resident.
+		reconcileOnce()
+		setMemberPhase(ctx, a, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(a))
+		setActiveMember(b)
+		reconcileOnce()
+		setMemberPhase(ctx, b, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(b), "the pinned member is the resident")
+
+		// The router activates c while b serves: c's Pod is present, so the
+		// co-residence gate would hold a STARTING owner, but b is already the
+		// recorded resident and keeps the slot (#2533).
+		isvc := member(c)
+		isvc.Spec.Replicas = ptr.To(int32(1))
+		Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+		createMemberPodRunning(ctx, c)
+		reconcileOnce()
+
+		Expect(replicasOf(member(b))).To(Equal(int32(1)), "the pinned resident keeps serving")
+		Expect(pool().Status.ResidentMember).To(Equal(b), "the pin is not churned by another member's activation")
+		Expect(replicasOf(member(c))).To(Equal(int32(0)), "the activated member is drained back")
+	})
+
+	It("reverts an activation of another member while pinned", func() {
+		a, b, c := poolName+"-a", poolName+"-b", poolName+"-c"
+		createMembers(map[string]int32{a: 1, b: 0, c: 0})
+		createPool(a, b, c)
+
+		// Establish a as the resident, then pin b and let the swap complete.
+		reconcileOnce()
+		setMemberPhase(ctx, a, PhaseReady, 1)
+		reconcileOnce()
+		setActiveMember(b)
+		reconcileOnce()
+		setMemberPhase(ctx, b, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(b))
+		drainEvents() // setup events are not the claim
+
+		// A request routed to c activates it; the pool reverts the activation on
+		// the next pass while b keeps the slot. Reverting an activation is not a
+		// forced-swap transition, so it raises no ForcedSwap event.
+		isvc := member(c)
+		isvc.Spec.Replicas = ptr.To(int32(1))
+		Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+		reconcileOnce()
+		Expect(replicasOf(member(c))).To(Equal(int32(0)), "the activation of a non-forced member is reverted")
+		Expect(replicasOf(member(b))).To(Equal(int32(1)), "the pinned resident keeps the slot")
+		Expect(pool().Status.ResidentMember).To(Equal(b))
+		Expect(forcedSwapEvents(drainEvents())).To(BeEmpty(), "reverting an activation is not a forced-swap transition")
+	})
+
 	It("selects the owner of a cold pool ahead of spec.default", func() {
 		d, t := poolName+"-d", poolName+"-t"
 		createMembers(map[string]int32{d: 0, t: 0})
@@ -240,6 +300,37 @@ var _ = Describe("ModelPool #2533 forced resident member", func() {
 		Expect(replicasOf(member(b))).To(Equal(int32(1)), "the forced member loads once the incumbent is idle")
 		deferred = apimeta.FindStatusCondition(pool().Status.Conditions, inferencev1alpha1.ConditionModelPoolSwapDeferred)
 		Expect(deferred.Status).To(Equal(metav1.ConditionFalse))
+	})
+
+	It("completes an in-flight forced swap when the force is cleared", func() {
+		a, b := poolName+"-a", poolName+"-b"
+		createMembers(map[string]int32{a: 1, b: 0})
+		createPool(a, b)
+		reconcileOnce()
+		setMemberPhase(ctx, a, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(a))
+
+		// Force b while a is busy: the swap defers with b recorded as pending.
+		idleReport[a] = false
+		setActiveMember(b)
+		reconcileOnce()
+		Expect(pool().Status.PendingMember).To(Equal(b), "the forced member is the pending owner")
+
+		// Clear the force mid-swap and let a go idle: releasing stops forcing but
+		// does not cancel a swap already under way, so the in-flight swap completes
+		// and the forced member takes the slot (#2533).
+		setActiveMember("")
+		idleReport[a] = true
+		reconcileOnce()
+		Expect(replicasOf(member(a))).To(Equal(int32(0)), "the previous resident drains as the swap completes")
+		Expect(replicasOf(member(b))).To(Equal(int32(1)), "the forced member loads")
+		Expect(pool().Status.PendingMember).To(Equal(b), "the swap continues toward the forced member")
+
+		// The forced member becomes the reported resident.
+		setMemberPhase(ctx, b, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(b), "the forced member becomes the resident")
 	})
 
 	It("keeps the current resident when the force is cleared", func() {
