@@ -163,6 +163,20 @@ func TestValidateMultiFileStagingSource_FileDestinations(t *testing.T) {
 			wantMsg:      "invalid destination path",
 		},
 		{
+			name:         "dot segment in destination fails closed",
+			files:        []string{"a.gguf"},
+			destinations: map[string]inferencev1alpha1.CacheDestPath{"a.gguf": "sub/.hidden.gguf"},
+			wantHandled:  true,
+			wantMsg:      "invalid destination path",
+		},
+		{
+			name:         "destination staging a file where another needs a directory fails closed",
+			files:        []string{"a.gguf", "sub/b.gguf"},
+			destinations: map[string]inferencev1alpha1.CacheDestPath{"a.gguf": "sub"},
+			wantHandled:  true,
+			wantMsg:      "cannot be both a file and a directory",
+		},
+		{
 			name:         "destination colliding with another file fails closed",
 			files:        []string{"a/model.gguf", "b.gguf"},
 			destinations: map[string]inferencev1alpha1.CacheDestPath{"a/model.gguf": "b.gguf"},

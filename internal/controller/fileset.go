@@ -137,7 +137,27 @@ func ResolveFileSet(files []string, mmproj string, repoFileList []string, destin
 		}
 	}
 
+	if err := checkStagedDirectoryCollisions(resolved); err != nil {
+		return nil, err
+	}
+
 	return &StagingPlan{Primary: resolved[0], Files: resolved, Sources: sources, Mmproj: mmproj, MmprojDest: mmprojDest}, nil
+}
+
+// checkStagedDirectoryCollisions fails when a staged path is the directory
+// another staged file needs: {"a.gguf": "sub"} beside "sub/b.gguf" resolves
+// to [sub sub/b.gguf], and only fails inside the downloader when the
+// directory write lands on the staged file. Fail the Model here with a
+// clear message instead.
+func checkStagedDirectoryCollisions(resolved []string) error {
+	for _, name := range resolved {
+		for _, other := range resolved {
+			if name != other && strings.HasPrefix(other, name+"/") {
+				return fmt.Errorf("staged paths %q and %q collide: %q cannot be both a file and a directory", name, other, name)
+			}
+		}
+	}
+	return nil
 }
 
 // stagedEntryName returns the cache-relative name a repo match stages under:
@@ -223,14 +243,20 @@ func planHasRenames(plan *StagingPlan) bool {
 }
 
 // validateDestinationPath rejects destinations that could escape the model's
-// cache directory or the cache layout: empty, ".", absolute, trailing-slash,
-// traversal, and control-character paths. It is validateRepoRelativePath plus
-// the trailing-slash and "." cases a destination adds (a dest is joined onto
-// the model directory, never parsed as a URL).
+// cache directory or break the cache layout: an empty path, an empty segment
+// (a leading, trailing, or doubled "/"), a segment beginning with "." (which
+// covers ".", ".." and dotfiles), and any whitespace. It mirrors the
+// CacheDestPath pattern segment for segment, so admission and resolution
+// refuse the same values; resolution re-checks fail-closed for a stale object
+// that bypassed the API server's schema.
 func validateDestinationPath(dest string) error {
-	if dest == "" || dest == "." || strings.HasPrefix(dest, "/") || strings.HasSuffix(dest, "/") ||
-		strings.Contains(dest, "..") || strings.ContainsAny(dest, "\t\r\n") {
+	if dest == "" {
 		return fmt.Errorf("invalid destination path %q", dest)
+	}
+	for _, segment := range strings.Split(dest, "/") {
+		if segment == "" || strings.HasPrefix(segment, ".") || strings.ContainsAny(segment, " \t\r\n\f") {
+			return fmt.Errorf("invalid destination path %q", dest)
+		}
 	}
 	return nil
 }

@@ -218,6 +218,19 @@ func TestResolveFileSet(t *testing.T) {
 			wantErr:      true,
 		},
 		{
+			name:         "destination staging a file where another file needs a directory is rejected",
+			files:        []string{"a.gguf", "sub/b.gguf"},
+			repoFiles:    []string{"a.gguf", "sub/b.gguf"},
+			destinations: map[string]inferencev1alpha1.CacheDestPath{"a.gguf": "sub"},
+			wantErr:      true,
+		},
+		{
+			name:      "file staged where another file's derived path needs a directory is rejected",
+			files:     []string{"sub", "sub/b.gguf"},
+			repoFiles: []string{"sub", "sub/b.gguf"},
+			wantErr:   true,
+		},
+		{
 			name:         "destination with traversal is rejected",
 			files:        []string{"model.gguf"},
 			repoFiles:    []string{"model.gguf"},
