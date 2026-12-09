@@ -30,6 +30,9 @@ spec:
     - jsonPath: .status.residentMember
       name: Resident
       type: string
+    - jsonPath: .status.residentGroup
+      name: Group
+      type: string
     - jsonPath: .status.phase
       name: Phase
       type: string
@@ -82,9 +85,10 @@ spec:
                 type: string
               default:
                 description: |-
-                  Default names the member to warm on a cold pool (before any request has
-                  picked an owner). When empty, the first request to arrive selects the
-                  owner. Must match one of the members' InferenceServiceRef names. Must be
+                  Default names the member, or the member group, to warm on a cold pool
+                  (before any request has picked an owner). When empty, the first request
+                  to arrive selects the owner. Must match one of the members'
+                  InferenceServiceRef names or one of their groups. Must be
                   empty when SwapPolicy is "reclaim-down", which releases the slot to zero
                   rather than returning it to a default.
                 type: string
@@ -129,6 +133,19 @@ spec:
                   description: ModelPoolMember names one InferenceService that shares
                     the pool's GPU slot.
                   properties:
+                    group:
+                      description: |-
+                        Group puts the member in a named group of members that own the slot
+                        together: a group is made resident as a whole, every member of it is
+                        loaded side by side, and a swap away from it waits until every member is
+                        idle before any is unloaded. spec.default may name a group. The members
+                        of a group run at the same time, so their GPU requests must allow that
+                        (gpuSharing shared or partitioned, a shared DRA ResourceClaim, or enough
+                        devices); the pool does not arrange it. A group name must not equal any
+                        member's name. Members without a group own the slot alone.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
                     inferenceServiceRef:
                       description: |-
                         InferenceServiceRef references the member InferenceService by name. The
@@ -357,6 +374,11 @@ spec:
                   reflects.
                 format: int64
                 type: integer
+              pendingGroup:
+                description: |-
+                  PendingGroup is the member group being loaded during a swap. When a group
+                  is pending, PendingMember is empty.
+                type: string
               pendingMember:
                 description: |-
                   PendingMember is the member being loaded during a swap, or empty when the
@@ -371,13 +393,20 @@ spec:
                 - Swapping
                 - Degraded
                 type: string
+              residentGroup:
+                description: |-
+                  ResidentGroup is the member group that currently owns the shared GPU
+                  slot. When a group owns the slot, ResidentMember is empty, and
+                  members[].resident marks which of its members are serving.
+                type: string
               residentIdleSince:
                 description: |-
-                  ResidentIdleSince is when the resident non-default member was first
-                  observed idle under the "reclaim" or "reclaim-down" swap policy. It is
-                  cleared when the member serves a request again, when spec.default becomes
-                  resident, or when the slot is released, and is used to time the reclaim of
-                  the slot back to spec.default (or its release to zero).
+                  ResidentIdleSince is when the resident non-default member (for a group,
+                  every member of it) was first observed idle under the "reclaim" or
+                  "reclaim-down" swap policy. It is cleared when the member serves a
+                  request again, when spec.default becomes resident, or when the slot is
+                  released, and is used to time the reclaim of the slot back to
+                  spec.default (or its release to zero).
                 format: date-time
                 type: string
               residentMember:

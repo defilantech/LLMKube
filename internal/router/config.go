@@ -317,6 +317,13 @@ type BackendPool struct {
 	// uses it to seed which member is currently resident on a cold start.
 	Members []string `json:"members,omitempty"`
 
+	// Groups maps each ModelPool member group to its members, in declaration
+	// order. The members of a group own the slot together, so the proxy serves
+	// a request for any of them without a swap while the group is resident,
+	// and a swap to the group activates and waits on all of them. Compiled from
+	// ModelPool.spec.members[].group; empty when the pool has no groups.
+	Groups map[string][]string `json:"groups,omitempty"`
+
 	// SwapBudget bounds how long the proxy holds a cross-model request open
 	// while it drains the incumbent and cold-loads this member, decoupled from
 	// the response-header (generation) timeout so a slow cold load does not
