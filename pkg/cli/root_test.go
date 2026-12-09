@@ -46,6 +46,7 @@ func TestNewRootCommand(t *testing.T) {
 		"inspect":   false,
 		"license":   false,
 		"metal":     false,
+		"pool":      false,
 	}
 
 	for _, sub := range cmd.Commands() {
