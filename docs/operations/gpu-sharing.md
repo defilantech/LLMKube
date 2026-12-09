@@ -340,6 +340,65 @@ Two edits belong in the same apply:
   lists it. Until the router's config catches up it can still scale the member
   to one, and once it is gone from the pool nothing scales it back down.
 
+### Forcing the resident: `spec.activeMember`
+
+Requests through the router pick the slot's owner, and a manual `kubectl scale`
+of a member does too (above). When you want to pick the owner directly, for
+experimentation or troubleshooting, set `spec.activeMember` to a member's name:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+metadata:
+  name: coder-pool
+spec:
+  gpu: 1
+  swapPolicy: sticky          # any policy works; see below for what the force does to it
+  default: coder-small
+  activeMember: coder-large   # force coder-large into the slot
+  members:
+    - inferenceServiceRef: {name: coder-small}
+    - inferenceServiceRef: {name: coder-large}
+```
+
+While `activeMember` names one of the pool's members, that member owns the
+shared GPU slot and every other member is drained to `replicas: 0`. The drain
+keeps the usual idle gate: an incumbent with requests in flight defers the swap
+(`SwapDeferred=True`, reason `PodsBusy`) instead of being scaled down, and the
+forced member loads once the incumbent's Pods are gone. Progress reads like any
+other swap: `status.pendingMember` names the target while it loads,
+`status.residentMember` flips once it reports Ready, and the pool raises one
+`Normal ForcedSwap` event on the pass where the forced member becomes the
+resident. The field lives in `spec`, so the force survives a controller
+restart and belongs in the manifest like `default` does.
+
+The force outranks `default` while it is set: on a cold pool the forced member
+warms instead of the default, and under `reclaim` or `reclaim-down` the idle
+reclaim does not move the slot. Requests routed to other members still activate
+them, but the pool drains those members back on the next pass (subject to the
+same idle gate), so a request held for a non-forced member waits out
+`swapBudget` (below) and then fails with `503` + `Retry-After` like any swap
+that does not complete.
+
+Release the force by setting `activeMember` back to the empty string, or by
+removing the field: the current resident keeps the slot, normal swap selection
+resumes, and the reclaim idle clock starts over. The API server rejects an
+`activeMember` that does not name one of `members`, so when you drop a member
+from the pool, repoint or clear the force in the same edit. If a force ever
+names a member the pool no longer resolves, the pool ignores it and picks an
+owner by the normal rules; the departing member itself is left alone, as
+[Removing a member](#removing-a-member-stop-it-yourself) describes.
+
+The CLI sets the same field:
+
+```sh
+# Force coder-large into the slot, draining coder-small as it goes idle
+llmkube pool swap coder-pool --member coder-large
+
+# Release the force (the current resident keeps the slot)
+llmkube pool swap coder-pool --member ""
+```
+
 ### Sticky is the default policy, and it means what it says
 
 `swapPolicy: sticky` (the default) keeps the incumbent until a *different* member
