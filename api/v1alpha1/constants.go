@@ -252,8 +252,8 @@ const (
 // not only that: ReasonStartFailed covers a start that failed after it was not
 // refused, and ReasonInsufficientMemory also covers an engine this agent
 // spawned or adopted whose charge does not fit its budget today, where the
-// engine keeps serving (pkg/agent/admission.go). These
-// are exported here, and pkg/agent's EventReason constants equal them, so both
+// engine keeps serving (pkg/agent/admission.go). These are exported here, and
+// pkg/agent's EventReason constants equal them, so both
 // the agent (which writes them) and the controller's determinePhase
 // (internal/controller/scheduling.go, which must not overwrite one with
 // "WaitingForMetalAgent" on the next reconcile) share one list instead of two
@@ -349,10 +349,10 @@ const ReasonModelAttestationRejected = "ModelAttestationRejected"
 // MetalAgentRefusalReasons lists every SchedulingStatus value the metal agent
 // writes and clears itself, most of them when it refuses to start a service.
 // Two are not only refusals: ReasonStartFailed for a start that failed after it
-// was not refused, and ReasonInsufficientMemory for an engine this agent spawned
-// or adopted whose charge does not fit its budget today, where the engine keeps
-// serving. internal/controller/scheduling.go
-// builds its agentRefusalReasons set from this list rather than maintaining a
+// was not refused, and ReasonInsufficientMemory for an engine this agent
+// spawned or adopted whose charge does not fit its budget today, where the
+// engine keeps serving. internal/controller/scheduling.go builds its
+// agentRefusalReasons set from this list rather than maintaining a
 // second, independent copy; pkg/agent/refusal.go and pkg/agent/pressure.go's
 // EventReason constants for these reasons are defined equal to the constants
 // above, and a pkg/agent test asserts every reason actually used with

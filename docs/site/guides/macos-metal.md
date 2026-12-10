@@ -1095,11 +1095,11 @@ Local Network access did not carry over to the new binary. See
 **InferenceService in `InsufficientMemory`**
 Read `status.schedulingMessage` first. When it starts with
 `engine is serving over its memory budget:`, the engine is running and
-nothing was stopped: its charge does not fit the budget its Model sets today,
-whether this agent spawned the engine or adopted it from a previous agent
-process. When the message says the budget is
-already committed to other services, the limit it names is the host's memory
-budget, which a Model budget cannot raise unless the agent runs with
+nothing was stopped: its charge does not fit the budget its Model sets
+today, whether this agent spawned the engine or adopted it from a previous
+agent process. When the message says the budget is already committed to
+other services, the limit it names is the host's memory budget, which a
+Model budget cannot raise unless the agent runs with
 `--allow-model-memory-budget-override`, so free memory instead: stop another
 model on the Mac to release its charge. When it names a budget the engine
 misses on its own and does not say `clamped to this host's`, raise the Model's
@@ -1108,14 +1108,14 @@ host's limit. A message that says `clamped to this host's` means the Model's
 budget already reaches the limit, so raising it changes nothing: to raise the
 limit itself, start the agent with a higher `--memory-fraction`, or with
 `--allow-model-memory-budget-override` to let a Model budget exceed it.
-The agent clears the status once the charge fits, on its next re-check (at most
-a minute later) or after a restart that re-estimates the charge. Any other
-`InsufficientMemory` message is a refused start:
-the pre-flight estimator says the model won't fit, so shrink the model (use
-a smaller quantization), reduce the context size in the `InferenceService`
-spec, stop another model on the same Mac, or raise `--memory-fraction`. On a
-dedicated inference machine, `0.9` is reasonable. That refusal is re-checked
-on the same backoff, so the service starts once memory frees up.
+The agent clears the status once the charge fits, on its next re-check
+(at most a minute later) or after a restart that re-estimates the charge.
+Any other `InsufficientMemory` message is a refused start: the pre-flight
+estimator says the model won't fit, so shrink the model (use a smaller
+quantization), reduce the context size in the `InferenceService` spec, stop
+another model on the same Mac, or raise `--memory-fraction`. On a dedicated
+inference machine, `0.9` is reasonable. That refusal is re-checked on the
+same backoff, so the service starts once memory frees up.
 
 **InferenceService stuck in `MemoryCheckFailed`**
 The agent could not size the model at all, so it refused to start

@@ -479,13 +479,7 @@ func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 
 	// Deliver the armed re-check as the watcher would, then pass again: the
 	// wait stepped up the kept ladder instead of starting from zero.
-	a.watcher.requeueMu.Lock()
-	at, ok := a.watcher.requeued["default/phi"]
-	a.watcher.requeueMu.Unlock()
-	if !ok {
-		t.Fatal("no re-check scheduled after the first pass")
-	}
-	clk.t = at
+	clk.t = adoptedRequeueAt(t, a)
 	if !a.watcher.takeRequeue("default/phi") {
 		t.Fatal("the armed re-check was not due")
 	}

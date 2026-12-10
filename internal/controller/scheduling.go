@@ -63,9 +63,8 @@ var priorityValues = map[string]int32{
 // a start that failed and is being retried on the restart backoff
 // (pkg/agent/start_failure.go), and the report on an engine this agent spawned
 // or adopted whose charge does not fit its memory budget today, where the
-// engine keeps serving (pkg/agent/admission.go). The
-// agent clears a refusal itself once an engine runs, and the report once the
-// charge fits (#777).
+// engine keeps serving (pkg/agent/admission.go). The agent clears a refusal
+// itself once an engine runs, and the report once the charge fits (#777).
 //
 // A stale or unparseable slice heartbeat does not replace them while the
 // Mac's MetalNode does not say HeartbeatStale (#2457). A refusal
@@ -183,9 +182,9 @@ func (r *InferenceServiceReconciler) determinePhase(ctx context.Context, isvc *i
 // has registered and the service is Ready. Reasons the agent writes (memory
 // admission, start refusals, the serving engine's over-budget report, spawned
 // or adopted) are cleared by the agent itself (#777) and are deliberately
-// preserved. The
-// deployment path clears its own markers in the reconcile write path; see the
-// !isMetal && phase == PhaseReady block in inferenceservice_controller.go.
+// preserved. The deployment path clears its own markers in the reconcile write
+// path; see the !isMetal && phase == PhaseReady block in
+// inferenceservice_controller.go.
 func clearControllerMetalScheduling(isvc *inferencev1alpha1.InferenceService) {
 	switch isvc.Status.SchedulingStatus {
 	case "WaitingForMetalAgent", "AgentHeartbeatStale":

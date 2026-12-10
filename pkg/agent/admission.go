@@ -375,9 +375,15 @@ func (a *MetalAgent) recheckServingCharge(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, key string, p *ManagedProcess,
 ) {
 	a.mu.RLock()
+	current := a.processes[key] == p
 	charge := p.servingCharge
 	admitted := p.AdmittedBytes
 	a.mu.RUnlock()
+	if !current {
+		// The engine was replaced or stopped; the next pass or reconcile
+		// rechecks whichever process serves the key now.
+		return
+	}
 	if charge == nil && admitted == 0 {
 		return
 	}

@@ -140,6 +140,19 @@ func adoptedRecheckIn(t *testing.T, a *MetalAgent, clk *fakeClock) time.Duration
 	return at.Sub(clk.t)
 }
 
+// adoptedRequeueAt returns the absolute time default/phi's re-check is armed
+// for, failing when none is scheduled.
+func adoptedRequeueAt(t *testing.T, a *MetalAgent) time.Time {
+	t.Helper()
+	a.watcher.requeueMu.Lock()
+	defer a.watcher.requeueMu.Unlock()
+	at, ok := a.watcher.requeued["default/phi"]
+	if !ok {
+		t.Fatal("no re-check is scheduled for default/phi")
+	}
+	return at
+}
+
 // adoptedRecheckQueued reports whether a re-check of default/phi is scheduled.
 func adoptedRecheckQueued(t *testing.T, a *MetalAgent) bool {
 	t.Helper()
