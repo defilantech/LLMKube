@@ -327,7 +327,8 @@ func TestSizeProbeStreakEndsOnDeleteAndSuccess(t *testing.T) {
 		model.Spec.Source = origin.url() + "/m.gguf"
 		admit := func(at time.Duration) error {
 			clk.t = start.Add(at)
-			return a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
+			_, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
+			return err
 		}
 		for _, at := range []time.Duration{0, late} {
 			if err := admit(at); err == nil {
@@ -357,7 +358,7 @@ func TestCheckMemoryAdmission_WarnModeProceedsOnTransientProbeFailure(t *testing
 	a.memoryCheckWarnOnly = true
 	model := refusalModel()
 	model.Spec.Source = origin.url() + "/m.gguf"
-	if err := a.checkMemoryAdmission(context.Background(), freshISVC(t, a), model, 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), freshISVC(t, a), model, 2048, "", ""); err != nil {
 		t.Fatalf("warn mode with a transient probe failure: %v, want it to proceed", err)
 	}
 }
