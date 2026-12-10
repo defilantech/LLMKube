@@ -52,6 +52,7 @@ built-in observability, SLO alerting, and edge-native capabilities.`,
 	cmd.AddCommand(NewLicenseCommand())
 	cmd.AddCommand(NewFleetCommand())
 	cmd.AddCommand(NewMetalCommand())
+	cmd.AddCommand(NewPoolCommand())
 
 	return cmd
 }
