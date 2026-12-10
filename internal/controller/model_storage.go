@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -375,14 +376,23 @@ func metalAgentServes(isvc *inferencev1alpha1.InferenceService, model *inference
 }
 
 // serviceNeedsCachePVC reports whether this reconcile should provision the
-// service's model cache claim: the model needs one and the service runs pods
-// that mount it, which a service the host metal-agent serves does not.
+// service's model cache claim: the model, or a radiance additional Model that
+// names no claim of its own and so downloads into the service's (radianceStorage),
+// needs one, and the service runs pods that mount it, which a service the host
+// metal-agent serves does not.
 func (r *InferenceServiceReconciler) serviceNeedsCachePVC(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
 	cache effectiveModelCache,
+	additional ...*inferencev1alpha1.Model,
 ) bool {
-	return !metalAgentServes(isvc, model) && modelNeedsCachePVC(model, cache, r.ModelCachePath)
+	if metalAgentServes(isvc, model) {
+		return false
+	}
+	return modelNeedsCachePVC(model, cache, r.ModelCachePath) ||
+		slices.ContainsFunc(additional, func(m *inferencev1alpha1.Model) bool {
+			return modelCacheClaimName(m) == "" && modelNeedsCachePVC(m, cache, r.ModelCachePath)
+		})
 }
 
 // modelWantsCacheVolume reports whether this workload should download into the
@@ -2450,8 +2460,20 @@ func hasEquivalentContainer(existing []corev1.Container, c corev1.Container) boo
 //
 // Neither input is mutated: every appended or rewritten value is a copy.
 func mergeStorageConfigs(target, draft modelStorageConfig) (modelStorageConfig, modelStorageConfig) {
+	return mergeStorageConfigsAs(target, draft, draftResourcePrefix, draftMountPathPrefix)
+}
+
+// mergeStorageConfigsAs is mergeStorageConfigs with the namespace for the
+// extra model's colliding resources chosen by the caller: "draft-" and
+// "/draft" for a draft model, "radiance-m<i>-" and "/radiance-m<i>" for the
+// i-th Radiance additional model, so several extras merged in turn never land
+// on one another's names or paths. The merged pod reads a prefetched cache when either side does, so it
+// gets the prefetch Job's group (withPrefetchGroup) for an extra mounted from
+// its own prefetched claim.
+func mergeStorageConfigsAs(target, draft modelStorageConfig, resourcePrefix, mountPathPrefix string) (modelStorageConfig, modelStorageConfig) {
 	merged := target
 	placed := draft
+	merged.readsPrefetchedCache = target.readsPrefetchedCache || draft.readsPrefetchedCache
 
 	// Volumes: share the identical ones, rename the colliding ones.
 	targetVolumes := make(map[string]corev1.Volume, len(target.volumes))
@@ -2470,7 +2492,7 @@ func mergeStorageConfigs(target, draft modelStorageConfig) (modelStorageConfig, 
 		}
 		name := v.Name
 		if _, clash := volumeNames[name]; clash {
-			name = uniqueName(draftResourcePrefix+v.Name, volumeNames)
+			name = uniqueName(resourcePrefix+v.Name, volumeNames)
 			renamedVolumes[v.Name] = name
 		}
 		volumeNames[name] = struct{}{}
@@ -2481,7 +2503,7 @@ func mergeStorageConfigs(target, draft modelStorageConfig) (modelStorageConfig, 
 	}
 
 	// Serving mounts: follow the renames, then move any path collision under
-	// /draft and record the move so the draft's paths can follow it.
+	// mountPathPrefix and record the move so the draft's paths can follow it.
 	mountPaths := make(map[string]struct{}, len(target.volumeMounts))
 	mountKeys := make(map[string]struct{}, len(target.volumeMounts))
 	mountKey := func(m corev1.VolumeMount) string { return m.Name + "\x00" + m.MountPath }
@@ -2503,7 +2525,7 @@ func mergeStorageConfigs(target, draft modelStorageConfig) (modelStorageConfig, 
 			continue
 		}
 		if _, clash := mountPaths[nm.MountPath]; clash {
-			to := uniqueName(draftMountPathPrefix+nm.MountPath, mountPaths)
+			to := uniqueName(mountPathPrefix+nm.MountPath, mountPaths)
 			rewrites = append(rewrites, pathRewrite{from: nm.MountPath, to: to})
 			nm.MountPath = to
 		}
@@ -2532,7 +2554,7 @@ func mergeStorageConfigs(target, draft modelStorageConfig) (modelStorageConfig, 
 		if hasEquivalentContainer(merged.initContainers, nc) {
 			continue
 		}
-		nc.Name = uniqueName(draftResourcePrefix+c.Name, initNames)
+		nc.Name = uniqueName(resourcePrefix+c.Name, initNames)
 		initNames[nc.Name] = struct{}{}
 		merged.initContainers = append(merged.initContainers, nc)
 		placed.initContainers = append(placed.initContainers, nc)
@@ -2611,6 +2633,27 @@ func ensureSharedModelCachePVC(ctx context.Context, c client.Client, namespace, 
 	return nil
 }
 
+// checkUserCacheClaim verifies a user-owned cache claim (field names where it
+// was set) exists. A missing one is an error plus a ModelCachePVCNotFound event,
+// so the service fails with a reason instead of a pod stuck Pending.
+func (r *InferenceServiceReconciler) checkUserCacheClaim(ctx context.Context, isvc *inferencev1alpha1.InferenceService, claim, field string) error {
+	err := r.Get(ctx, types.NamespacedName{Name: claim, Namespace: isvc.Namespace}, &corev1.PersistentVolumeClaim{})
+	if err == nil {
+		return nil
+	}
+	if apierrors.IsNotFound(err) {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCachePVCNotFound", "Reconcile",
+				"%s %q does not exist in namespace %q; create the PVC or remove the field",
+				field, claim, isvc.Namespace)
+		}
+		return fmt.Errorf(
+			"model cache PVC %q (%s) not found in namespace %q: the claim is user-owned and must be created before use",
+			claim, field, isvc.Namespace)
+	}
+	return fmt.Errorf("failed to check user model cache PVC %q: %w", claim, err)
+}
+
 func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache) error {
 	log := logf.FromContext(ctx)
 
@@ -2620,22 +2663,7 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 	// an error (-> Degraded condition + event) rather than silently falling
 	// back to the shared cache.
 	if claim := cache.claimName(); claim != "" {
-		pvc := &corev1.PersistentVolumeClaim{}
-		err := r.Get(ctx, types.NamespacedName{Name: claim, Namespace: isvc.Namespace}, pvc)
-		if err == nil {
-			return nil
-		}
-		if apierrors.IsNotFound(err) {
-			if r.Recorder != nil {
-				r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCachePVCNotFound", "Reconcile",
-					"spec.modelCache.claimName %q does not exist in namespace %q; create the PVC or remove the field",
-					claim, isvc.Namespace)
-			}
-			return fmt.Errorf(
-				"model cache PVC %q (spec.modelCache.claimName) not found in namespace %q: the claim is user-owned and must be created before use",
-				claim, isvc.Namespace)
-		}
-		return fmt.Errorf("failed to check user model cache PVC %q: %w", claim, err)
+		return r.checkUserCacheClaim(ctx, isvc, claim, "spec.modelCache.claimName")
 	}
 
 	shared := resolveCacheMode(r.ModelCacheMode) == ModelCacheModeShared

@@ -968,8 +968,9 @@ image — opts in with `mountPath` (#2636), the path its image already keeps
 state at, or one it is configured to use. The operator mounts the per-service
 directory there and creates it, but injects no variables, because it cannot
 know which ones the image reads: point the runtime at the path with `spec.env`
-or the image's own configuration. A `generic` service needs `stageModel: true`
-beside it: without staging the pod mounts no cache claim, and the operator
+or the image's own configuration. A `generic`, TGI or PersonaPlex service
+needs `stageModel: true` beside it: those runtimes stage nothing by
+themselves, so without it the pod mounts no cache claim, and the operator
 declines the request with a warning naming `spec.stageModel`.
 
 ```yaml
@@ -1163,7 +1164,11 @@ claim: a `ReadWriteMany` or `ReadOnlyMany` claim is never pinned.
 
 `cache clear` with no flag and `cache clear --orphaned` act on the claims
 `cache list` discovers: `llmkube-model-cache` and the labeled per-service
-`<isvc>-model-cache`. `cache clear --model` and `delete --purge-cache` target
+`<isvc>-model-cache`. In the operator's namespace `--orphaned` keeps the
+controller's copies of the local-source Models of every namespace: it lists
+the namespace's Deployments and, where the operator mounts a cache claim, the
+Models of all namespaces, and clears nothing when it may not.
+`cache clear --model` and `delete --purge-cache` target
 only the claims that can hold that model's files: the
 `spec.modelCache.claimName` of the InferenceServices that serve the model, the
 `<isvc>-model-cache` of those services in `perService` mode, and the shared

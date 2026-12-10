@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -906,4 +908,66 @@ func TestSetupWithManager(t *testing.T) {
 
 func ptrInt32GPUQuota(i int32) *int32 {
 	return &i
+}
+
+// TestReconcileSelectorSkipsUnwatchedNamespaces pins the namespace-scoped
+// install (#1600): the manager cache only holds the watched namespaces and
+// refuses a list in any other, so a quota whose selector also matches an
+// unwatched namespace must still count the watched ones instead of failing.
+//
+// Falsification: drop the watchscope.Watched filter in Reconcile. The list in
+// the unwatched namespace fails and Reconcile returns its error.
+func TestReconcileSelectorSkipsUnwatchedNamespaces(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = inferencev1alpha1.AddToScheme(scheme)
+
+	labels := map[string]string{"env": "production"}
+	watchedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "prod-a", Labels: labels}}
+	unwatchedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "prod-b", Labels: labels}}
+	gq := &inferencev1alpha1.GPUQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-gq", Namespace: "prod-a"},
+		Spec: inferencev1alpha1.GPUQuotaSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			GPUCount: 10,
+		},
+	}
+	isvc := func(ns string) *inferencev1alpha1.InferenceService {
+		return &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-isvc", Namespace: ns},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				Replicas:  ptrInt32GPUQuota(1),
+				Resources: &inferencev1alpha1.InferenceResourceRequirements{GPU: 2},
+			},
+		}
+	}
+
+	// The scoped cache's answer for a namespace it does not hold.
+	scopedCache := interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			lo := &client.ListOptions{}
+			lo.ApplyOptions(opts)
+			if lo.Namespace == unwatchedNS.Name {
+				return fmt.Errorf("unable to list: %s because of unknown namespace for the cache", lo.Namespace)
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&inferencev1alpha1.GPUQuota{}).
+		WithObjects(watchedNS, unwatchedNS, gq, isvc(watchedNS.Name), isvc(unwatchedNS.Name)).
+		WithInterceptorFuncs(scopedCache).Build()
+	r := &GPUQuotaReconciler{Client: c, Scheme: scheme, WatchNamespaces: []string{watchedNS.Name}}
+
+	key := types.NamespacedName{Name: "my-gq", Namespace: "prod-a"}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("Reconcile() returned error: %v", err)
+	}
+	var updated inferencev1alpha1.GPUQuota
+	if err := c.Get(context.Background(), key, &updated); err != nil {
+		t.Fatalf("get GPUQuota after reconcile: %v", err)
+	}
+	if updated.Status.UsedGPUCount != 2 {
+		t.Errorf("status.UsedGPUCount = %d, want 2 (only the watched namespace's service)", updated.Status.UsedGPUCount)
+	}
 }

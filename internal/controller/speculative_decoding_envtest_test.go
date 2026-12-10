@@ -201,11 +201,9 @@ var _ = Describe("InferenceService draft-model speculative decoding", func() {
 					Name: "draft-watcher", Namespace: "default"}}))
 		})
 
-		// draft-mtp is self-speculation carried by the target model, so its
-		// draftModelRef is inert. The mapping must agree with the resolver
-		// about that, or a Model sharing the name would enqueue services that
-		// never consult it.
-		It("ignores a draftModelRef on a spec type that needs no draft weights", func() {
+		// draft-mtp is self-speculation carried by the target model, so the
+		// resolver the draft gate uses finds no draft weights for it.
+		It("resolves no draft weights for a spec type that needs none", func() {
 			isvc := &inferencev1alpha1.InferenceService{
 				ObjectMeta: metav1.ObjectMeta{Name: "mtp-no-draft", Namespace: "default"},
 				Spec: inferencev1alpha1.InferenceServiceSpec{
@@ -216,7 +214,8 @@ var _ = Describe("InferenceService draft-model speculative decoding", func() {
 					},
 				},
 			}
-			Expect(draftModelRefFor(isvc)).To(BeEmpty())
+			ref, _ := draftWeightsRefFor(isvc)
+			Expect(ref).To(BeEmpty())
 		})
 
 		// The vLLM draft rides the same fail-closed gate, so it needs the same

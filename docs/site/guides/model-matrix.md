@@ -291,3 +291,12 @@ For `spec.autoscaling`, the controller picks
 `spec.autoscaling` flow as llama.cpp, no extra wiring required. See the
 [metrics-driven autoscaling guide](/docs/guides/metrics-driven-autoscaling)
 for the full picture.
+
+### radiance
+
+AMD GPUs only, serving `.rad` model files; you name the image in `spec.image`. Choose when one pod
+should serve several models and swap them onto the GPU on request. Radiance
+takes its settings from one YAML file (`spec.radianceConfig`) instead of
+command-line flags, and has no authentication by default. See the
+[Radiance guide](/docs/guides/radiance) for the config rules, additional
+models, probes, autoscaling and security notes.

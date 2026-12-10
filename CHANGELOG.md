@@ -5,6 +5,25 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1](https://github.com/defilantech/LLMKube/compare/v0.11.0...v0.11.1) (2026-12-07)
+
+
+### Features
+
+* **api:** let runtimeCache take a user mount path ([#2639](https://github.com/defilantech/LLMKube/issues/2639)) ([367c288](https://github.com/defilantech/LLMKube/commit/367c28802be51b673dfbbc6452f52caba6e30518))
+
+
+### Bug Fixes
+
+* **api:** close the runtimeCache mountPath backstop behind CEL ([#2652](https://github.com/defilantech/LLMKube/issues/2652)) ([06f1d95](https://github.com/defilantech/LLMKube/commit/06f1d95f74c6441eee126d66ff2bcc7951476015))
+* **check-agents-md:** skip references into git-ignored entries ([#2643](https://github.com/defilantech/LLMKube/issues/2643)) ([027753f](https://github.com/defilantech/LLMKube/commit/027753ff5ca887e488a86988edf4304f0e3b81db))
+* **release:** check the third-party license tree on every PR and ship Go's license ([#2650](https://github.com/defilantech/LLMKube/issues/2650)) ([5f453c0](https://github.com/defilantech/LLMKube/commit/5f453c00d88fccf3439bbdbf63a94ff20498ae6e))
+
+
+### Documentation
+
+* **model:** correct two npu sentences in the Intel quickstart ([#2644](https://github.com/defilantech/LLMKube/issues/2644)) ([550ce70](https://github.com/defilantech/LLMKube/commit/550ce704e298a1d704c58070be1b96c667c77bf9))
+
 ## [0.11.0](https://github.com/defilantech/LLMKube/compare/v0.10.19...v0.11.0) (2026-12-04)
 
 

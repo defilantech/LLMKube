@@ -162,7 +162,7 @@ func TestReconcileDeploymentRefusesMetalOnlyRuntimeOffMetal(t *testing.T) {
 		Build()
 	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
 
-	dep, _, _, result, err := r.reconcileDeployment(ctx, isvc, resolveEffectiveModelCache(isvc, model), model, nil, 1, true, false, r.runtimeCachePlan(isvc, model, resolveEffectiveModelCache(isvc, model), resolveBackend(isvc)))
+	dep, _, _, result, err := r.reconcileDeployment(ctx, isvc, resolveEffectiveModelCache(isvc, model), model, nil, nil, 1, true, false, r.runtimeCachePlan(isvc, model, resolveEffectiveModelCache(isvc, model), resolveBackend(isvc)))
 	if err != nil {
 		t.Fatalf("reconcileDeployment() error = %v", err)
 	}
@@ -226,7 +226,7 @@ func TestReconcileTensorFoldOnMetalModelRendersNoDeployment(t *testing.T) {
 	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
 
 	cache := resolveEffectiveModelCache(isvc, model)
-	dep, _, _, _, _ := r.reconcileDeployment(ctx, isvc, cache, model, nil, 1, true, isMetalModel(model), r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	dep, _, _, _, _ := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, isMetalModel(model), r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
 	if dep != nil {
 		t.Fatalf("reconcileDeployment() returned a Deployment for a Metal Model")
 	}
@@ -251,7 +251,7 @@ func TestReconcileTensorFoldOnCUDAModelRendersDeployment(t *testing.T) {
 	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
 
 	cache := resolveEffectiveModelCache(isvc, model)
-	if _, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, 1, true, false, r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc))); err != nil {
+	if _, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, false, r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc))); err != nil {
 		t.Fatalf("reconcileDeployment() error = %v", err)
 	}
 	dep := &appsv1.Deployment{}

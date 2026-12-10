@@ -149,6 +149,12 @@ type ModelReconciler struct {
 	// capability that actually matters.
 	ServerVersion string
 
+	// WatchNamespaces is the operator's --watch-namespaces list (#1600). The
+	// reclaim of a local source's controller copy lists Models through the
+	// uncached APIReader, so under per-namespace Roles it lists each watched
+	// namespace in turn instead of the whole cluster. Empty means cluster-wide.
+	WatchNamespaces []string
+
 	// Attestation is the operator's Socair attestation policy for Models.
 	// The zero value is off. See checkAttestation.
 	Attestation AttestationPolicy

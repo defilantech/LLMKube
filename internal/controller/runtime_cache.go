@@ -103,15 +103,18 @@ var runtimeCacheReservedDirs = []string{
 }
 
 // runtimeCacheRootBlocked reports whether a cleaned root is a reserved
-// directory or sits under one, and names what the serving container keeps
-// there. Admission already refuses the dirty shapes that would clean onto
-// these; this check covers a direct write to a cluster still running the
-// previous schema, where declining with an event beats rendering a
-// Deployment the API server then rejects for duplicate mount paths.
+// directory or sits under one, and names what the Pod keeps there. Admission
+// refuses these shapes, but the CEL rule is schema-side: a write that bypasses
+// it, or a cluster whose CRD predates the rule, must still never get a pod
+// whose second mount at /models or / the API server then rejects, or worse a
+// serving container whose whole filesystem the cache hides.
 func runtimeCacheRootBlocked(root string) (what string, blocked bool) {
+	if root == "/" {
+		return "the Pod filesystem root", true
+	}
 	for _, dir := range runtimeCacheReservedDirs {
 		if root == dir || strings.HasPrefix(root, dir+"/") {
-			return "a mount of its own at " + dir, true
+			return "or sits under " + dir + ", which the Pod reserves for its own mounts", true
 		}
 	}
 	return "", false
@@ -190,10 +193,11 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	}
 	// mountPath is where the user says the image keeps its state; the empty
 	// mountPath leaves the operator's own root (#2636). The CRD schema
-	// rejects the shapes below, but a direct API write to a cluster still
-	// running the previous schema must not render a mount that hides the
-	// Pod filesystem or collides with a mount the serving container owns:
-	// admission compares the raw string, the kubelet mounts the cleaned one.
+	// rejects the shapes below; the checks here are the backstop behind CEL,
+	// for a CRD whose rules were stripped: admission compares the raw
+	// string, the kubelet mounts the cleaned one, and neither a mount that
+	// hides the Pod filesystem nor one that collides with a mount the
+	// serving container owns may ever render.
 	mountPath := cache.runtimeCacheMountPath()
 	root := runtimeCacheMountPath
 	if mountPath != "" {
@@ -206,8 +210,8 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	}
 	if what, blocked := runtimeCacheRootBlocked(root); blocked {
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
-			"spec.modelCache.runtimeCache.mountPath %q is ignored: it is %s after cleaning, and the serving container has %s; the per-service cache directory cannot be mounted there",
-			mountPath, root, what)}
+			"spec.modelCache.runtimeCache.mountPath %q is ignored: after cleaning it is %s; the per-service cache directory cannot be mounted there",
+			mountPath, what)}
 	}
 	dirs := runtimeCacheDirsFor(backend)
 	if len(dirs) == 0 && mountPath == "" {

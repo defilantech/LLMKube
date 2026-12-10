@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -195,6 +196,7 @@ var _ = Describe("InferenceService modelCache CRD validation", func() {
 		for i, mountPath := range []string{
 			"/models", "/models/cache", "/dev/shm", "/",
 			"//models", "/./models", "/x/../models", "/dev/shm/", "/state/", "//",
+			"/a\x00b", "/a\nb",
 		} {
 			isvc := newISvc(fmt.Sprintf("mc-invalid-runtime-cache-mount-path-%d", i), &inferencev1alpha1.ModelCacheSpec{
 				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: mountPath},
@@ -216,6 +218,25 @@ var _ = Describe("InferenceService modelCache CRD validation", func() {
 			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "mountPath %q must be admitted", mountPath)
 			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
 		}
+	})
+
+	It("rejects a runtimeCache mountPath longer than a filesystem path may be", func() {
+		// The regex admits any run of ordinary characters, so the length cap
+		// is what keeps a 70k-character mountPath out of every rendered pod,
+		// event and log line. 4096 is Linux PATH_MAX.
+		isvc := newISvc("mc-invalid-runtime-cache-mount-path-long", &inferencev1alpha1.ModelCacheSpec{
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/" + strings.Repeat("state-", 4096)},
+		})
+		err := k8sClient.Create(ctx, isvc)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("mountPath"))
+
+		// The boundary itself stays admitted.
+		ok := newISvc("mc-valid-runtime-cache-mount-path-max", &inferencev1alpha1.ModelCacheSpec{
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/" + strings.Repeat("a", 4095)},
+		})
+		Expect(k8sClient.Create(ctx, ok)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, ok)).To(Succeed())
 	})
 
 	It("rejects an empty runtimeCache block", func() {

@@ -34,6 +34,7 @@ import (
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 	llmkubemetrics "github.com/defilantech/llmkube/internal/metrics"
+	"github.com/defilantech/llmkube/internal/watchscope"
 	"github.com/defilantech/llmkube/pkg/apiutil"
 )
 
@@ -54,6 +55,11 @@ type GPUQuotaReconciler struct {
 	// object. Zero means exclusive-mode footprints are unknowable and
 	// contribute zero to UsedVRAMBytes.
 	VRAMPerDeviceGiB int
+	// WatchNamespaces is the operator's --watch-namespaces list (#1600). The
+	// manager cache holds only these namespaces, so a quota whose scope reaches
+	// further counts usage in the watched namespaces only. Empty means
+	// cluster-wide.
+	WatchNamespaces []string
 }
 
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=gpuquotas,verbs=get;list;watch;update;patch
@@ -107,6 +113,20 @@ func (r *GPUQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		// enforces exactly-one, so this is defensive.
 		return ctrl.Result{}, nil
 	}
+
+	// A namespace-scoped install only caches the watched namespaces, and the
+	// cache refuses a list in any other one. Failing the whole reconcile on
+	// that would leave the status stale for the watched namespaces too, so
+	// namespaces outside the list are skipped (#1600).
+	watched := inScopeNamespaces[:0]
+	for _, ns := range inScopeNamespaces {
+		if watchscope.Watched(r.WatchNamespaces, ns) {
+			watched = append(watched, ns)
+		} else {
+			logger.V(1).Info("skipping namespace outside --watch-namespaces", "namespace", ns)
+		}
+	}
+	inScopeNamespaces = watched
 
 	// Aggregate GPU and VRAM usage from InferenceServices in the in-scope
 	// namespaces. VRAM is derived per service by serviceVRAMBytesFor (the

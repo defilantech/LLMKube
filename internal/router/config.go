@@ -329,6 +329,21 @@ type BackendPool struct {
 	// up sooner never unloads it. Compiled from ModelPool.spec.swapDelay. Zero
 	// means no delay.
 	SwapDelay time.Duration `json:"swapDelay,omitempty"`
+
+	// Services maps each member InferenceService name to the Service in
+	// front of it, whose EndpointSlices tell the proxy the member is
+	// routable (#2647).
+	Services map[string]string `json:"services,omitempty"`
+}
+
+// MemberService names the Service in front of member.
+func (p *BackendPool) MemberService(member string) string {
+	if s, ok := p.Services[member]; ok {
+		return s
+	}
+	// A controller older than Services sends none; it names the Service after
+	// the InferenceService with dots replaced, as its sanitizeDNSName does.
+	return strings.ReplaceAll(member, ".", "-")
 }
 
 // Rule pairs a Match expression with a Route action.

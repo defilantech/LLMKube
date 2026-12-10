@@ -113,7 +113,13 @@ busybox:1.37.0 unless --cache-image or LLMKUBE_CACHE_IMAGE
 names another image, which is what an air-gapped cluster needs. The command
 fails when no discovered claim can be read, rather than reporting the cache
 as empty; a claim that cannot be read while others can is skipped with a
-warning.`,
+warning.
+
+In the namespace the operator runs in, the controller's copies of the
+local-source Models of every namespace are listed as active, with those Models
+as namespace/name. Where a Model of that namespace shares a copy with Models
+of other namespaces, the line names it first and the others as namespace/name,
+in full: clearing the entry takes the copy from all of them.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withCacheImage(image, func() error {
 				return runCacheList(namespace, allNamespaces, orphanedOnly)
@@ -140,13 +146,20 @@ func newCacheClearCommand() *cobra.Command {
 		Long: `Remove entries from the persistent model cache.
 
 Entries are removed through a short-lived pod that mounts the cache claim
-read-write; the controller does not mount it. That pod runs busybox:1.37.0
+read-write; the controller takes no part in it. That pod runs busybox:1.37.0
 unless --cache-image or LLMKUBE_CACHE_IMAGE names another image.
 
 By default, clears every entry of the cache claims ` + "`cache list`" + ` discovers.
 Use --model to clear a specific model's cache entry (which also reaches a
 spec.modelCache.claimName its InferenceService brings), or --orphaned to
 remove every entry no Model uses.
+
+In the namespace the operator runs in, the shared cache claim also holds the
+controller's copies of the local-source Models of every namespace. --orphaned
+keeps those. To find them it lists the Deployments of the namespace and, where
+the operator's Deployment mounts a cache claim, the Models of all namespaces;
+when it may not, it clears nothing and says why. --model and a clear of
+everything remove such a copy like any other entry.
 
 WARNING: Clearing the cache will cause models to be re-downloaded
 when InferenceServices restart or new pods are created.
@@ -243,6 +256,15 @@ func runCacheList(namespace string, allNamespaces bool, orphanedOnly bool) error
 	// Inspect actual PVC contents (only for single-namespace mode)
 	var pvcInspected bool
 	if !allNamespaces {
+		// In the operator's namespace the claim also holds the controller's
+		// copies of the local-source Models of every namespace: in use, though
+		// no Model of this namespace references them.
+		copies, err := controllerCopyEntries(ctx, k8sClient, namespace)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\n"+
+				"warning: an entry shown as orphaned may be the controller's copy of a local-source Model\n", err)
+		}
+		addControllerCopies(cacheEntries, copies, namespace)
 		pvcEntries, err := inspectPVCCache(ctx, cfg, k8sClient, namespace)
 		if err != nil {
 			return fmt.Errorf("cannot read the model cache: %w", err)
@@ -297,10 +319,7 @@ func runCacheList(namespace string, allNamespaces bool, orphanedOnly bool) error
 	var activeCount, orphanedCount int
 	var totalBytes int64
 	for _, entry := range cacheEntries {
-		models := strings.Join(entry.ModelNames, ", ")
-		if len(models) > 40 {
-			models = models[:37] + "..."
-		}
+		models := modelsColumn(entry.ModelNames, allNamespaces)
 
 		source := entry.Source
 		if len(source) > 50 {
@@ -342,9 +361,10 @@ func runCacheList(namespace string, allNamespaces bool, orphanedOnly bool) error
 	return nil
 }
 
-// seedCacheEntries records one active entry per cache key. `cache list` and
-// `cache clear --orphaned` share it so the two never disagree about which
-// entries a Model still references.
+// seedCacheEntries records one active entry per cache key, with the Models
+// that resolve to it. Its keys are those of cachekey.ReferencedKeys, the rule
+// `cache clear --orphaned` removes by, so `cache list` never shows as active
+// an entry it would remove.
 func seedCacheEntries(models []inferencev1alpha1.Model, allNamespaces bool, entries map[string]*CacheEntry) {
 	for _, model := range models {
 		cacheKey := cachekey.EffectiveKey(&model)
@@ -378,8 +398,9 @@ func seedCacheEntries(models []inferencev1alpha1.Model, allNamespaces bool, entr
 	}
 }
 
-// confirm prints prompt and reads a yes/no answer from stdin.
-func confirm(prompt string) bool {
+// confirm prints prompt and reads a yes/no answer from stdin. It is a
+// variable so that a test can answer, and act while the prompt is open.
+var confirm = func(prompt string) bool {
 	fmt.Printf("%s [y/N] ", prompt)
 	var response string
 	_, _ = fmt.Scanln(&response)
@@ -429,11 +450,14 @@ func runCacheClear(opts *cacheClearOptions) error {
 			}
 		}
 	case opts.orphaned:
-		if !opts.force {
-			if !confirm("This will remove every cache entry that no Model references.") {
-				fmt.Println("Cancelled.")
-				return nil
-			}
+		var confirmed bool
+		active, confirmed, err = confirmedOrphanActiveKeys(ctx, k8sClient, opts.namespace, opts.force)
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			fmt.Println("Cancelled.")
+			return nil
 		}
 	default:
 		if !opts.force {
@@ -468,18 +492,6 @@ func runCacheClear(opts *cacheClearOptions) error {
 	clientset, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to create clientset: %w", err)
-	}
-
-	if opts.orphaned {
-		list := &inferencev1alpha1.ModelList{}
-		if err := k8sClient.List(ctx, list, client.InNamespace(opts.namespace)); err != nil {
-			return fmt.Errorf("failed to list models: %w", err)
-		}
-		entries := make(map[string]*CacheEntry)
-		seedCacheEntries(list.Items, false, entries)
-		for key := range entries {
-			active[key] = true
-		}
 	}
 
 	var errs []error

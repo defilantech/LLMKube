@@ -71,6 +71,9 @@ sections:
       - label: OpenShift / OKD / MicroShift install
         slug: guides/openshift-install
         file: guides/openshift-install.md
+      - label: Namespace-scoped install
+        slug: guides/namespace-scoped-install
+        file: guides/namespace-scoped-install.md
       - label: macOS Metal Agent
         slug: guides/macos-metal
         file: guides/macos-metal.md
@@ -107,6 +110,9 @@ sections:
       - label: SGLang on Blackwell
         slug: guides/sglang-blackwell
         file: guides/sglang-blackwell.md
+      - label: Radiance runtime
+        slug: guides/radiance
+        file: guides/radiance.md
       - label: APISIX in front of LLMKube
         slug: guides/apisix
         file: guides/apisix.md

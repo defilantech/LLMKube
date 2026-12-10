@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/internal/watchscope"
 	"github.com/defilantech/llmkube/pkg/cachekey"
 )
 
@@ -193,22 +195,31 @@ func describeTargets(targets []reclaimTarget, why string) []string {
 	return out
 }
 
-// referencesModel reports whether the service names the Model through any of
-// the three fields that resolve to a Model: spec.modelRef,
-// spec.speculativeDecoding.draftModelRef and spec.vllmConfig.speculative.model.
-// The draft fields count whenever they are set, also when the block is
-// switched off: a reference that is one edit away from live keeps the files.
+// referencedModels lists every Model the service names: spec.modelRef,
+// spec.speculativeDecoding.draftModelRef, spec.vllmConfig.speculative.model and
+// each spec.radianceConfig.additionalModels modelRef. The Model watch and the
+// reclaim check both read it, so a new field that resolves to a Model is added
+// here once. The draft fields count whenever they are set, also when the block
+// is switched off: a reference that is one edit away from live keeps the files.
+func referencedModels(svc *inferencev1alpha1.InferenceService) []string {
+	refs := []string{svc.Spec.ModelRef}
+	if sd := svc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModelRef != "" {
+		refs = append(refs, sd.DraftModelRef)
+	}
+	if cfg := svc.Spec.VLLMConfig; cfg != nil && cfg.Speculative != nil && cfg.Speculative.Model != "" {
+		refs = append(refs, cfg.Speculative.Model)
+	}
+	if cfg := svc.Spec.RadianceConfig; cfg != nil {
+		for _, m := range cfg.AdditionalModels {
+			refs = append(refs, m.ModelRef)
+		}
+	}
+	return refs
+}
+
+// referencesModel reports whether the service names the Model named name.
 func referencesModel(svc *inferencev1alpha1.InferenceService, name string) bool {
-	if svc.Spec.ModelRef == name {
-		return true
-	}
-	if sd := svc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModelRef == name {
-		return true
-	}
-	if cfg := svc.Spec.VLLMConfig; cfg != nil && cfg.Speculative != nil && cfg.Speculative.Model == name {
-		return true
-	}
-	return false
+	return slices.Contains(referencedModels(svc), name)
 }
 
 // sharesCacheKey reports whether other can hold files under one of keys: by
@@ -351,14 +362,15 @@ func (r *ModelReconciler) reclaimUsers(ctx context.Context, model *inferencev1al
 // always the 16 hex characters of cachekey.Compute, one directory under the
 // cache path.
 func (r *ModelReconciler) controllerCopyDir(model *inferencev1alpha1.Model) string {
-	if isMetalModel(model) || !isLocalSource(model.Spec.Source) {
+	key := cachekey.LocalCopyKey(model)
+	if key == "" {
 		return ""
 	}
 	root := r.StoragePath
 	if root == "" {
 		root = DefaultModelCachePath
 	}
-	return filepath.Join(root, computeCacheKey(model.Spec.Source))
+	return filepath.Join(root, key)
 }
 
 // controllerCopy is controllerCopyDir when the directory is there, else "":
@@ -390,20 +402,28 @@ func (r *ModelReconciler) localCopyLock(key string) *sync.RWMutex {
 }
 
 // controllerCopySharers names what else uses the controller's copy in dir:
-// the other Models, in any namespace, with the same local source, since the
+// the other Models, in any watched namespace, with the same local source, since the
 // copy is keyed by the source alone. As in reclaimUsers, one that is being
 // deleted with reclaimPolicy Delete does not count itself, but the services
 // and pods that still use it do: where the controller's cache volume is that
 // namespace's shared cache claim, they read this directory.
 func (r *ModelReconciler) controllerCopySharers(ctx context.Context, model *inferencev1alpha1.Model, dir string) ([]string, error) {
 	reader := r.uncached()
-	models := &inferencev1alpha1.ModelList{}
-	if err := reader.List(ctx, models); err != nil {
-		return nil, err
+	// The uncached reader goes to the API server, so a namespace-scoped install
+	// lists each watched namespace in turn: a list at cluster scope is forbidden
+	// under its per-namespace Roles (#1600). A Model outside the list is not
+	// served by this operator, so it cannot share the controller's copy.
+	var models []inferencev1alpha1.Model
+	for _, scope := range watchscope.ListScopes(r.WatchNamespaces) {
+		list := &inferencev1alpha1.ModelList{}
+		if err := reader.List(ctx, list, scope...); err != nil {
+			return nil, err
+		}
+		models = append(models, list.Items...)
 	}
 	var sharers []string
-	for i := range models.Items {
-		other := &models.Items[i]
+	for i := range models {
+		other := &models[i]
 		if (other.Namespace == model.Namespace && other.Name == model.Name) || r.controllerCopyDir(other) != dir {
 			continue
 		}

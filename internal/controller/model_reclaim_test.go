@@ -339,7 +339,7 @@ func TestReconcileRunsTheReclaimOnADeletedModel(t *testing.T) {
 	}
 }
 
-// Each of the three fields that resolve to a Model keeps its directory.
+// Each of the fields that resolve to a Model keeps its directory.
 func TestReclaimWaitsWhileAServiceReferencesTheModel(t *testing.T) {
 	enabled := false
 	cases := map[string]func(*inferencev1alpha1.InferenceService){
@@ -350,6 +350,12 @@ func TestReclaimWaitsWhileAServiceReferencesTheModel(t *testing.T) {
 		// Switched off, and still a reference: one edit turns it on.
 		"spec.vllmConfig.speculative.model": func(s *inferencev1alpha1.InferenceService) {
 			s.Spec.VLLMConfig = &inferencev1alpha1.VLLMConfig{Speculative: &inferencev1alpha1.SpeculativeConfig{Enabled: &enabled, Model: "m"}}
+		},
+		// A running Radiance pod serves this Model's files.
+		"spec.radianceConfig.additionalModels": func(s *inferencev1alpha1.InferenceService) {
+			s.Spec.RadianceConfig = &inferencev1alpha1.RadianceConfig{
+				AdditionalModels: []inferencev1alpha1.RadianceModel{{Name: "extra", ModelRef: "m"}},
+			}
 		},
 	}
 	for field, set := range cases {

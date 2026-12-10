@@ -20,12 +20,14 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 	"github.com/defilantech/llmkube/pkg/apiutil"
@@ -447,6 +449,7 @@ func (r *InferenceServiceReconciler) servingStorage(
 		return modelStorageConfig{}, "", "", false
 	}
 	optIn = !backend.NeedsModelInit()
+	opts := r.storageDownloaderOptions(false)
 	// Same predicate as the provisioning side (modelNeedsCachePVC), so a
 	// service that declined the cache mounts an emptyDir instead of a claim
 	// nobody created (#1451).
@@ -460,9 +463,9 @@ func (r *InferenceServiceReconciler) servingStorage(
 		if g.entry != nil {
 			staged = g.entry.Files
 		}
-		storageConfig = buildPrefetchedStorageConfigFor(model, isvc, cache, r.ModelCacheMode, r.InitContainerImage, staged, runtimeCacheApplied, r.storageDownloaderOptions(false))
+		storageConfig = buildPrefetchedStorageConfigFor(model, isvc, cache, r.ModelCacheMode, r.InitContainerImage, staged, runtimeCacheApplied, opts)
 	} else {
-		storageConfig = buildStorageConfig(model, isvc, cache, isvc.Namespace, useCache, r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpoint, r.storageDownloaderOptions(false))
+		storageConfig = buildStorageConfig(model, isvc, cache, isvc.Namespace, useCache, r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, hfEndpoint, opts)
 	}
 	modelPath = servedModelPath(isvc, model, storageConfig)
 
@@ -474,7 +477,7 @@ func (r *InferenceServiceReconciler) servingStorage(
 	if draftModel != nil {
 		draftUseCache := modelWantsCacheVolume(draftModel, cache, r.ModelCachePath)
 		draftStorage := buildStorageConfig(draftModel, isvc, cache, isvc.Namespace, draftUseCache,
-			r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, draftHFEndpoint, r.storageDownloaderOptions(false))
+			r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, draftHFEndpoint, opts)
 		// The path comes from the merge's rewritten draft config, not from
 		// draftStorage: the merge may have remounted the draft's volume to
 		// clear a collision with the target's, and -md must follow it.
@@ -483,6 +486,112 @@ func (r *InferenceServiceReconciler) servingStorage(
 		draftPath = servedModelPath(isvc, draftModel, placedDraft)
 	}
 	return storageConfig, modelPath, draftPath, optIn
+}
+
+// radianceStorage stages spec.radianceConfig.additionalModels in the same pod
+// as the primary Model, under the same gate as a draft model, and mounts the
+// config rendered from the staged paths: spec.modelRef (staged in
+// storageConfig) and the additional entries (additional holds one Model per
+// entry, getRadianceAdditionalModels). Entries that name the same Model stage
+// it once: the merge folds identical staging together. It returns the merged
+// storage and the rendered config; any other runtime gets storageConfig back
+// and nil.
+//
+// How a Model is staged follows from its own spec, so it does not flip between
+// rollouts. A Model that asks to be prefetched into its own claim is mounted
+// read-only from that claim with no downloader; getRadianceAdditionalModels
+// holds the pass until that prefetch is Succeeded and current, and there is
+// no fallback to a download on the serving node. Any other Model is downloaded
+// into its own claim when it names one, else into the service's cache, where
+// its cache-key subdirectory keeps it apart and the merge shares the volume.
+//
+// Radiance reads every setting, model paths included, from that one file. It
+// is mounted as a directory (not a subPath) from an immutable ConfigMap named
+// by its content: a config edit changes the template, and a running pod keeps
+// the file it started with while a rollout is held.
+func (r *InferenceServiceReconciler) radianceStorage(
+	isvc *inferencev1alpha1.InferenceService,
+	cache effectiveModelCache,
+	storageConfig modelStorageConfig,
+	model *inferencev1alpha1.Model,
+	additional []*inferencev1alpha1.Model,
+	backend RuntimeBackend,
+	port int32,
+) (modelStorageConfig, []byte, error) {
+	if isvc.Spec.Runtime != RuntimeRadiance || !operatorStagesModel(isvc, backend) {
+		return storageConfig, nil, nil
+	}
+	cfg := ptr.Deref(isvc.Spec.RadianceConfig, inferencev1alpha1.RadianceConfig{})
+	primary, err := radianceModelFile(isvc, model, storageConfig, cfg.ModelFile)
+	if err != nil {
+		return storageConfig, nil, fmt.Errorf("spec.radianceConfig.modelFile: %w", err)
+	}
+	models := []radianceModelPath{{Name: radianceServedID(isvc), Path: primary}}
+	opts := r.storageDownloaderOptions(false)
+	for i, m := range additional {
+		entry := cfg.AdditionalModels[i]
+		own := resolveEffectiveModelCache(nil, m)
+		var extra modelStorageConfig
+		if claim := ownPrefetchClaim(m); claim != "" {
+			var staged []string
+			if status := findPrefetchStatus(m, claim); status != nil {
+				staged = status.Files
+			}
+			extra = buildPrefetchedStorageConfigFor(m, isvc, own, r.ModelCacheMode, r.InitContainerImage, staged, false, opts)
+		} else {
+			target := cache
+			if own.claimName() != "" {
+				target = own
+			}
+			// ponytail: no HF mirror endpoint for additional Models, so one on
+			// an HF_ENDPOINT mirror downloads without the bearer token; thread
+			// hfEndpointFromSecret per Model if such a mirror needs it.
+			extra = buildStorageConfig(m, isvc, target, isvc.Namespace, modelWantsCacheVolume(m, target, r.ModelCachePath),
+				r.ModelCacheMode, r.CACertConfigMap, r.InitContainerImage, r.DefaultFSGroup, r.ModelCachePrep, resolveInitContainerUser(r.InitContainerUser), r.AllowedHostPathRoots, "", opts)
+		}
+		// The path comes from the placed config: the merge may remount the
+		// Model's volume under /radiance-m<i> to clear a collision.
+		n := strconv.Itoa(i + 1)
+		var placed modelStorageConfig
+		storageConfig, placed = mergeStorageConfigsAs(storageConfig, extra, radianceAdditionalPrefix+n+"-", "/"+radianceAdditionalPrefix+n)
+		p, err := radianceModelFile(isvc, m, placed, entry.File)
+		if err != nil {
+			return storageConfig, nil, fmt.Errorf("spec.radianceConfig.additionalModels[%s].file: %w", entry.Name, err)
+		}
+		models = append(models, radianceModelPath{Name: entry.Name, Path: p})
+	}
+	data, err := renderRadianceConfig(isvc, port, models)
+	if err != nil {
+		return storageConfig, nil, err
+	}
+	storageConfig.volumes = append(storageConfig.volumes, corev1.Volume{
+		Name: radianceConfigVolume,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: radianceConfigMapName(isvc, data)},
+		}},
+	})
+	storageConfig.volumeMounts = append(storageConfig.volumeMounts, corev1.VolumeMount{
+		Name: radianceConfigVolume, MountPath: radianceConfigDir, ReadOnly: true,
+	})
+	return storageConfig, data, nil
+}
+
+// radianceModelFile is the in-pod path of file, one of the names model's
+// files are staged under, in the staging sc placed it in; "" is the primary
+// file. A name the Model does not stage is an error naming those it does.
+func radianceModelFile(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, sc modelStorageConfig, file string) (string, error) {
+	def := servedModelPath(isvc, model, sc)
+	if file == "" {
+		return def, nil
+	}
+	names, _ := prefetchStagedFileNames(model)
+	switch {
+	case file == names[0]:
+		return def, nil
+	case sc.stagedDir != "" && slices.Contains(names, file):
+		return stagedCachePath(sc.stagedDir, file), nil
+	}
+	return "", fmt.Errorf("Model %s stages no file %q (it stages: %s)", model.Name, file, strings.Join(names, ", "))
 }
 
 // stagedModelEnv tells a runtime that builds no model arguments itself (spec.stageModel
@@ -540,16 +649,23 @@ func setCommandAndArgs(
 // effective modelCache has already been resolved. plan is the runtime-cache
 // decision the caller made (runtimeCachePlanFor), so the decision the reconcile
 // warned about is the one it renders.
+//
+// For a radiance service it also stages additional (the resolved
+// spec.radianceConfig.additionalModels, nil otherwise) and returns the
+// rendered config, which the pod template mounts from the ConfigMap
+// radianceConfigMapName names; the caller must create that ConfigMap before it
+// writes the template. Every other runtime returns nil bytes and no error.
 func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
 	cache effectiveModelCache,
 	draftModel *inferencev1alpha1.Model,
+	additional []*inferencev1alpha1.Model,
 	replicas int32,
 	hfEndpoint string,
 	draftHFEndpoint string,
 	decision runtimeCachePlan,
-) *appsv1.Deployment {
+) (*appsv1.Deployment, []byte, error) {
 	backend := resolveBackend(isvc)
 
 	labels := map[string]string{
@@ -569,6 +685,10 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	}
 
 	storageConfig, modelPath, draftPath, optInStaging := r.servingStorage(isvc, cache, model, draftModel, backend, hfEndpoint, draftHFEndpoint, decision.applied())
+	storageConfig, radianceConfig, err := r.radianceStorage(isvc, cache, storageConfig, model, additional, backend, port)
+	if err != nil {
+		return nil, nil, err
+	}
 	args := backend.BuildArgs(isvc, model, modelPath, draftPath, port)
 
 	startupProbe, livenessProbe, readinessProbe := backend.BuildProbes(port)
@@ -826,7 +946,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 
 	applyArchAffinity(deployment, backend, isvc)
 
-	return deployment
+	return deployment, radianceConfig, nil
 }
 
 // applyArchAffinity applies architecture-aware placement (#1479). When the
