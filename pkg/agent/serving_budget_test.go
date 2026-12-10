@@ -30,16 +30,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
-// servingBudgetExecutor stands in for a runtime: StartProcess returns a
+// stubSpawnExecutor stands in for a runtime: StartProcess returns a
 // stored-shaped process without spawning anything, so the tests drive the
-// reconcile paths without a real engine.
-type servingBudgetExecutor struct{}
+// reconcile and refit paths without a real engine. It is shared by the
+// serving-budget and hardware-default tests.
+type stubSpawnExecutor struct{}
 
-func (servingBudgetExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) (*ManagedProcess, error) {
+func (stubSpawnExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) (*ManagedProcess, error) {
 	return &ManagedProcess{
 		Name:      cfg.Name,
 		Namespace: cfg.Namespace,
@@ -51,7 +54,7 @@ func (servingBudgetExecutor) StartProcess(_ context.Context, cfg ExecutorConfig)
 	}, nil
 }
 
-func (servingBudgetExecutor) StopProcess(_ int) error { return nil }
+func (stubSpawnExecutor) StopProcess(_ int) error { return nil }
 
 // newServingBudgetAgent builds the #2595 admission fixtures (64 GiB host at
 // the 0.75 fraction, fake client with the status subresource, buffered event
@@ -67,7 +70,7 @@ func newServingBudgetAgent(
 			t.Fatalf("create Model: %v", err)
 		}
 	}
-	a.executors[runtimeLlamaServer] = servingBudgetExecutor{}
+	a.executors[runtimeLlamaServer] = stubSpawnExecutor{}
 	a.registry = NewServiceRegistry(a.config.K8sClient, "", newNopLogger(), "")
 	return a, rec
 }
@@ -264,6 +267,7 @@ func TestServingBudget_RefitLoopReportsWithoutAReconcile(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	cancel() // the loop has reported; assert on a quiesced agent
 	status, msg := schedulingStatus(t, a, "phi")
 	if status != EventReasonInsufficientMemory {
 		t.Fatalf("the refit loop never reported the lowered budget: SchedulingStatus = %q / %q", status, msg)
@@ -423,9 +427,19 @@ func TestStart_RunsServingBudgetRefitLoop(t *testing.T) {
 	setModelBudget(t, a, "8Gi")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	startErr := make(chan error, 1)
 	go func() { startErr <- a.Start(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-startErr:
+			if err != nil {
+				t.Errorf("Start returned: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Start did not return within 5s of cancel")
+		}
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -472,9 +486,8 @@ func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 	if p := a.processes["default/phi"]; p.servingCharge == nil {
 		t.Fatal("the derived charge was not materialized on the process")
 	}
-	if got := adoptedRecheckIn(t, a, clk); got < refusalRecheckInitial {
-		t.Errorf("first pass armed the re-check in %s, want at least %s instead of the next poll",
-			got, refusalRecheckInitial)
+	if got := adoptedRecheckIn(t, a, clk); got != refusalRecheckInitial {
+		t.Errorf("first pass armed the re-check in %s, want exactly %s", got, refusalRecheckInitial)
 	}
 
 	// Deliver the armed re-check as the watcher would, then pass again: the
@@ -484,8 +497,8 @@ func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 		t.Fatal("the armed re-check was not due")
 	}
 	a.refitServingBudgets(context.Background())
-	if got := adoptedRecheckIn(t, a, clk); got < 2*refusalRecheckInitial {
-		t.Errorf("second pass armed the re-check in %s, want at least %s",
+	if got := adoptedRecheckIn(t, a, clk); got != 2*refusalRecheckInitial {
+		t.Errorf("second pass armed the re-check in %s, want exactly %s",
 			got, 2*refusalRecheckInitial)
 	}
 	if p := a.processes["default/phi"]; p.PID != 4242 || !p.Healthy {
@@ -493,5 +506,329 @@ func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 	}
 	if events := drainEvents(rec); len(events) != 0 {
 		t.Errorf("events = %q, want none while the Model is unreadable", events)
+	}
+}
+
+// TestServingBudget_LoweredTwiceRewritesAndReloweringReEvents traces one
+// engine through the whole #2597 lifecycle: two successive lowerings rewrite
+// the standing message with no second Event, raising the budget clears the
+// report silently, and lowering again is a new report episode with its own
+// Event. The engine serves throughout.
+func TestServingBudget_LoweredTwiceRewritesAndReloweringReEvents(t *testing.T) {
+	model := sizedModel("8.0 GiB") // 10.1 GB estimate on the 64 GiB host
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+
+	// Lower below the charge: reported once, engine untouched.
+	setModelBudget(t, a, "8Gi")
+	a.refitServingBudgets(context.Background())
+	status, msg := schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("the first lowering was not reported: %q / %q", status, msg)
+	}
+	for _, want := range []string{"serving over its memory budget", "10.1 GB required", "8.0 GB"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("SchedulingMessage %q does not mention %q", msg, want)
+		}
+	}
+	if events := drainEvents(rec); len(events) != 1 {
+		t.Fatalf("events = %q, want exactly the report's Warning", events)
+	}
+
+	// Lower again: the standing message is rewritten to the new numbers and
+	// no second Event goes out.
+	setModelBudget(t, a, "6Gi")
+	a.refitServingBudgets(context.Background())
+	status, msg = schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("the second lowering cleared the report: %q / %q", status, msg)
+	}
+	if !strings.Contains(msg, "6.0 GB") {
+		t.Errorf("SchedulingMessage %q does not quote the new 6.0 GB budget", msg)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("the rewrite emitted %q, want no Event for a standing report", events)
+	}
+
+	// Raise back above the charge: the report clears, silently.
+	setModelBudget(t, a, "16Gi")
+	a.refitServingBudgets(context.Background())
+	if status, msg := schedulingStatus(t, a, "phi"); status != "" || msg != "" {
+		t.Errorf("SchedulingStatus = %q / %q, want the report cleared", status, msg)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("clearing the report emitted %q, want no Event", events)
+	}
+
+	// Lower below the charge again: a new report episode with its own Event.
+	setModelBudget(t, a, "8Gi")
+	a.refitServingBudgets(context.Background())
+	status, msg = schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("the relowering was not reported: %q / %q", status, msg)
+	}
+	if !strings.Contains(msg, "8.0 GB") {
+		t.Errorf("SchedulingMessage %q does not quote the 8.0 GB budget", msg)
+	}
+	events := drainEvents(rec)
+	if len(events) != 1 ||
+		!strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+EventReasonInsufficientMemory) {
+		t.Fatalf("events = %q, want exactly one new Warning %s", events, EventReasonInsufficientMemory)
+	}
+	if p := a.processes["default/phi"]; p == nil || p.PID != 4242 || !p.Healthy {
+		t.Errorf("process = %+v, want the engine still serving throughout", p)
+	}
+}
+
+// TestServingBudget_HealthyPassesKeepTheLadderAtTheStart pins that healthy
+// refit passes do not walk the re-check wait up to its cap: an engine that
+// served quietly for several ticks still gets the full 5s, 10s, 20s ladder
+// once its budget is lowered, instead of opening at the minute cap.
+func TestServingBudget_HealthyPassesKeepTheLadderAtTheStart(t *testing.T) {
+	model := sizedModel("8.0 GiB")
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+	clk := adoptedReportClock(t, a)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+	// Four healthy passes: the engine fits, nothing is written, and the wait
+	// stays at the ladder's start.
+	for range 4 {
+		a.refitServingBudgets(context.Background())
+	}
+	if status, msg := schedulingStatus(t, a, "phi"); status != "" || msg != "" {
+		t.Fatalf("healthy passes wrote SchedulingStatus = %q / %q, want clear", status, msg)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Fatalf("healthy passes emitted %q, want none", events)
+	}
+
+	// The lowering is reported, and the ladder runs 5s, 10s, 20s from the
+	// start rather than opening at the cap.
+	setModelBudget(t, a, "8Gi")
+	a.refitServingBudgets(context.Background())
+	if status, _ := schedulingStatus(t, a, "phi"); status != EventReasonInsufficientMemory {
+		t.Fatalf("the lowering was not reported: %q", status)
+	}
+	if events := drainEvents(rec); len(events) != 1 {
+		t.Fatalf("events = %q, want exactly the report's Warning", events)
+	}
+	if got := adoptedRecheckIn(t, a, clk); got != refusalRecheckInitial {
+		t.Fatalf("first re-check in %s, want %s", got, refusalRecheckInitial)
+	}
+	for i, want := range []time.Duration{2 * refusalRecheckInitial, 4 * refusalRecheckInitial} {
+		clk.t = adoptedRequeueAt(t, a)
+		if !a.watcher.takeRequeue("default/phi") {
+			t.Fatal("the armed re-check was not due")
+		}
+		a.refitServingBudgets(context.Background())
+		if got := adoptedRecheckIn(t, a, clk); got != want {
+			t.Fatalf("re-check %d armed in %s, want %s", i+2, got, want)
+		}
+	}
+}
+
+// TestServingBudget_RefitGatesStoppedAndSpecMovedServices pins the refit
+// pass's gates: a stopped service and one whose spec moved are left to the
+// reconcile that delivers them, so the pass reports neither against the old
+// engine. A fitting engine under a lowered budget is still reported, proving
+// the gates skip rather than silence the pass.
+func TestServingBudget_RefitGatesStoppedAndSpecMovedServices(t *testing.T) {
+	model := sizedModel("8.0 GiB") // 10.1 GB estimate
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, _ := newServingBudgetAgent(t, model, phi)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+	setModelBudget(t, a, "8Gi") // below the charge
+
+	// A stopped service is not reported: the reconcile that delivers it owns
+	// the stop.
+	stopped := refreshedISVC(t, a)
+	stopped.Spec.Replicas = ptrInt32(0)
+	if err := a.config.K8sClient.Update(context.Background(), stopped); err != nil {
+		t.Fatal(err)
+	}
+	a.refitServingBudgets(context.Background())
+	if status, _ := schedulingStatus(t, a, "phi"); status != "" {
+		t.Errorf("a stopped service was reported: SchedulingStatus = %q", status)
+	}
+
+	// A service whose spec moved is not reported either: the reconcile stops
+	// and respawns the engine on the new spec.
+	moved := refreshedISVC(t, a)
+	moved.Spec.Replicas = nil
+	moved.Spec.ContextSize = ptrInt32(4096)
+	if err := a.config.K8sClient.Update(context.Background(), moved); err != nil {
+		t.Fatal(err)
+	}
+	a.refitServingBudgets(context.Background())
+	if status, _ := schedulingStatus(t, a, "phi"); status != "" {
+		t.Errorf("a spec-moved service was reported: SchedulingStatus = %q", status)
+	}
+
+	// Restoring the original spec lets the pass report the lowered budget
+	// again: the gates skip, they do not silence the pass.
+	restored := refreshedISVC(t, a)
+	restored.Spec.Replicas = nil
+	restored.Spec.ContextSize = nil
+	if err := a.config.K8sClient.Update(context.Background(), restored); err != nil {
+		t.Fatal(err)
+	}
+	a.refitServingBudgets(context.Background())
+	if status, msg := schedulingStatus(t, a, "phi"); status != EventReasonInsufficientMemory {
+		t.Errorf("SchedulingStatus = %q / %q, want the lowered budget reported once the gates pass", status, msg)
+	}
+}
+
+// TestServingBudget_StaleCopyDoesNotDoubleReport pins the report path's own
+// standing check: a caller holding a stale InferenceService copy (no report)
+// while the live object already carries one must not emit a second Warning
+// Event for the same episode.
+func TestServingBudget_StaleCopyDoesNotDoubleReport(t *testing.T) {
+	model := sizedModel("8.0 GiB")
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+	setModelBudget(t, a, "8Gi")
+
+	// A first pass writes the report through the normal path.
+	a.refitServingBudgets(context.Background())
+	if status, _ := schedulingStatus(t, a, "phi"); status != EventReasonInsufficientMemory {
+		t.Fatalf("the lowering was not reported: %q", status)
+	}
+	if events := drainEvents(rec); len(events) != 1 {
+		t.Fatalf("events = %q, want exactly the report's Warning", events)
+	}
+
+	// A successful reconcile empties the refusal record (ensureProcess), so
+	// the dedup record no longer stands between a second caller and a second
+	// Event; only the report path's own standing check does.
+	if err := a.ensureProcess(context.Background(), refreshedISVC(t, a)); err != nil {
+		t.Fatalf("the reconcile after the report failed: %v", err)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Fatalf("the reconcile emitted %q, want no Event for the standing report", events)
+	}
+
+	// A caller with a stale copy (no status) re-fits the same engine: the
+	// report path reads the live object, sees the standing report, and keeps
+	// the message current without a second Event.
+	stale := refreshedISVC(t, a)
+	stale.Status.SchedulingStatus = ""
+	stale.Status.SchedulingMessage = ""
+	p := a.processes["default/phi"]
+	a.recheckServingCharge(context.Background(), stale, "default/phi", p)
+	if status, _ := schedulingStatus(t, a, "phi"); status != EventReasonInsufficientMemory {
+		t.Errorf("the stale-copy pass cleared or lost the report: SchedulingStatus = %q", status)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("the stale-copy pass emitted %q, want no second Event", events)
+	}
+}
+
+// TestServingBudget_RefitReestimatesAdoptedEngines pins the refit loop's
+// mirror of reconcileProcess's matching-spec branch: an adopted engine whose
+// charge has not been re-estimated yet is charged what admission would charge
+// today before the fit, so a stale recorded charge cannot mask an over-budget
+// engine.
+func TestServingBudget_RefitReestimatesAdoptedEngines(t *testing.T) {
+	model := sizedModel("33.0 GiB") // re-estimates to 40.1 GB
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "24Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec, _ := adoptAdmissionAgent(t, model, phi)
+	adoptEngineRecord(t, a, phi) // recorded charge 3.3 GB, no re-estimate yet
+
+	// The recorded charge alone would fit 24Gi; the re-estimate does not.
+	a.refitServingBudgets(context.Background())
+
+	p := a.processes["default/phi"]
+	if p == nil || !p.Adopted || !p.AdmissionReestimated {
+		t.Fatalf("process = %+v, want the adopted engine re-estimated by the pass", p)
+	}
+	wantReestimatedCharge(t, p.AdmittedBytes)
+	status, msg := schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("SchedulingStatus = %q / %q, want the re-estimated charge reported", status, msg)
+	}
+	for _, want := range []string{"serving over its memory budget", "40.1 GB required", "24.0 GB"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("SchedulingMessage %q does not mention %q", msg, want)
+		}
+	}
+	if events := drainEvents(rec); len(events) != 1 {
+		t.Errorf("events = %q, want exactly the report's Warning", events)
+	}
+	if p.PID != 4242 || !p.Healthy {
+		t.Errorf("process = %+v, want the adopted engine still serving", p)
+	}
+}
+
+// TestServingBudget_RefitStopsForAReplacedEngine pins the mid-pass
+// re-validation: an engine replaced while the pass reads the Model must not
+// get a report written for the process that is gone. The swapped client
+// replaces the engine on the Model read, so the pass resumes with a process
+// that no longer serves the key.
+func TestServingBudget_RefitStopsForAReplacedEngine(t *testing.T) {
+	model := sizedModel("8.0 GiB")
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+	setModelBudget(t, a, "8Gi") // below the charge
+
+	base, ok := a.config.K8sClient.(client.WithWatch)
+	if !ok {
+		t.Fatalf("fake client is not a client.WithWatch: %T", a.config.K8sClient)
+	}
+	a.config.K8sClient = interceptor.NewClient(base, interceptor.Funcs{
+		Get: func(
+			ctx context.Context, w client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+		) error {
+			err := w.Get(ctx, key, obj, opts...)
+			if err == nil {
+				if _, isModel := obj.(*inferencev1alpha1.Model); isModel {
+					a.mu.Lock()
+					a.processes["default/phi"] = &ManagedProcess{
+						Name: "phi", Namespace: "default", PID: 4343, Port: 18081,
+						Runtime: runtimeLlamaServer, SpecHash: computeSpecHash(phi),
+						AdmittedBytes: gib(5), Healthy: true,
+					}
+					a.mu.Unlock()
+				}
+			}
+			return err
+		},
+	})
+
+	a.refitServingBudgets(context.Background())
+
+	if p := a.processes["default/phi"]; p == nil || p.PID != 4343 {
+		t.Fatalf("process = %+v, want the replacement engine", p)
+	}
+	// The original engine's over-budget report belongs to the process that
+	// is gone: the pass stops instead of writing it for the replacement.
+	if status, _ := schedulingStatus(t, a, "phi"); status != "" {
+		t.Errorf("the replaced engine was reported: SchedulingStatus = %q", status)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("events = %q, want none for a replaced engine", events)
 	}
 }

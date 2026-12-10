@@ -420,24 +420,45 @@ func (a *MetalAgent) recheckServingCharge(
 	}
 
 	a.mu.Lock()
+	if a.processes[key] != p {
+		// The engine was replaced or stopped while this pass read the Model;
+		// the next pass or reconcile rechecks whichever process serves the key
+		// now, so a status write here would name an engine that is gone.
+		a.mu.Unlock()
+		return
+	}
+	if published := p.servingCharge; published != nil && published != charge {
+		// A concurrent pass published or replaced the record while this pass
+		// read the Model; its state wins and this pass fits it with the budget
+		// it resolved.
+		charge = published
+	}
 	if budget != nil {
 		charge.budget = budget
 	}
 	if charge.budget == nil {
 		// Neither the stored charge nor this check resolved a budget: there is
 		// nothing to fit against, and a standing report keeps its numbers. Arm
-		// the next check on the same doubled ladder the fit path arms, so an
-		// engine whose budget never resolves is looked at again (#2597).
-		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+		// the next check on the refusal ladder (5s first, then doubling), so
+		// an engine whose budget never resolves is looked at again (#2597).
 		wait := charge.backoff
+		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
 		a.mu.Unlock()
 		a.requeueAt(key, a.clock().Add(wait))
 		return
 	}
 	fit := a.fitAdmissionLocked(key, charge.budget, charge.estimate)
-	charge.backoff = min(2*charge.backoff, refusalRecheckMax)
-	wait := charge.backoff
 	msg := servingChargeReportPrefix + fit.message + kvNotCountedNote(charge.estimate, charge.contextSize)
+	if !fit.fits && hasServingChargeReport(isvc) {
+		// A standing report's re-check steps the wait up toward the cap; the
+		// first report leaves the ladder at its start for publishRefusal's
+		// 5s arm, and a fit resets it for the next episode.
+		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+	}
+	if fit.fits {
+		charge.backoff = refusalRecheckInitial
+	}
+	wait := charge.backoff
 	a.mu.Unlock()
 
 	if fit.fits {
@@ -454,10 +475,13 @@ func (a *MetalAgent) recheckServingCharge(
 		// record after every successful reconcile, so the report on the
 		// object, not the record, is what marks a re-check (#2597).
 		a.rewriteServingChargeReport(ctx, isvc, msg)
-	} else {
-		a.reportServingChargeOverBudget(ctx, isvc, key, msg, fit.logKV...)
+		a.requeueAt(key, a.clock().Add(wait))
+		return
 	}
-	a.requeueAt(key, a.clock().Add(wait))
+	// The first report: publishRefusal writes the status, notes the refusal
+	// for dedup and arms the 5s re-check, and the Warning Event follows only
+	// when that write stuck.
+	a.reportServingChargeOverBudget(ctx, isvc, key, msg, fit.logKV...)
 }
 
 // recheckServingBudget reads the Model and resolves the budget it sets today
@@ -546,7 +570,9 @@ func (a *MetalAgent) clearServingChargeReport(
 // fit, through the status and Warning event admission refusals use. The text
 // says serving over budget, not refused: the engine keeps running. It writes a
 // freshly read object: the copy the watcher listed may be behind the
-// controller's own write, which the status update would refuse.
+// controller's own write, which the status update would refuse. An object that
+// already carries the report gets the message kept current without a second
+// Event, so a concurrent pass or a wiped refusal record cannot double-report.
 func (a *MetalAgent) reportServingChargeOverBudget(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, key, msg string, logKV ...interface{},
 ) {
@@ -560,6 +586,19 @@ func (a *MetalAgent) reportServingChargeOverBudget(
 		return
 	}
 	prev := statusBeforeRefusal(fresh)
+	if hasServingChargeReport(fresh) {
+		// The live object already carries the report. Keep its message
+		// current when the numbers moved; the pass that wrote the report owns
+		// its requeue, and no second Event goes out (#2597).
+		if prev.message != msg {
+			fresh.Status.SchedulingMessage = msg
+			if err := a.config.K8sClient.Status().Update(ctx, fresh); err != nil {
+				a.logger.Warnw("failed to update a serving engine's memory report",
+					"key", key, "error", err)
+			}
+		}
+		return
+	}
 	fresh.Status.SchedulingStatus = EventReasonInsufficientMemory
 	fresh.Status.SchedulingMessage = msg
 	if a.publishRefusal(ctx, fresh, prev, servingChargeReportPrefix) {
@@ -606,7 +645,10 @@ func (a *MetalAgent) runServingBudgetRefitLoop(ctx context.Context) {
 // spawned or adopted, with a charge record or fitted from its recorded bytes
 // (#2597). It snapshots the engines under mu and does the re-check's I/O
 // unlocked, like the watcher's poll; a re-check that fails keeps whatever
-// report stands and tries again on the next tick.
+// report stands and tries again on the next tick. A service that is deleting,
+// stopped, or whose spec moved is left to the reconcile that delivers it, and
+// an adopted engine is charged what admission would charge today first, so
+// the loop mirrors reconcileProcess's matching-spec branch.
 func (a *MetalAgent) refitServingBudgets(ctx context.Context) {
 	a.mu.RLock()
 	snapshot := make([]*ManagedProcess, 0, len(a.processes))
@@ -626,6 +668,31 @@ func (a *MetalAgent) refitServingBudgets(ctx context.Context) {
 				"key", namespaced.String(), "error", err)
 			continue
 		}
-		a.recheckServingCharge(ctx, isvc, namespaced.String(), p)
+		if isvc.DeletionTimestamp != nil || isvcStopped(isvc) {
+			// The reconcile that delivers this service owns a deleting or
+			// stopped one; a report here would name an engine that is on its
+			// way out.
+			continue
+		}
+		key := namespaced.String()
+		a.mu.RLock()
+		current := a.processes[key] == p
+		specHash := ""
+		if current {
+			specHash = p.SpecHash
+		}
+		a.mu.RUnlock()
+		if !current {
+			continue // replaced or stopped mid-pass; the next pass snapshots fresh
+		}
+		if !sameEngineSpec(specHash, isvc) {
+			continue // the spec moved; the reconcile stops and respawns the engine
+		}
+		// Mirror reconcileProcess's matching-spec branch: charge an adopted
+		// engine what admission would charge today, then re-fit the charge
+		// against the budget its Model sets now (#2535, #2597).
+		if !a.reestimateAdoptedCharge(ctx, isvc, key, p) {
+			a.recheckServingCharge(ctx, isvc, key, p)
+		}
 	}
 }

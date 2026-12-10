@@ -1109,7 +1109,8 @@ budget already reaches the limit, so raising it changes nothing: to raise the
 limit itself, start the agent with a higher `--memory-fraction`, or with
 `--allow-model-memory-budget-override` to let a Model budget exceed it.
 The agent clears the status once the charge fits, on its next re-check
-(at most a minute later) or after a restart that re-estimates the charge.
+(the 30-second refit pass, or the refusal backoff within a minute) or after
+a restart that re-estimates the charge.
 Any other `InsufficientMemory` message is a refused start: the pre-flight
 estimator says the model won't fit, so shrink the model (use a smaller
 quantization), reduce the context size in the `InferenceService` spec, stop

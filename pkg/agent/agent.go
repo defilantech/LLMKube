@@ -561,11 +561,11 @@ type ManagedProcess struct {
 	AdmissionReestimated bool
 
 	// servingCharge is the estimate and budget the engine's charge was written
-	// with, so a report that charge produced can be re-checked without I/O when
-	// the Model's budget changes (#2535, #2597). It is set for an engine this
-	// agent spawned when admission passes, and for an adopted one by its
-	// re-estimate; a process stored without one is re-fitted from its recorded
-	// bytes.
+	// with, so a report that charge produced can be re-fitted against a moved
+	// Model budget without recomputing the estimate (#2535, #2597). It is set
+	// for an engine this agent spawned when admission passes, and for an
+	// adopted one by its re-estimate; a process stored without one is re-fitted
+	// from its recorded bytes.
 	servingCharge *servingCharge
 
 	// healthFailures counts this process's consecutive failed health probes.
@@ -1676,16 +1676,8 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// it when several engines run (#2412).
 	process.ServedModel = engineServedName(runtime, cfg)
 	process.Hailo = inferencev1alpha1.IsHailoSource(model.Spec.Source)
-	// The engine's charge record for the later re-fits (#2597): the estimate
-	// admission passed and the context size it took, with no budget resolved
-	// yet, which the first re-check does. An unsized start (warn mode after a
-	// failed estimate) records a zero estimate, which always fits until a
-	// later admission sizes the engine.
-	process.servingCharge = &servingCharge{
-		estimate:    admittedEstimate,
-		contextSize: admittedContextSize,
-		backoff:     refusalRecheckInitial,
-	}
+	// The engine's charge record for the later re-fits (#2597).
+	process.servingCharge = spawnedChargeRecord(admittedEstimate, admittedContextSize)
 
 	// Store process and update metrics. The admission reservation moves onto
 	// the record in the same critical section, so the budget it holds is
@@ -2579,6 +2571,23 @@ func (a *MetalAgent) checkMemoryAdmission(
 	}
 
 	return estimate, contextSize, nil
+}
+
+// spawnedChargeRecord returns the engine's charge record for the later re-fits
+// (#2597): the estimate admission passed and the context size it took, with no
+// budget resolved yet, which the first re-check does. An unsized start (warn
+// mode after a failed estimate) yields no record: a zero estimate would report
+// "0 B required" beside any committed sibling, and the re-check skips an
+// engine nothing ever sized until a later admission gives it one.
+func spawnedChargeRecord(estimate MemoryEstimate, contextSize int) *servingCharge {
+	if estimate.TotalBytes == 0 {
+		return nil
+	}
+	return &servingCharge{
+		estimate:    estimate,
+		contextSize: contextSize,
+		backoff:     refusalRecheckInitial,
+	}
 }
 
 // kvNotCountedNote is appended to an InsufficientMemory message whose

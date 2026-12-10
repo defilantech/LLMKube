@@ -24,24 +24,6 @@ import (
 	"testing"
 )
 
-// hardwarelessExecutor stands in for a runtime: StartProcess returns a
-// stored-shaped process without spawning anything.
-type hardwarelessExecutor struct{}
-
-func (hardwarelessExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) (*ManagedProcess, error) {
-	return &ManagedProcess{
-		Name:      cfg.Name,
-		Namespace: cfg.Namespace,
-		PID:       4242,
-		Port:      18080,
-		Runtime:   runtimeLlamaServer,
-		ModelPath: "/models/" + cfg.Name + ".gguf",
-		Healthy:   true,
-	}, nil
-}
-
-func (hardwarelessExecutor) StopProcess(_ int) error { return nil }
-
 // TestEnsureProcess_ModelWithoutHardwareSpawns pins the default configuration:
 // a Model whose spec.hardware is unset spawns through the full reconcile path,
 // is stored with its admitted charge, and leaves no scheduling status. Before
@@ -53,7 +35,7 @@ func TestEnsureProcess_ModelWithoutHardwareSpawns(t *testing.T) {
 	if err := a.config.K8sClient.Create(context.Background(), model); err != nil {
 		t.Fatalf("create Model: %v", err)
 	}
-	a.executors[runtimeLlamaServer] = hardwarelessExecutor{}
+	a.executors[runtimeLlamaServer] = stubSpawnExecutor{}
 	a.registry = NewServiceRegistry(a.config.K8sClient, "", newNopLogger(), "")
 
 	if err := a.ensureProcess(context.Background(), isvc); err != nil {
