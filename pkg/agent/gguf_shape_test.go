@@ -150,7 +150,7 @@ func TestCheckMemoryAdmission_LocalGGUFRefusedWhenKVCacheDoesNotFit(t *testing.T
 	})
 	model := newAdmissionTestModel(path, "")
 
-	err := agent.checkMemoryAdmission(context.Background(), isvc, model, 131072, "", "")
+	_, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 131072, "", "")
 	if err == nil {
 		t.Fatal("admission passed; want a refusal for a 32.5 GB estimate against a 24 GB budget")
 	}
@@ -396,7 +396,7 @@ func TestCheckMemoryAdmission_RefusalSaysKVCacheNotCounted(t *testing.T) {
 		MemoryFraction: 0.75,
 	})
 
-	err := agent.checkMemoryAdmission(context.Background(), isvc, newAdmissionTestModel(notGGUF, ""), 131072, "", "")
+	_, _, err := agent.checkMemoryAdmission(context.Background(), isvc, newAdmissionTestModel(notGGUF, ""), 131072, "", "")
 	if err == nil {
 		t.Fatal("admission passed; want a refusal")
 	}
@@ -437,7 +437,7 @@ func TestCheckMemoryAdmission_CommittedRefusalSaysKVCacheNotCounted(t *testing.T
 				Name: "early", Namespace: "default", Runtime: runtimeLlamaServer, AdmittedBytes: gib(tt.running),
 			}
 
-			err := a.checkMemoryAdmission(context.Background(), isvc, newAdmissionTestModel(notGGUF, ""), 131072, "", "")
+			_, _, err := a.checkMemoryAdmission(context.Background(), isvc, newAdmissionTestModel(notGGUF, ""), 131072, "", "")
 			if err == nil {
 				t.Fatal("admission passed; want a refusal")
 			}

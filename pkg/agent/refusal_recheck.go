@@ -50,6 +50,12 @@ type refusalRecord struct {
 	message    string
 	generation int64
 	wait       time.Duration
+	// dedupKey, when non-empty, stands in for message when deciding whether a
+	// re-check is a new refusal: a standing report whose numbers move between
+	// checks (a clamped budget wording, a committed-memory figure) is still one
+	// report, and keeps its backoff and its single Event until the report clears
+	// (#2597).
+	dedupKey string
 }
 
 // refusalRechecks remembers each refused InferenceService's last refusal, so
@@ -68,22 +74,34 @@ type refusalRechecks struct {
 // the Warning Event is due, and how long to wait before re-checking it. The
 // wait starts at refusalRecheckInitial and doubles with each repeat of the
 // same refusal; a new reason or message, or a new spec generation, starts it
-// over.
-func (r *refusalRechecks) note(key, reason, message string, generation int64) (changed bool, wait time.Duration) {
+// over. dedupKey, when non-empty, stands in for the message in the differs
+// decision: a standing report whose numbers move between checks (a re-check
+// resolving a clamped budget differently, a committed-memory figure that
+// moved) is still one report, keeping its single Event and its backoff (#2597).
+func (r *refusalRechecks) note(
+	key, reason, message, dedupKey string, generation int64,
+) (changed bool, wait time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.records == nil {
 		r.records = make(map[string]refusalRecord)
 	}
 	rec, ok := r.records[key]
+	// A refusal's identity is its reason and message, unless a dedupKey narrows
+	// the message: a standing report whose numbers move between checks is then
+	// still one report (#2597).
+	same := ok && rec.reason == reason && (rec.message == message || (dedupKey != "" && rec.dedupKey == dedupKey))
 	switch {
-	case !ok || rec.reason != reason || rec.message != message:
+	case !same:
 		changed = true
-		rec = refusalRecord{reason: reason, message: message, generation: generation, wait: refusalRecheckInitial}
+		rec = refusalRecord{reason: reason, message: message, generation: generation,
+			wait: refusalRecheckInitial, dedupKey: dedupKey}
 	case rec.generation != generation:
 		rec.generation = generation
+		rec.message = message
 		rec.wait = refusalRecheckInitial
 	default:
+		rec.message = message
 		rec.wait = min(2*rec.wait, refusalRecheckMax)
 	}
 	r.records[key] = rec
@@ -115,9 +133,11 @@ func statusBeforeRefusal(isvc *inferencev1alpha1.InferenceService) refusalStatus
 // unless it already read that way (prev), schedules the re-check, and
 // reports whether the Warning Event is due: only when the refusal differs
 // from the last one recorded for the service, so a re-check that refuses
-// again for the same reason adds no Event.
+// again for the same reason adds no Event. An optional dedupKey replaces the
+// message in that decision, for a standing report whose numbers move between
+// checks (#2597).
 func (a *MetalAgent) publishRefusal(
-	ctx context.Context, isvc *inferencev1alpha1.InferenceService, prev refusalStatus,
+	ctx context.Context, isvc *inferencev1alpha1.InferenceService, prev refusalStatus, dedupKeys ...string,
 ) (emitEvent bool) {
 	reason, message := isvc.Status.SchedulingStatus, isvc.Status.SchedulingMessage
 	if prev.reason != reason || prev.message != message {
@@ -126,7 +146,11 @@ func (a *MetalAgent) publishRefusal(
 		}
 	}
 	key := types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}.String()
-	changed, wait := a.refusals.note(key, reason, message, isvc.Generation)
+	dedupKey := ""
+	if len(dedupKeys) > 0 {
+		dedupKey = dedupKeys[0]
+	}
+	changed, wait := a.refusals.note(key, reason, message, dedupKey, isvc.Generation)
 	a.requeueAt(key, a.clock().Add(wait))
 	return changed
 }

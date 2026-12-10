@@ -811,8 +811,9 @@ starts in flight have not already taken.
 the engines a previous agent process left running; after it starts it
 re-estimates each adopted engine's charge with the current estimate. If that
 charge does not fit, the InferenceService gets the same status and one Warning
-Event for the report, with a message that starts
-`adopted engine is serving over its memory budget:`. Nothing is stopped: the
+Event for the report, with a message that starts `engine is serving over its
+memory budget:` (an agent before #2597 wrote `adopted engine is serving over
+its memory budget:`; both wordings are recognized). Nothing is stopped: the
 engine keeps serving, the re-estimated bytes are charged against the budget so
 a model started later must fit next to them, and the agent re-checks the report
 on the same backoff, clearing `status.schedulingStatus` and
@@ -822,9 +823,26 @@ stopped and its charge released, or after the Model's
 enough for the charge to fit, up to this host's limit; a charge that misses
 even that limit needs a higher `--memory-fraction`, or
 `--allow-model-memory-budget-override` to let a Model budget exceed it, on a
-restarted agent. A refused start is not running and starts on its own once
-memory frees; the serving report is a budget mismatch on a service that still
-answers requests, and clears once the charge fits.
+restarted agent. The charge can miss the Model's own budget, or the shared
+host budget it competes for with the other engines: when the message says the
+budget is already committed to other services, those are the siblings holding
+it. A refused start is not running and starts on its own once memory frees;
+the serving report is a budget mismatch on a service that still answers
+requests, and clears once the charge fits.
+
+A budget edit reaches a serving engine too, without a restart. Every 30
+seconds the agent re-fits the engines it serves against the budgets their
+Models set today, so lowering a Model's `spec.hardware.memoryBudget` or
+`spec.hardware.memoryFraction` below a serving engine's charge is reported
+within about half a minute: the same status and one Warning Event, whether the
+engine was spawned by this agent or adopted from a previous one. Nothing is
+stopped, restarted or reloaded for a report. The same report also appears when
+the host budget the engine shares with the others is simply fuller, even though
+no Model was edited; the message then names the services the budget is already
+committed to. Raising the budget back above the charge, or freeing memory
+elsewhere on the Mac, clears the status on the next re-check, with no Event for
+the clearing. A report that holds is re-checked on the same backoff a refusal
+uses, so one Event stands for it however long the cause lasts.
 
 The KV-cache term is sized from the model's GGUF attention shape
 (KV head count and key/value length, i.e. grouped-query attention)

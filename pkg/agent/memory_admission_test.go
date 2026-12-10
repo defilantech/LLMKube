@@ -207,7 +207,7 @@ func TestCheckMemoryAdmission_FailsClosedWhenSizeUnknown(t *testing.T) {
 	})
 	model := newAdmissionTestModel("https://model-host.invalid/model.gguf", "0")
 
-	err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
+	_, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
 	if err == nil {
 		t.Fatal("expected admission to fail closed, got nil error")
 	}
@@ -233,7 +233,7 @@ func TestCheckMemoryAdmission_WarnModeProceeds(t *testing.T) {
 	})
 	model := newAdmissionTestModel("https://model-host.invalid/model.gguf", "0")
 
-	if err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+	if _, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 		t.Fatalf("warn mode should preserve the legacy proceed-without-check behavior, got: %v", err)
 	}
 }
@@ -261,7 +261,7 @@ func TestCheckMemoryAdmission_GQAShapeAdmits(t *testing.T) {
 		ValueLength:   128,
 	}
 
-	if err := agent.checkMemoryAdmission(context.Background(), isvc, model, 131072, "", ""); err != nil {
+	if _, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 131072, "", ""); err != nil {
 		t.Fatalf("a GQA-shaped model must be admitted at 131072 context, got: %v", err)
 	}
 
@@ -279,7 +279,7 @@ func TestCheckMemoryAdmission_GQAShapeAdmits(t *testing.T) {
 		HeadCount:     32,
 	}
 
-	err := agentRefused.checkMemoryAdmission(context.Background(), isvcRefused, modelRefused, 131072, "", "")
+	_, _, err := agentRefused.checkMemoryAdmission(context.Background(), isvcRefused, modelRefused, 131072, "", "")
 	if err == nil {
 		t.Fatal("the same model without GQA metadata must still be refused, got nil error")
 	}
@@ -304,7 +304,8 @@ func TestCheckMemoryAdmission_GQAShapeAdmits(t *testing.T) {
 		EmbeddingSize: 3072,
 		HeadCount:     16,
 	}
-	if err := agentGemma.checkMemoryAdmission(context.Background(), isvcGemma, gemmaLegacy, 65536, "", ""); err != nil {
+	if _, _, err := agentGemma.checkMemoryAdmission(
+		context.Background(), isvcGemma, gemmaLegacy, 65536, "", ""); err != nil {
 		t.Fatalf("a head-dim model without attention metadata must be admitted on the legacy estimate, got: %v", err)
 	}
 
@@ -322,7 +323,7 @@ func TestCheckMemoryAdmission_GQAShapeAdmits(t *testing.T) {
 		KeyLength:     256,
 		ValueLength:   256,
 	}
-	err = agentGemmaShaped.checkMemoryAdmission(context.Background(), isvcGemmaShaped, gemmaShaped, 65536, "", "")
+	_, _, err = agentGemmaShaped.checkMemoryAdmission(context.Background(), isvcGemmaShaped, gemmaShaped, 65536, "", "")
 	if err == nil {
 		t.Fatal("the same model with its attention shape must be refused at this budget, got nil error")
 	}
@@ -339,7 +340,7 @@ func TestCheckMemoryAdmission_RejectsOverBudget(t *testing.T) {
 	})
 	model := newAdmissionTestModel("https://model-host.invalid/model.gguf", "100.0 GiB")
 
-	err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
+	_, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
 	if err == nil {
 		t.Fatal("expected insufficient-memory rejection, got nil error")
 	}
@@ -365,7 +366,7 @@ func TestCheckMemoryAdmission_PassesWithinBudget(t *testing.T) {
 	})
 	model := newAdmissionTestModel("https://model-host.invalid/model.gguf", "20.0 GiB")
 
-	if err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+	if _, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 		t.Fatalf("model within budget should pass admission, got: %v", err)
 	}
 }
@@ -384,7 +385,7 @@ func TestCheckMemoryAdmission_ClearsStaleSchedulingStatus(t *testing.T) {
 	})
 	model := newAdmissionTestModel("https://model-host.invalid/model.gguf", "20.0 GiB")
 
-	if err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+	if _, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 		t.Fatalf("model within budget should pass admission, got: %v", err)
 	}
 
@@ -504,7 +505,7 @@ func TestCheckMemoryAdmission_S3PassesWithHeadSize(t *testing.T) {
 	agent := newS3AdmissionAgent(t, isvc, srv.URL, []string{"127.0.0.1"})
 	model := newS3AdmissionModel("org/repo/model.gguf")
 
-	if err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+	if _, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 		t.Fatalf("s3 model within budget should pass admission, got: %v", err)
 	}
 
@@ -597,7 +598,7 @@ func TestCheckMemoryAdmission_OllamaUsesHostWideMemory(t *testing.T) {
 			},
 			MemoryFraction: 0.75,
 		})
-		err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
+		_, _, err := agent.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", "")
 		if wantAdmit && err != nil {
 			t.Errorf("%s: 20 GiB model on a 64 GiB host = %v; want admitted against host-wide memory", runtime, err)
 		}
