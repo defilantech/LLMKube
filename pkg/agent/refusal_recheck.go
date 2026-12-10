@@ -37,8 +37,10 @@ import (
 // The re-check backoff: the first re-check runs refusalRecheckInitial after
 // the refusal, each one that refuses again for the same reason doubles the
 // wait, up to refusalRecheckMax. A fixed cause is picked up within a minute,
-// and a refusal that holds costs one evaluation a minute. Variables so tests
-// can shorten them.
+// and a refusal that holds costs one evaluation a minute. A standing serving
+// report is also re-checked by the agent's 30-second refit pass
+// (pkg/agent/admission.go), so that cost model covers start refusals only.
+// Variables so tests can shorten them.
 var (
 	refusalRecheckInitial = 5 * time.Second
 	refusalRecheckMax     = time.Minute

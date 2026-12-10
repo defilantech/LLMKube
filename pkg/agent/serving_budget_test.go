@@ -448,8 +448,9 @@ func TestStart_RunsServingBudgetRefitLoop(t *testing.T) {
 // TestServingBudget_RecordlessEngineRechecksOnBackoff covers an engine stored
 // without a charge record (an adoption whose Model could not be re-estimated,
 // the adopt.go shape) whose Model is unreadable: the derived charge arms the
-// refusal backoff and is kept on the process, so the re-check waits the backoff
-// instead of arriving at every poll forever.
+// refusal backoff and is kept on the process, so the watcher's requeue stops
+// arriving at every poll. The 30s refit pass re-checks the engine regardless;
+// this test pins the requeue cadence the armed backoff drives.
 func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 	model := sizedModel("8.0 GiB")
 	phi := cumulativeISVC("phi")
@@ -477,9 +478,17 @@ func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
 	}
 
 	// Deliver the armed re-check as the watcher would, then pass again: the
-	// wait doubled from the kept record instead of starting from zero.
-	clk.t = clk.t.Add(refusalRecheckInitial)
-	a.watcher.takeRequeue("default/phi")
+	// wait stepped up the kept ladder instead of starting from zero.
+	a.watcher.requeueMu.Lock()
+	at, ok := a.watcher.requeued["default/phi"]
+	a.watcher.requeueMu.Unlock()
+	if !ok {
+		t.Fatal("no re-check scheduled after the first pass")
+	}
+	clk.t = at
+	if !a.watcher.takeRequeue("default/phi") {
+		t.Fatal("the armed re-check was not due")
+	}
 	a.refitServingBudgets(context.Background())
 	if got := adoptedRecheckIn(t, a, clk); got < 2*refusalRecheckInitial {
 		t.Errorf("second pass armed the re-check in %s, want at least %s",

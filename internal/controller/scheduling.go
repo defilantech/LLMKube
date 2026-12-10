@@ -61,8 +61,9 @@ var priorityValues = map[string]int32{
 // and clears itself: its refusals to start a service (memory admission in
 // pkg/agent/agent.go, start refusals in pkg/agent/refusal.go), StartFailed, for
 // a start that failed and is being retried on the restart backoff
-// (pkg/agent/start_failure.go), and the report on an adopted engine that keeps
-// serving over its re-estimated memory budget (pkg/agent/admission.go). The
+// (pkg/agent/start_failure.go), and the report on an engine this agent spawned
+// or adopted whose charge does not fit its memory budget today, where the
+// engine keeps serving (pkg/agent/admission.go). The
 // agent clears a refusal itself once an engine runs, and the report once the
 // charge fits (#777).
 //
@@ -180,8 +181,9 @@ func (r *InferenceServiceReconciler) determinePhase(ctx context.Context, isvc *i
 // clearControllerMetalScheduling drops the metal scheduling diagnosis this
 // controller writes (WaitingForMetalAgent, AgentHeartbeatStale) once the agent
 // has registered and the service is Ready. Reasons the agent writes (memory
-// admission, start refusals, the adopted engine's over-budget report) are
-// cleared by the agent itself (#777) and are deliberately preserved. The
+// admission, start refusals, the serving engine's over-budget report, spawned
+// or adopted) are cleared by the agent itself (#777) and are deliberately
+// preserved. The
 // deployment path clears its own markers in the reconcile write path; see the
 // !isMetal && phase == PhaseReady block in inferenceservice_controller.go.
 func clearControllerMetalScheduling(isvc *inferencev1alpha1.InferenceService) {

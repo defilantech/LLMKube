@@ -815,8 +815,9 @@ Event for the report, with a message that starts `engine is serving over its
 memory budget:` (an agent before #2597 wrote `adopted engine is serving over
 its memory budget:`; both wordings are recognized). Nothing is stopped: the
 engine keeps serving, the re-estimated bytes are charged against the budget so
-a model started later must fit next to them, and the agent re-checks the report
-on the same backoff, clearing `status.schedulingStatus` and
+a model started later must fit next to them, and the agent re-checks the
+report on its 30-second refit pass as well as on the refusal backoff, clearing
+`status.schedulingStatus` and
 `status.schedulingMessage` once the charge fits again, after another model is
 stopped and its charge released, or after the Model's
 `spec.hardware.memoryBudget` or `spec.hardware.memoryFraction` is raised high
@@ -841,8 +842,9 @@ the host budget the engine shares with the others is simply fuller, even though
 no Model was edited; the message then names the services the budget is already
 committed to. Raising the budget back above the charge, or freeing memory
 elsewhere on the Mac, clears the status on the next re-check, with no Event for
-the clearing. A report that holds is re-checked on the same backoff a refusal
-uses, so one Event stands for it however long the cause lasts.
+the clearing. A report that holds is re-checked on the 30-second refit pass as well
+as on the refusal backoff, so one Event stands for it however long the cause
+lasts.
 
 The KV-cache term is sized from the model's GGUF attention shape
 (KV head count and key/value length, i.e. grouped-query attention)
@@ -1096,7 +1098,7 @@ Read `status.schedulingMessage` first. When it starts with
 nothing was stopped: its charge does not fit the budget its Model sets today,
 whether this agent spawned the engine or adopted it from a previous agent
 process. When the message says the budget is
-already committed to other models, the limit it names is the host's memory
+already committed to other services, the limit it names is the host's memory
 budget, which a Model budget cannot raise unless the agent runs with
 `--allow-model-memory-budget-override`, so free memory instead: stop another
 model on the Mac to release its charge. When it names a budget the engine

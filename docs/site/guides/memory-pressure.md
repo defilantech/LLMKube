@@ -58,8 +58,9 @@ status and one Warning Event for the report, with a message that starts
 `adopted engine is serving over its memory budget:`; both wordings are
 recognized). Nothing is stopped: the engine keeps serving, the re-estimated
 bytes are charged against the budget so a model started later must fit next to
-them, and the agent re-checks the report on the same backoff, clearing
-`status.schedulingStatus` and `status.schedulingMessage` once the charge fits
+them, and the agent re-checks the report on its 30-second refit pass as
+well as on the refusal backoff, clearing `status.schedulingStatus` and
+`status.schedulingMessage` once the charge fits
 again: after another model is stopped and its charge released, or after the
 Model's `spec.hardware.memoryBudget` or `spec.hardware.memoryFraction` is
 raised high enough for the charge to fit, up to this host's limit. The charge

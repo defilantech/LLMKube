@@ -382,18 +382,25 @@ func (a *MetalAgent) recheckServingCharge(
 		return
 	}
 	if charge == nil {
-		charge = &servingCharge{
+		derived := &servingCharge{
 			estimate:    MemoryEstimate{TotalBytes: admitted},
 			contextSize: admissionContextSize(isvc),
 			backoff:     refusalRecheckInitial,
 		}
 		// Materialize the derived record on the process, so the backoff and a
 		// resolved budget persist into the next check instead of starting from
-		// zero every pass. A process replaced meanwhile keeps its own record;
-		// this pass still fits the snapshot it was given.
+		// zero every pass. A concurrent pass may have published one between
+		// this pass's read and the store below; its record wins, carrying the
+		// state both passes share. A process replaced meanwhile keeps its own
+		// record; this pass still fits the snapshot it was given.
 		a.mu.Lock()
+		charge = derived
 		if a.processes[key] == p {
-			p.servingCharge = charge
+			if published := p.servingCharge; published != nil {
+				charge = published
+			} else {
+				p.servingCharge = derived
+			}
 		}
 		a.mu.Unlock()
 	}
@@ -413,10 +420,10 @@ func (a *MetalAgent) recheckServingCharge(
 	if charge.budget == nil {
 		// Neither the stored charge nor this check resolved a budget: there is
 		// nothing to fit against, and a standing report keeps its numbers. Arm
-		// the next check so an engine whose budget never resolves is looked at
-		// again (#2597).
-		wait := charge.backoff
+		// the next check on the same doubled ladder the fit path arms, so an
+		// engine whose budget never resolves is looked at again (#2597).
 		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+		wait := charge.backoff
 		a.mu.Unlock()
 		a.requeueAt(key, a.clock().Add(wait))
 		return
