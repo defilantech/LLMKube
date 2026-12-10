@@ -444,3 +444,51 @@ func TestStart_RunsServingBudgetRefitLoop(t *testing.T) {
 	}
 	t.Fatal("Start never reported the lowered budget: the refit loop is not wired")
 }
+
+// TestServingBudget_RecordlessEngineRechecksOnBackoff covers an engine stored
+// without a charge record (an adoption whose Model could not be re-estimated,
+// the adopt.go shape) whose Model is unreadable: the derived charge arms the
+// refusal backoff and is kept on the process, so the re-check waits the backoff
+// instead of arriving at every poll forever.
+func TestServingBudget_RecordlessEngineRechecksOnBackoff(t *testing.T) {
+	model := sizedModel("8.0 GiB")
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+	clk := adoptedReportClock(t, a)
+
+	// The recorded-bytes-only shape: no charge record, and the Model is gone,
+	// so no budget can resolve on the first pass.
+	a.processes["default/phi"] = &ManagedProcess{
+		Name: "phi", Namespace: "default", PID: 4242, Port: 18080,
+		Runtime: runtimeLlamaServer, SpecHash: computeSpecHash(phi),
+		AdmittedBytes: gib(10.1), Healthy: true,
+	}
+	if err := a.config.K8sClient.Delete(context.Background(), model); err != nil {
+		t.Fatal(err)
+	}
+
+	a.refitServingBudgets(context.Background())
+	if p := a.processes["default/phi"]; p.servingCharge == nil {
+		t.Fatal("the derived charge was not materialized on the process")
+	}
+	if got := adoptedRecheckIn(t, a, clk); got < refusalRecheckInitial {
+		t.Errorf("first pass armed the re-check in %s, want at least %s instead of the next poll",
+			got, refusalRecheckInitial)
+	}
+
+	// Deliver the armed re-check as the watcher would, then pass again: the
+	// wait doubled from the kept record instead of starting from zero.
+	clk.t = clk.t.Add(refusalRecheckInitial)
+	a.watcher.takeRequeue("default/phi")
+	a.refitServingBudgets(context.Background())
+	if got := adoptedRecheckIn(t, a, clk); got < 2*refusalRecheckInitial {
+		t.Errorf("second pass armed the re-check in %s, want at least %s",
+			got, 2*refusalRecheckInitial)
+	}
+	if p := a.processes["default/phi"]; p.PID != 4242 || !p.Healthy {
+		t.Errorf("process = %+v, want the engine untouched", p)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("events = %q, want none while the Model is unreadable", events)
+	}
+}

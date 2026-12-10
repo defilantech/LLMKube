@@ -385,7 +385,17 @@ func (a *MetalAgent) recheckServingCharge(
 		charge = &servingCharge{
 			estimate:    MemoryEstimate{TotalBytes: admitted},
 			contextSize: admissionContextSize(isvc),
+			backoff:     refusalRecheckInitial,
 		}
+		// Materialize the derived record on the process, so the backoff and a
+		// resolved budget persist into the next check instead of starting from
+		// zero every pass. A process replaced meanwhile keeps its own record;
+		// this pass still fits the snapshot it was given.
+		a.mu.Lock()
+		if a.processes[key] == p {
+			p.servingCharge = charge
+		}
+		a.mu.Unlock()
 	}
 
 	// A Model that has gone away, or a budget that will not resolve, keeps the
@@ -592,6 +602,9 @@ func (a *MetalAgent) refitServingBudgets(ctx context.Context) {
 	}
 	a.mu.RUnlock()
 	for _, p := range snapshot {
+		if ctx.Err() != nil {
+			return
+		}
 		namespaced := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
 		isvc := &inferencev1alpha1.InferenceService{}
 		if err := a.config.K8sClient.Get(ctx, namespaced, isvc); err != nil {
