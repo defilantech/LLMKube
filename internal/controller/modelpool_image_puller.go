@@ -29,6 +29,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -38,7 +39,9 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -92,8 +95,9 @@ func imageVolumeSupported(serverVersion string) bool {
 // could not report pulled.
 type imagePullerState struct {
 	nameTaken   []string
-	notRendered []string
+	unsupported []string
 	noNodes     []string
+	notRendered []string
 	pulling     []string
 }
 
@@ -135,8 +139,11 @@ func (r *ModelPoolReconciler) reconcileImagePullers(
 				continue
 			}
 			dsName := imagePullerName(pool.Name, name)
-			desired[dsName] = true
-			if err := r.ensureImagePuller(ctx, pool, isvc, dsName, &state); err != nil {
+			keep, err := r.ensureImagePuller(ctx, pool, isvc, dsName, &state)
+			if keep {
+				desired[dsName] = true
+			}
+			if err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -164,36 +171,74 @@ func (r *ModelPoolReconciler) reconcileImagePullers(
 }
 
 // ensureImagePuller creates or updates one member's DaemonSet and records the
-// member in state when its image is not yet pulled everywhere.
+// member in state when its image is not yet pulled everywhere. keep reports
+// whether the member should still have a puller: false for a member that
+// cannot have one, so a puller left from before is deleted. A member whose
+// Deployment is only missing for now keeps the one it has.
 func (r *ModelPoolReconciler) ensureImagePuller(
 	ctx context.Context,
 	pool *inferencev1alpha1.ModelPool,
 	isvc *inferencev1alpha1.InferenceService,
 	dsName string,
 	state *imagePullerState,
-) error {
+) (keep bool, err error) {
+	// A multiNode member runs per-rank Pods and never a Deployment, so there
+	// is no template to read an image and placement from.
+	if isvc.Spec.MultiNode != nil {
+		state.unsupported = append(state.unsupported, isvc.Name)
+		return false, nil
+	}
 	deploy := &appsv1.Deployment{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}, deploy)
+	err = r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}, deploy)
 	switch {
 	case apierrors.IsNotFound(err):
+		metal, err := r.isMetalMember(ctx, isvc)
+		if err != nil {
+			return true, err
+		}
+		if metal {
+			// The metal-agent runs a metal member on its host; the
+			// InferenceService controller renders no Deployment for it.
+			state.unsupported = append(state.unsupported, isvc.Name)
+			return false, nil
+		}
 		state.notRendered = append(state.notRendered, isvc.Name)
-		return nil
+		return true, nil
 	case err != nil:
-		return fmt.Errorf("get Deployment of pool member %q: %w", isvc.Name, err)
+		return true, fmt.Errorf("get Deployment of pool member %q: %w", isvc.Name, err)
 	}
 	// Only a Deployment the member controls carries its runtime image: a
 	// same-named object it refused to take over (DeploymentNameTaken) does not.
 	if !metav1.IsControlledBy(deploy, isvc) {
 		state.notRendered = append(state.notRendered, isvc.Name)
-		return nil
+		return true, nil
 	}
-	want, ok := desiredImagePuller(pool, isvc, deploy, dsName, r.imagePullerImage())
-	if !ok {
+	runtime, ok := runtimeContainer(isvc, deploy.Spec.Template.Spec.Containers)
+	if !ok || runtime.Image == "" {
 		state.notRendered = append(state.notRendered, isvc.Name)
-		return nil
+		return true, nil
 	}
+	// The member's Pod reaches only nodes that advertise the device resources
+	// it requests, but the puller requests none, and a toleration permits a
+	// node without restricting to it. A default GPU member has no node
+	// selector (the device request alone keeps it off CPU nodes), so without
+	// this the puller, and a copy of the image the kubelet cannot collect,
+	// would land on every untainted node.
+	var nodes []string
+	if want := extendedResourceRequests(runtime); len(want) > 0 {
+		nodes, err = r.nodesAdvertising(ctx, want)
+		if err != nil {
+			return true, err
+		}
+		if len(nodes) == 0 {
+			state.noNodes = append(state.noNodes,
+				fmt.Sprintf("%s (no node advertises %s)", isvc.Name, strings.Join(resourceNames(want), ", ")))
+			return false, nil
+		}
+	}
+	want := desiredImagePuller(pool, isvc, deploy.Spec.Template.Spec, runtime, dsName, r.imagePullerImage(), nodes)
 	if err := controllerutil.SetControllerReference(pool, want, r.Scheme); err != nil {
-		return fmt.Errorf("own image puller %q: %w", dsName, err)
+		return true, fmt.Errorf("own image puller %q: %w", dsName, err)
 	}
 
 	existing := &appsv1.DaemonSet{}
@@ -203,18 +248,18 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 		// AlreadyExists is a cache that has not seen this pass's own create
 		// from an earlier pass yet; the create event reconciles again.
 		if err := r.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create image puller %q: %w", dsName, err)
+			return true, fmt.Errorf("create image puller %q: %w", dsName, err)
 		}
 		state.pulling = append(state.pulling, isvc.Name)
-		return nil
+		return true, nil
 	case err != nil:
-		return fmt.Errorf("get image puller %q: %w", dsName, err)
+		return true, fmt.Errorf("get image puller %q: %w", dsName, err)
 	}
 	// A same-named DaemonSet the pool does not control is someone else's:
 	// never overwrite it.
 	if !metav1.IsControlledBy(existing, pool) {
 		state.nameTaken = append(state.nameTaken, isvc.Name)
-		return nil
+		return true, nil
 	}
 	if existing.Annotations[annotationImagePullerHash] != want.Annotations[annotationImagePullerHash] {
 		updated := existing.DeepCopy()
@@ -225,10 +270,10 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 		// A conflict is a stale cached copy; the update event that made it
 		// stale reconciles again.
 		if err := r.Update(ctx, updated); err != nil && !apierrors.IsConflict(err) {
-			return fmt.Errorf("update image puller %q: %w", dsName, err)
+			return true, fmt.Errorf("update image puller %q: %w", dsName, err)
 		}
 		state.pulling = append(state.pulling, isvc.Name)
-		return nil
+		return true, nil
 	}
 
 	st := existing.Status
@@ -240,23 +285,20 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 	case st.UpdatedNumberScheduled < st.DesiredNumberScheduled || st.NumberAvailable < st.DesiredNumberScheduled:
 		state.pulling = append(state.pulling, isvc.Name)
 	}
-	return nil
+	return true, nil
 }
 
-// desiredImagePuller renders a member's image-puller DaemonSet from its
-// Deployment. It returns false when the Deployment has no container to read
-// an image from.
+// desiredImagePuller renders a member's image-puller DaemonSet from the pod
+// template of its Deployment and the runtime container in it. A non-empty
+// nodes pins the puller to those nodes on top of the copied placement.
 func desiredImagePuller(
 	pool *inferencev1alpha1.ModelPool,
 	isvc *inferencev1alpha1.InferenceService,
-	deploy *appsv1.Deployment,
+	tmpl corev1.PodSpec,
+	runtime corev1.Container,
 	name, pullerImage string,
-) (*appsv1.DaemonSet, bool) {
-	tmpl := deploy.Spec.Template.Spec
-	runtime, ok := runtimeContainer(isvc, tmpl.Containers)
-	if !ok || runtime.Image == "" {
-		return nil, false
-	}
+	nodes []string,
+) *appsv1.DaemonSet {
 
 	labels := map[string]string{
 		"app.kubernetes.io/component":  imagePullerComponent,
@@ -271,6 +313,9 @@ func desiredImagePuller(
 	var affinity *corev1.Affinity
 	if tmpl.Affinity != nil && tmpl.Affinity.NodeAffinity != nil {
 		affinity = &corev1.Affinity{NodeAffinity: tmpl.Affinity.NodeAffinity.DeepCopy()}
+	}
+	if len(nodes) > 0 {
+		affinity = pinToNodes(affinity, nodes)
 	}
 	podSpec := corev1.PodSpec{
 		NodeSelector:                  copyMap(tmpl.NodeSelector),
@@ -363,7 +408,137 @@ func desiredImagePuller(
 	}{ds.Spec.Template, ds.Spec.UpdateStrategy, labels})
 	sum := sha256.Sum256(raw)
 	ds.Annotations[annotationImagePullerHash] = hex.EncodeToString(sum[:])
-	return ds, true
+	return ds
+}
+
+// extendedResourceRequests returns the extended resources the container
+// requests (device-plugin resources such as nvidia.com/gpu), with the amount.
+// An extended resource's request and limit are equal when both are set, and
+// a limit alone sets the request.
+func extendedResourceRequests(c corev1.Container) corev1.ResourceList {
+	out := corev1.ResourceList{}
+	for _, list := range []corev1.ResourceList{c.Resources.Requests, c.Resources.Limits} {
+		for name, q := range list {
+			if _, seen := out[name]; seen || q.IsZero() || !isExtendedResourceName(name) {
+				continue
+			}
+			out[name] = q.DeepCopy()
+		}
+	}
+	return out
+}
+
+// isExtendedResourceName mirrors the API server's definition
+// (IsExtendedResourceName in k8s.io/kubernetes/pkg/apis/core/helper, which is
+// not importable): a domain-prefixed name outside kubernetes.io that is not a
+// quota "requests." name. cpu, memory, ephemeral-storage and hugepages-* are
+// native, so they never narrow the puller.
+func isExtendedResourceName(name corev1.ResourceName) bool {
+	s := string(name)
+	if !strings.Contains(s, "/") || strings.Contains(s, corev1.ResourceDefaultNamespacePrefix) {
+		return false
+	}
+	return !strings.HasPrefix(s, corev1.DefaultResourceRequestsPrefix)
+}
+
+func resourceNames(list corev1.ResourceList) []string {
+	names := make([]string, 0, len(list))
+	for name := range list {
+		names = append(names, string(name))
+	}
+	sort.Strings(names)
+	return names
+}
+
+// nodesAdvertising lists, sorted, the nodes whose allocatable covers every
+// resource in want. It is the device-fit half of what the scheduler checks for
+// the member's Pod; the DaemonSet controller still does the selector, affinity
+// and taint half from the copied placement.
+func (r *ModelPoolReconciler) nodesAdvertising(ctx context.Context, want corev1.ResourceList) ([]string, error) {
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	var names []string
+	for i := range nodes.Items {
+		if nodeAdvertises(&nodes.Items[i], want) {
+			names = append(names, nodes.Items[i].Name)
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func nodeAdvertises(node *corev1.Node, want corev1.ResourceList) bool {
+	for name, q := range want {
+		have, ok := node.Status.Allocatable[name]
+		if !ok || have.Cmp(q) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// pinToNodes narrows the required node affinity to the given nodes. Terms are
+// ORed, so the pin is ANDed into each one, the way applyArchNodeAffinity
+// narrows a member. The API server accepts a metadata.name field requirement
+// with exactly one value, so a term cannot carry "In [a, b]": each term is
+// repeated once per node, pinned to that node, which is how the DaemonSet
+// controller pins its own Pods. An empty term matches no node, and pinning it
+// would make it match these, so it is kept as it is.
+func pinToNodes(affinity *corev1.Affinity, nodes []string) *corev1.Affinity {
+	out := affinity.DeepCopy()
+	if out == nil {
+		out = &corev1.Affinity{}
+	}
+	if out.NodeAffinity == nil {
+		out.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	if out.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		out.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{}
+	}
+	selector := out.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	base := selector.NodeSelectorTerms
+	if len(base) == 0 {
+		// No terms means every node qualifies: the pin alone is the narrowing.
+		base = []corev1.NodeSelectorTerm{{}}
+	}
+	terms := make([]corev1.NodeSelectorTerm, 0, len(base)*len(nodes))
+	for _, term := range base {
+		if len(selector.NodeSelectorTerms) > 0 && len(term.MatchExpressions) == 0 && len(term.MatchFields) == 0 {
+			terms = append(terms, term)
+			continue
+		}
+		for _, node := range nodes {
+			pinned := *term.DeepCopy()
+			pinned.MatchFields = append(pinned.MatchFields, corev1.NodeSelectorRequirement{
+				Key:      metav1.ObjectNameField,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{node},
+			})
+			terms = append(terms, pinned)
+		}
+	}
+	selector.NodeSelectorTerms = terms
+	return out
+}
+
+// isMetalMember reports whether the member's Model runs on the metal-agent.
+// A Model that does not exist yet is not metal: the member waits like any
+// other unrendered one.
+func (r *ModelPoolReconciler) isMetalMember(ctx context.Context, isvc *inferencev1alpha1.InferenceService) (bool, error) {
+	if isvc.Spec.ModelRef == "" {
+		return false, nil
+	}
+	model := &inferencev1alpha1.Model{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Spec.ModelRef}, model)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("get Model of pool member %q: %w", isvc.Name, err)
+	}
+	return isMetalModel(model), nil
 }
 
 // runtimeContainer finds the serving container in a member's pod template by
@@ -412,6 +587,7 @@ func (s imagePullerState) condition() *metav1.Condition {
 	}
 	parts := []part{
 		{"DaemonSetNameTaken", "image puller name held by another DaemonSet", s.nameTaken},
+		{"MemberTypeUnsupported", "not covered by keepImagesPulled (metal and multiNode members run no Deployment)", s.unsupported},
 		{"NoSchedulableNode", "no node to pull on", s.noNodes},
 		{"MemberNotRendered", "no member Deployment to read the image from yet", s.notRendered},
 		{"Pulling", "pulling", s.pulling},
@@ -434,7 +610,7 @@ func (s imagePullerState) condition() *metav1.Condition {
 			Type:    inferencev1alpha1.ConditionModelPoolImagesPulled,
 			Status:  metav1.ConditionTrue,
 			Reason:  "Pulled",
-			Message: "Every member image is pulled on every node its Pod can schedule to",
+			Message: "Every member image is pulled on every node its puller targets",
 		}
 	}
 	return &metav1.Condition{
@@ -493,4 +669,36 @@ func (r *ModelPoolReconciler) findModelPoolsForDeployment(ctx context.Context, o
 		}
 	}
 	return requests
+}
+
+// findModelPoolsForNode maps a Node to every pool that keeps member images
+// pulled: any of them may have a puller pinned to the nodes advertising a
+// device resource.
+func (r *ModelPoolReconciler) findModelPoolsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
+	pools := &inferencev1alpha1.ModelPoolList{}
+	if err := r.List(ctx, pools); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range pools.Items {
+		if pools.Items[i].Spec.KeepImagesPulled {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pools.Items[i])})
+		}
+	}
+	return requests
+}
+
+// nodeAllocatableChanged passes a Node's create and delete, and an update only
+// when its allocatable changed: the rest of a Node's status churns on every
+// kubelet heartbeat, and only allocatable decides where a puller is pinned.
+var nodeAllocatableChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldNode, okOld := e.ObjectOld.(*corev1.Node)
+		newNode, okNew := e.ObjectNew.(*corev1.Node)
+		if !okOld || !okNew {
+			return true
+		}
+		return !apiequality.Semantic.DeepEqual(oldNode.Status.Allocatable, newNode.Status.Allocatable)
+	},
+	GenericFunc: func(event.GenericEvent) bool { return false },
 }

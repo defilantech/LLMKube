@@ -47,6 +47,9 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 	const poolName = "repro-2648"
 	memberA, memberB := poolName+"-flash", poolName+"-sglang"
 	imageA, imageB := "ghcr.io/ggml-org/llama.cpp:server-cuda", "lmsysorg/sglang:v0.5.0"
+	// A mixed cluster: one node advertises the GPU the members request, one is
+	// an untainted CPU node a puller must stay off.
+	gpuNode, cpuNode := poolName+"-gpu-node", poolName+"-cpu-node"
 
 	reconcileWith := func(serverVersion string) {
 		r := &ModelPoolReconciler{
@@ -141,6 +144,49 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		}
 		Expect(k8sClient.Status().Update(ctx, ds)).To(Succeed())
 	}
+	// setAllocatable stands in for the kubelet and device plugin.
+	setAllocatable := func(name string, allocatable corev1.ResourceList) {
+		node := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, node)).To(Succeed())
+		node.Status.Allocatable = allocatable
+		node.Status.Capacity = allocatable
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+	}
+	cpuAllocatable := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("16"),
+		corev1.ResourceMemory: resource.MustParse("64Gi"),
+	}
+	gpuAllocatable := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("16"),
+		corev1.ResourceMemory: resource.MustParse("64Gi"),
+		"nvidia.com/gpu":      resource.MustParse("1"),
+	}
+	// pinnedNodes returns the nodes the member's puller may run on, read from
+	// its required node affinity. Terms are ORed, so a term without a node
+	// pin would let the puller onto any node: every term must carry exactly
+	// one.
+	pinnedNodes := func(member string) []string {
+		ds, err := puller(member)
+		Expect(err).NotTo(HaveOccurred())
+		aff := ds.Spec.Template.Spec.Affinity
+		Expect(aff).NotTo(BeNil())
+		Expect(aff.NodeAffinity).NotTo(BeNil())
+		Expect(aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution).NotTo(BeNil())
+		terms := aff.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		Expect(terms).NotTo(BeEmpty())
+		names := make([]string, 0, len(terms))
+		for _, term := range terms {
+			var pins []string
+			for _, f := range term.MatchFields {
+				if f.Key == metav1.ObjectNameField && f.Operator == corev1.NodeSelectorOpIn {
+					pins = append(pins, f.Values...)
+				}
+			}
+			Expect(pins).To(HaveLen(1), "term %+v is not pinned to one node", term)
+			names = append(names, pins...)
+		}
+		return names
+	}
 	createPool := func(keep bool, members ...string) {
 		p := &inferencev1alpha1.ModelPool{
 			ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default"},
@@ -158,7 +204,19 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		Expect(k8sClient.Create(ctx, p)).To(Succeed())
 	}
 
+	BeforeEach(func() {
+		for _, n := range []string{gpuNode, cpuNode} {
+			Expect(k8sClient.Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n}})).To(Succeed())
+		}
+		setAllocatable(gpuNode, gpuAllocatable)
+		setAllocatable(cpuNode, cpuAllocatable)
+	})
+
 	AfterEach(func() {
+		for _, n := range []string{gpuNode, cpuNode} {
+			_ = k8sClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n}})
+		}
+		_ = k8sClient.Delete(ctx, &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: poolName + "-model", Namespace: "default"}})
 		// envtest runs no garbage collector, so owned objects go by hand.
 		dsList := &appsv1.DaemonSetList{}
 		Expect(k8sClient.List(ctx, dsList, client.InNamespace("default"))).To(Succeed())
@@ -189,6 +247,7 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		Expect(metav1.IsControlledBy(ds, pool())).To(BeTrue(), "the pool owns its pullers, so deleting it removes them")
 		spec := ds.Spec.Template.Spec
 		Expect(spec.NodeSelector).To(Equal(map[string]string{"llmkube.dev/gpu-node": "pro2000"}))
+		Expect(pinnedNodes(memberB)).To(ConsistOf(gpuNode), "the GPU request narrows the puller on top of the copied selector")
 		Expect(spec.Tolerations).To(ContainElement(HaveField("Key", "nvidia.com/gpu")))
 		Expect(spec.ImagePullSecrets).To(Equal([]corev1.LocalObjectReference{{Name: "registry-creds"}}))
 		Expect(spec.Containers).To(HaveLen(1))
@@ -293,9 +352,11 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		Expect(cond.Reason).To(Equal("DaemonSetNameTaken"))
 	})
 
-	// The puller only saves a future swap its pull: a cluster that refuses
-	// DaemonSets (a policy engine, an outdated ClusterRole) must not stop the
-	// pool from managing its slot.
+	// The puller only saves a future swap its pull: a refused DaemonSet create
+	// (a policy engine denying it, say) must not stop the pool from managing
+	// its slot. A ClusterRole without daemonsets list/watch is not covered:
+	// the DaemonSet informer behind Owns never syncs, and the ModelPool
+	// controller does not start at all.
 	It("keeps managing the slot when a puller cannot be created", func() {
 		renderMember(memberA, imageA)
 		Expect(k8sClient.Create(ctx, &inferencev1alpha1.ModelPool{
@@ -352,5 +413,98 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		_, err := puller(memberA)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		Expect(imagesPulled().Reason).To(Equal("MemberNotRendered"))
+	})
+
+	// A default GPU member, as the InferenceService controller renders it,
+	// has the GPU toleration and limit but no node selector: only its GPU
+	// request keeps it off CPU nodes. The puller requests no GPU, so it must
+	// be pinned to the nodes that advertise one.
+	It("pins a default GPU member's puller to the nodes that advertise the GPU", func() {
+		model := &inferencev1alpha1.Model{
+			ObjectMeta: metav1.ObjectMeta{Name: poolName + "-model", Namespace: "default"},
+			Spec: inferencev1alpha1.ModelSpec{
+				Source: "https://example.com/model.gguf",
+				Format: "gguf",
+				Hardware: &inferencev1alpha1.HardwareSpec{
+					Accelerator: "cuda",
+					GPU:         &inferencev1alpha1.GPUSpec{Count: 1, Vendor: "nvidia"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, model)).To(Succeed())
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: memberA, Namespace: "default"},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				ModelRef: model.Name,
+				Replicas: ptr.To(int32(0)),
+				Runtime:  "llamacpp",
+			},
+		}
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		builder := &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+		deploy := builder.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 0, "", "")
+		// The shape the bug needs, read from the real builder.
+		Expect(deploy.Spec.Template.Spec.NodeSelector).To(BeEmpty())
+		runtime, ok := runtimeContainer(isvc, deploy.Spec.Template.Spec.Containers)
+		Expect(ok).To(BeTrue())
+		Expect(runtime.Resources.Limits).To(HaveKey(corev1.ResourceName("nvidia.com/gpu")))
+		Expect(controllerutil.SetControllerReference(isvc, deploy, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, deploy)).To(Succeed())
+		createPool(true, memberA)
+
+		reconcileOnce()
+
+		nodes := pinnedNodes(memberA)
+		Expect(nodes).To(ContainElement(gpuNode))
+		Expect(nodes).NotTo(ContainElement(cpuNode), "the puller must stay off nodes the member cannot schedule to")
+
+		// A Node event reaches the pool, and a node that starts advertising
+		// a GPU later is added to the pin.
+		reqs := (&ModelPoolReconciler{Client: k8sClient}).findModelPoolsForNode(ctx, &corev1.Node{})
+		Expect(reqs).To(ContainElement(reconcile.Request{NamespacedName: types.NamespacedName{Name: poolName, Namespace: "default"}}))
+		setAllocatable(cpuNode, gpuAllocatable)
+		reconcileOnce()
+		Expect(pinnedNodes(memberA)).To(ContainElements(gpuNode, cpuNode))
+	})
+
+	It("deletes the puller and says why when no node advertises the member's device", func() {
+		renderMember(memberA, imageA)
+		createPool(true, memberA)
+		reconcileOnce()
+		_, err := puller(memberA)
+		Expect(err).NotTo(HaveOccurred())
+
+		setAllocatable(gpuNode, cpuAllocatable)
+		reconcileOnce()
+		_, err = puller(memberA)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "a puller with no device node would land on every untainted node")
+		cond := imagesPulled()
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal("NoSchedulableNode"))
+		Expect(cond.Message).To(ContainSubstring("no node advertises nvidia.com/gpu"))
+	})
+
+	It("names a metal member as unsupported rather than waiting on it", func() {
+		Expect(k8sClient.Create(ctx, &inferencev1alpha1.Model{
+			ObjectMeta: metav1.ObjectMeta{Name: poolName + "-model", Namespace: "default"},
+			Spec: inferencev1alpha1.ModelSpec{
+				Source:   "https://example.com/model.gguf",
+				Format:   "gguf",
+				Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "metal"},
+			},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: memberA, Namespace: "default"},
+			Spec:       inferencev1alpha1.InferenceServiceSpec{ModelRef: poolName + "-model", Replicas: ptr.To(int32(0))},
+		})).To(Succeed())
+		createPool(true, memberA)
+		reconcileOnce()
+		_, err := puller(memberA)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		cond := imagesPulled()
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal("MemberTypeUnsupported"))
+		Expect(cond.Message).To(ContainSubstring(memberA))
+		Expect(cond.Message).NotTo(ContainSubstring("yet"))
 	})
 })

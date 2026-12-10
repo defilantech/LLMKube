@@ -129,6 +129,7 @@ type ModelPoolReconciler struct {
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=models,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -1309,6 +1310,14 @@ func (r *ModelPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&appsv1.Deployment{},
 			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsForDeployment),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		// A puller is pinned to the nodes that advertise its member's device
+		// resource, so a GPU node that joins, leaves, or changes what it
+		// advertises re-pins it. Node status heartbeats are filtered out.
+		Watches(
+			&corev1.Node{},
+			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsForNode),
+			builder.WithPredicates(nodeAllocatableChanged),
 		).
 		Named("modelpool").
 		Complete(r)

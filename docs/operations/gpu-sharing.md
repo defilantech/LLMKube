@@ -768,12 +768,31 @@ run only a `pause` container, so the kubelet pulls the image and keeps it
 referenced. Nothing from the member image ever runs, so an image without a
 shell works.
 
-- **Where it pulls:** on every node the member's Pod could schedule to. The
-  image, pull policy, image pull secrets, node selector, node affinity and
-  tolerations are read from the member's own Deployment, which the
-  InferenceService controller keeps at zero replicas while the member is
-  stopped. The GPU request, priority class, scheduler and runtime class are
-  not copied: the puller never competes for the slot it is warming.
+- **Where it pulls:** the image, pull policy, image pull secrets, node
+  selector, node affinity and tolerations are read from the member's own
+  Deployment, which the InferenceService controller keeps at zero replicas
+  while the member is stopped. The GPU request, priority class, scheduler and
+  runtime class are not copied: the puller never competes for the slot it is
+  warming. Because the puller requests no GPU, the copied placement alone
+  would also match nodes the member can never use (a default GPU member has a
+  GPU toleration but no node selector, and a toleration permits a tainted node
+  without keeping the Pod off untainted ones). So when the member's runtime
+  container requests an extended resource such as `nvidia.com/gpu`, the
+  puller is also pinned to the nodes whose `status.allocatable` has at least
+  the requested amount of it. A puller therefore runs on a node that matches
+  the member's node selector, node affinity and tolerations **and**
+  advertises the member's device resource. The operator watches Nodes, so a
+  GPU node that joins later gets a puller and one that leaves loses it. If no
+  node advertises the resource, the operator runs no puller for that member
+  and reports `NoSchedulableNode`.
+- **DRA members:** a member that gets its GPU through a DRA ResourceClaim
+  (the Model's `spec.hardware.gpu.resourceClaims`) requests no extended
+  resource, so its puller only follows the copied node selector, node
+  affinity and tolerations. Without an explicit node constraint that can be
+  every untainted node, and each of those nodes keeps the image. Give such a
+  member a `spec.nodeSelector` on its InferenceService (for example
+  `kubernetes.io/hostname: <gpu-node>`) to keep the puller on the nodes that
+  hold the devices.
 - **Image changes:** when the member's Deployment changes image, its puller
   rolls out surge-first, so the new image is pulled before the old Pod (and
   its hold on the old image) goes away.
@@ -781,17 +800,34 @@ shell works.
   Pod. No GPU.
 - **Status:** the pool's `ImagesPulled` condition is `True` once every puller
   Pod is available, and otherwise `False` with a reason naming the members:
-  `Pulling`, `NoSchedulableNode` (no node matches the member's placement),
-  `MemberNotRendered` (the member has no Deployment yet, for example a
-  multi-node member), `DaemonSetNameTaken` (a DaemonSet the pool does not own
-  already has the name; the pool never overwrites it),
+  `Pulling`, `NoSchedulableNode` (no node matches the member's placement, or
+  none advertises its device resource), `MemberNotRendered` (the member has
+  no Deployment yet), `MemberTypeUnsupported` (a metal or multi-node member:
+  neither runs a Deployment, so `keepImagesPulled` does not cover it, and the
+  operator runs no puller for it), `DaemonSetNameTaken` (a DaemonSet the pool
+  does not own already has the name; the pool never overwrites it),
   `ImageVolumeUnsupported`, or `ReconcileFailed` (the API server refused a
   puller write, for example a policy that denies DaemonSets; retried every
   30 seconds). A puller problem never holds up a swap: the pool manages its
   slot exactly as it would with the option off.
+- **A puller that stays `Pulling`:** the condition only counts available
+  puller Pods, so a Pod that cannot start keeps it at `Pulling`. Look at the
+  Pods of the member's puller:
+  `kubectl get pods -n <namespace> -l inference.llmkube.dev/image-puller=<pool>-pull-<member>`.
+  `ImagePullBackOff` or `ErrImagePull` is the member image (or its pull
+  secret) failing on that node; a Pod stuck in `ContainerCreating` whose
+  events mention the image volume is usually a node runtime too old to serve
+  image volumes.
 - **Requirements:** Kubernetes 1.36 or later (ImageVolume GA) with containerd
   2.1.0+ or CRI-O 1.31+ on the nodes. Below 1.36 the operator creates no
   puller and reports `ImageVolumeUnsupported`.
+- **Upgrading:** the ModelPool controller now watches DaemonSets, so the
+  operator needs `get`, `list`, `watch`, `create`, `update`, `patch` and
+  `delete` on `apps/daemonsets`, whether or not any pool sets
+  `keepImagesPulled`. The Helm chart and `config/rbac` grant it; if you
+  maintain the operator's ClusterRole (or, with `watchNamespaces`, its Roles)
+  yourself, add the rule before upgrading. Without `list` and `watch` the
+  ModelPool controller does not start.
 - **Air-gapped clusters:** the `pause` image defaults to
   `registry.k8s.io/pause:3.10`. Point it at a mirror with the controller flag
   `--modelpool-image-puller-image`, or the chart value
