@@ -376,12 +376,20 @@ func (a *MetalAgent) recheckServingCharge(
 ) {
 	a.mu.RLock()
 	current := a.processes[key] == p
+	pendingAdoption := p.Adopted && !p.AdmissionReestimated
 	charge := p.servingCharge
 	admitted := p.AdmittedBytes
 	a.mu.RUnlock()
 	if !current {
 		// The engine was replaced or stopped; the next pass or reconcile
 		// rechecks whichever process serves the key now.
+		return
+	}
+	if pendingAdoption {
+		// An adopted engine whose charge has not been re-estimated yet is
+		// reestimateAdoptedCharge's job: fitting the pre-restart bytes here
+		// could clear a valid report on stale numbers. The next pass retries
+		// the re-estimate.
 		return
 	}
 	if charge == nil && admitted == 0 {
@@ -397,16 +405,18 @@ func (a *MetalAgent) recheckServingCharge(
 		// resolved budget persist into the next check instead of starting from
 		// zero every pass. A concurrent pass may have published one between
 		// this pass's read and the store below; its record wins, carrying the
-		// state both passes share. A process replaced meanwhile keeps its own
-		// record; this pass still fits the snapshot it was given.
+		// state both passes share. A process replaced meanwhile is caught by
+		// the re-validation below, before any I/O.
 		a.mu.Lock()
 		charge = derived
-		if a.processes[key] == p {
-			if published := p.servingCharge; published != nil {
-				charge = published
-			} else {
-				p.servingCharge = derived
-			}
+		if a.processes[key] != p {
+			a.mu.Unlock()
+			return
+		}
+		if published := p.servingCharge; published != nil {
+			charge = published
+		} else {
+			p.servingCharge = derived
 		}
 		a.mu.Unlock()
 	}
@@ -428,9 +438,17 @@ func (a *MetalAgent) recheckServingCharge(
 		return
 	}
 	if published := p.servingCharge; published != nil && published != charge {
-		// A concurrent pass published or replaced the record while this pass
-		// read the Model; its state wins and this pass fits it with the budget
-		// it resolved.
+		if published.estimate.TotalBytes != charge.estimate.TotalBytes {
+			// A concurrent pass re-estimated the charge while this pass read
+			// the Model: the budget resolved here belongs to the old estimate,
+			// and installing it on the new record would pair a Fits computed
+			// for the wrong bytes. The pass that published owns the next
+			// check (#2597).
+			a.mu.Unlock()
+			return
+		}
+		// Same estimate: the published record's state wins and this pass fits
+		// it with the budget it resolved.
 		charge = published
 	}
 	if budget != nil {
@@ -601,9 +619,19 @@ func (a *MetalAgent) reportServingChargeOverBudget(
 	}
 	fresh.Status.SchedulingStatus = EventReasonInsufficientMemory
 	fresh.Status.SchedulingMessage = msg
-	if a.publishRefusal(ctx, fresh, prev, servingChargeReportPrefix) {
+	// The Warning Event follows only when the status write stuck: a failed
+	// write leaves the retry to report again, and the single Event goes out
+	// once with the status that lands (#2597).
+	emitted, statusOK := a.publishRefusal(ctx, fresh, prev, servingChargeReportPrefix)
+	if emitted && statusOK {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: fresh.Namespace, Name: fresh.Name},
 			corev1.EventTypeWarning, EventReasonInsufficientMemory, "%s", msg)
+	}
+	if !statusOK {
+		// The status did not stick: drop the record the failed attempt noted,
+		// so the retry reports the episode again and its Event is not swallowed
+		// by the dedup of an attempt that emitted nothing.
+		a.refusals.forget(namespaced.String())
 	}
 }
 

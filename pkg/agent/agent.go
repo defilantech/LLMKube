@@ -2627,7 +2627,7 @@ func (a *MetalAgent) refuseInsufficientMemory(
 	prev := statusBeforeRefusal(isvc)
 	isvc.Status.SchedulingStatus = EventReasonInsufficientMemory
 	isvc.Status.SchedulingMessage = msg
-	if a.publishRefusal(ctx, isvc, prev) {
+	if emitted, _ := a.publishRefusal(ctx, isvc, prev); emitted {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: isvc.Namespace, Name: isvc.Name},
 			corev1.EventTypeWarning, EventReasonInsufficientMemory, "Refusing to start: %s", msg)
 	}
@@ -2737,7 +2737,7 @@ func (a *MetalAgent) failMemoryCheck(
 	prev := statusBeforeRefusal(isvc)
 	isvc.Status.SchedulingStatus = EventReasonMemoryCheckFailed
 	isvc.Status.SchedulingMessage = reason
-	if a.publishRefusal(ctx, isvc, prev) {
+	if emitted, _ := a.publishRefusal(ctx, isvc, prev); emitted {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: isvc.Namespace, Name: isvc.Name},
 			corev1.EventTypeWarning, EventReasonMemoryCheckFailed,
 			"Memory admission check could not be completed and failed closed: %s", reason,

@@ -23,11 +23,14 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -830,5 +833,129 @@ func TestServingBudget_RefitStopsForAReplacedEngine(t *testing.T) {
 	}
 	if events := drainEvents(rec); len(events) != 0 {
 		t.Errorf("events = %q, want none for a replaced engine", events)
+	}
+}
+
+// TestServingBudget_StatusConflictReportsOnceWithTheStatus pins the Event
+// gating on a failed status write: a 409 on the report's status update emits
+// no Event for the attempt that did not stick, and the retry writes the status
+// and emits the episode's single Event once, with the status that lands.
+func TestServingBudget_StatusConflictReportsOnceWithTheStatus(t *testing.T) {
+	model := sizedModel("8.0 GiB")
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "12Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec := newServingBudgetAgent(t, model, phi)
+
+	if err := a.ensureProcess(context.Background(), phi); err != nil {
+		t.Fatalf("the first reconcile refused a fitting engine: %v", err)
+	}
+	setModelBudget(t, a, "8Gi")
+
+	// The first status write of the report loses a 409 to a concurrent write;
+	// every later write succeeds.
+	conflicts := 1
+	base, ok := a.config.K8sClient.(client.WithWatch)
+	if !ok {
+		t.Fatalf("fake client is not a client.WithWatch: %T", a.config.K8sClient)
+	}
+	a.config.K8sClient = interceptor.NewClient(base, interceptor.Funcs{
+		SubResourceUpdate: func(
+			ctx context.Context, c client.Client, subResourceName string, obj client.Object,
+			opts ...client.SubResourceUpdateOption,
+		) error {
+			if conflicts > 0 && subResourceName == "status" {
+				if isvc, ok := obj.(*inferencev1alpha1.InferenceService); ok &&
+					isvc.Status.SchedulingStatus == EventReasonInsufficientMemory {
+					conflicts--
+					return apierrors.NewConflict(
+						schema.GroupResource{Group: "inference.llmkube.dev", Resource: "inferenceservices"},
+						isvc.Name, errors.New("a concurrent write won"),
+					)
+				}
+			}
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+	})
+
+	// The first pass reports: the status write conflicts, so no Event goes out
+	// for the attempt that did not stick.
+	a.refitServingBudgets(context.Background())
+	if status, _ := schedulingStatus(t, a, "phi"); status != "" {
+		t.Errorf("SchedulingStatus = %q after a conflicting write, want the status unwritten", status)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("events = %q, want no Event while the status write failed", events)
+	}
+
+	// The retry writes the status and emits the episode's single Event once.
+	a.refitServingBudgets(context.Background())
+	status, msg := schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("the retry did not write the report: %q / %q", status, msg)
+	}
+	if !strings.Contains(msg, "8.0 GB") {
+		t.Errorf("SchedulingMessage %q does not quote the 8.0 GB budget", msg)
+	}
+	events := drainEvents(rec)
+	if len(events) != 1 ||
+		!strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+EventReasonInsufficientMemory) {
+		t.Fatalf("events = %q, want exactly one Warning %s with the status that landed",
+			events, EventReasonInsufficientMemory)
+	}
+	if p := a.processes["default/phi"]; p == nil || p.PID != 4242 || !p.Healthy {
+		t.Errorf("process = %+v, want the engine still serving", p)
+	}
+}
+
+// TestServingBudget_PendingAdoptionIsLeftToTheReestimate pins the gate for an
+// adopted engine whose charge has not been re-estimated: a direct recheck
+// leaves it to reestimateAdoptedCharge instead of clearing a pre-restart
+// report on the stale pre-restart bytes, and the next refit pass runs the
+// re-estimate, which reports the re-estimated charge's own miss.
+func TestServingBudget_PendingAdoptionIsLeftToTheReestimate(t *testing.T) {
+	model := sizedModel("33.0 GiB") // re-estimates to 40.1 GB, over a 24Gi budget
+	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryBudget: "24Gi"}
+	phi := cumulativeISVC("phi")
+	a, rec, _ := adoptAdmissionAgent(t, model, phi)
+	adoptEngineRecord(t, a, phi) // Adopted, not re-estimated, recorded 3.3 GB
+
+	// A pre-restart report stands on the service.
+	standing := refreshedISVC(t, a)
+	standing.Status.SchedulingStatus = EventReasonInsufficientMemory
+	standing.Status.SchedulingMessage = "engine is serving over its memory budget: a previous agent's report"
+	if err := a.config.K8sClient.Status().Update(context.Background(), standing); err != nil {
+		t.Fatal(err)
+	}
+
+	// A direct recheck on the pending engine must not touch the report: the
+	// stale recorded charge would clear it on numbers the re-estimate has not
+	// produced yet.
+	p := a.processes["default/phi"]
+	a.recheckServingCharge(context.Background(), refreshedISVC(t, a), "default/phi", p)
+	if status, msg := schedulingStatus(t, a, "phi"); status != EventReasonInsufficientMemory ||
+		!strings.Contains(msg, "previous agent's report") {
+		t.Errorf("the pending engine's recheck touched the report: %q / %q", status, msg)
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("events = %q, want none from a pending engine's recheck", events)
+	}
+
+	// The next refit pass runs the re-estimate through the mirror, which keeps
+	// the report standing with the re-estimated numbers and no second Event.
+	a.refitServingBudgets(context.Background())
+	status, msg := schedulingStatus(t, a, "phi")
+	if status != EventReasonInsufficientMemory {
+		t.Fatalf("the re-estimate did not keep the report: %q / %q", status, msg)
+	}
+	for _, want := range []string{"40.1 GB required", "24.0 GB"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("SchedulingMessage %q does not mention %q", msg, want)
+		}
+	}
+	if events := drainEvents(rec); len(events) != 0 {
+		t.Errorf("events = %q, want no Event for the rewrite onto a standing report", events)
+	}
+	if p := a.processes["default/phi"]; p == nil || !p.AdmissionReestimated || p.PID != 4242 {
+		t.Errorf("process = %+v, want the adopted engine re-estimated and still serving", p)
 	}
 }

@@ -88,7 +88,7 @@ func (a *MetalAgent) refuseStart(
 	prev := statusBeforeRefusal(isvc)
 	isvc.Status.SchedulingStatus = reason
 	isvc.Status.SchedulingMessage = message
-	if a.publishRefusal(ctx, isvc, prev) {
+	if emitted, _ := a.publishRefusal(ctx, isvc, prev); emitted {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: isvc.Namespace, Name: isvc.Name},
 			corev1.EventTypeWarning, reason, "%s", message)
 	}

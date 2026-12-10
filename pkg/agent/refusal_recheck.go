@@ -132,19 +132,23 @@ func statusBeforeRefusal(isvc *inferencev1alpha1.InferenceService) refusalStatus
 // publishRefusal finishes a refusal whose reason and message the caller has
 // just set on isvc's status (each refusal site assigns its own reason
 // constant, which refusal_reasons_scan_test checks). It writes the status
-// unless it already read that way (prev), schedules the re-check, and
-// reports whether the Warning Event is due: only when the refusal differs
-// from the last one recorded for the service, so a re-check that refuses
-// again for the same reason adds no Event. An optional dedupKey replaces the
-// message in that decision, for a standing report whose numbers move between
+// unless it already read that way (prev), schedules the re-check, and reports
+// whether the Warning Event is due: only when the refusal differs from the
+// last one recorded for the service, so a re-check that refuses again for the
+// same reason adds no Event. The second return reports whether the status
+// reflects the refusal: the write succeeded, or was not needed because the
+// object already read that way. An optional dedupKey replaces the message in
+// the differs decision, for a standing report whose numbers move between
 // checks (#2597).
 func (a *MetalAgent) publishRefusal(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, prev refusalStatus, dedupKeys ...string,
-) (emitEvent bool) {
+) (emitEvent bool, statusOK bool) {
 	reason, message := isvc.Status.SchedulingStatus, isvc.Status.SchedulingMessage
+	statusOK = true
 	if prev.reason != reason || prev.message != message {
 		if err := a.config.K8sClient.Status().Update(ctx, isvc); err != nil {
 			a.logger.Warnw("failed to update InferenceService status", "error", err)
+			statusOK = false
 		}
 	}
 	key := types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}.String()
@@ -154,5 +158,5 @@ func (a *MetalAgent) publishRefusal(
 	}
 	changed, wait := a.refusals.note(key, reason, message, dedupKey, isvc.Generation)
 	a.requeueAt(key, a.clock().Add(wait))
-	return changed
+	return changed, statusOK
 }
