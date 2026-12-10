@@ -339,10 +339,10 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 		}
 
 		// Fast path: our member's unit already owns the slot and no swap is
-		// unwinding it. Coalesce onto it: same-model demand is always served on the warm
-		// member and never triggers a swap. A cross-model request cannot preempt
-		// the resident while it is busy; the flip happens only once the resident
-		// is fully idle (the swap branch below).
+		// unwinding it. Coalesce onto it: same-model demand is always served on
+		// the warm member and never triggers a swap. A cross-model request
+		// cannot preempt the resident while it is busy; the flip happens only
+		// once the resident is fully idle (the swap branch below).
 		if !pr.swapping && pr.resident == unit {
 			pr.inflight[member]++
 			prommetrics.ModelPoolCoalescedTotal.WithLabelValues(a.router, pr.pool, member).Inc()
@@ -352,13 +352,13 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 
 		// Start a swap to our member's unit when none is running and the
 		// incumbent is idle (drain-before-swap; a busy incumbent is never
-		// preempted). The swap itself runs in the background under baseCtx; this
-		// caller just waits for it. An incumbent with requests still registered for it is
-		// not idle either: right after a swap makes it resident, the requests
-		// that waited for that swap are woken together with everyone else's,
-		// and until they take the lock they show no in-flight work. Swapping
-		// it out then would load the requested member and throw it away before
-		// it served anything (#2533).
+		// preempted). The swap itself runs in the background under baseCtx;
+		// this caller just waits for it. An incumbent with requests still
+		// registered for it is not idle either: right after a swap makes it
+		// resident, the requests that waited for that swap are woken together
+		// with everyone else's, and until they take the lock they show no
+		// in-flight work. Swapping it out then would load the requested member
+		// and throw it away before it served anything (#2533).
 		if !pr.swapping && pr.resident != unit {
 			incumbent := pr.resident
 			if incumbent == "" || (pr.unitInflight(incumbent) == 0 && pr.unitWaiting(incumbent) == 0) {
@@ -405,9 +405,9 @@ func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode st
 // startSwap launches a background goroutine that drains the incumbent unit and
 // loads every member of the target unit under the Activator's baseCtx, then
 // publishes the result. Caller holds mu; startSwap sets the swapping flag and
-// returns immediately so the caller can wait on the change channel. Running the swap off the caller goroutine is what
-// lets a caller give up (budget exceeded / disconnect) without aborting the
-// in-progress model load.
+// returns immediately so the caller can wait on the change channel. Running the
+// swap off the caller goroutine is what lets a caller give up (budget exceeded /
+// disconnect) without aborting the in-progress model load.
 //
 // budget bounds the whole swap (activate + wait-ready) and is its only exit, so
 // a target that never becomes Ready is abandoned at the deadline and the
@@ -423,13 +423,15 @@ func (a *Activator) startSwap(pr *poolRuntime, incumbent, target string, holdSta
 	// not have read it yet, and its generation keeps this swap's callers from
 	// taking it as their own.
 	pr.notify()
+	// Resolved under mu: the goroutine runs without it, and a unit's members
+	// are pool state once groups can map several members to one unit.
+	targets := pr.unitMembers(target)
 
 	go func() {
 		defer cancel()
 		swapStart := time.Now()
 		// Activate every member before waiting on any, so a unit's members load
 		// side by side rather than one after another.
-		targets := pr.unitMembers(target)
 		var err error
 		for _, m := range targets {
 			if err = a.ctrl.Activate(swapCtx, pr.namespace, m); err != nil {
@@ -613,9 +615,16 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, memb
 	}
 	// No trusted resident: adopt the first unit whose members the controller
 	// all reports Ready (for example spec.default warmed after a fallback) so a
-	// request for it coalesces instead of needlessly swapping.
+	// request for it coalesces instead of needlessly swapping. Each unit is
+	// checked once, however many of its members appear in members: the reads
+	// go to the proxy's uncached client.
+	seen := make(map[string]bool, len(members))
 	for _, m := range members {
 		unit := pr.unitOf(m)
+		if seen[unit] {
+			continue
+		}
+		seen[unit] = true
 		ready, err := a.unitReady(ctx, pr, unit)
 		if err != nil {
 			return err
