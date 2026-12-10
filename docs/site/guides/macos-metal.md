@@ -1092,9 +1092,10 @@ Local Network access did not carry over to the new binary. See
 
 **InferenceService in `InsufficientMemory`**
 Read `status.schedulingMessage` first. When it starts with
-`adopted engine is serving over its memory budget:`, the engine is running and
-nothing was stopped: it was adopted from a previous agent process and its
-re-estimated charge does not fit the budget. When the message says the budget is
+`engine is serving over its memory budget:`, the engine is running and
+nothing was stopped: its charge does not fit the budget its Model sets today,
+whether this agent spawned the engine or adopted it from a previous agent
+process. When the message says the budget is
 already committed to other models, the limit it names is the host's memory
 budget, which a Model budget cannot raise unless the agent runs with
 `--allow-model-memory-budget-override`, so free memory instead: stop another
