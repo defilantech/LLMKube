@@ -336,14 +336,16 @@ func goSingleFilePlan(model *inferencev1alpha1.Model, cacheDir, destPath string,
 // from the same StagingPlan, base and digest map as stagingDownloadConfig, so
 // each file's URL and auth are the ones the shell's MODEL_DOWNLOADS line names.
 //
-// A multi-file plan only branches on S3, so a mixed set (one carrying its own
-// per-file sources) is never S3, exactly as stagingDownloadConfig passes
-// isS3=false for it.
+// S3 branching covers both shapes: a single-source set (no explicit sources)
+// takes the shell's bucket-and-prefix join, and a mixed set — one file
+// carrying its own URL, or a spec.fileDestinations rename onto an S3 base —
+// hands every file its own s3:// URL, exactly as the shell manifest does.
 func goMultiFilePlan(model *inferencev1alpha1.Model, staging *StagingPlan, base, cacheDir string, useCache, prefetchStager bool, hfEndpoint, caCertConfigMap string) modelfetch.Plan {
 	digests := make(map[string]inferencev1alpha1.SHA256Digest, len(model.Spec.FileSHA256))
 	for entry, digest := range model.Spec.FileSHA256 {
-		name, _ := fileEntryPath(entry)
-		digests[name] = digest
+		// Keyed by destination, as the shell digest map is: a renamed file's
+		// digest rides the destination the plan names (#2654).
+		digests[stagedNameFor(model, entry)] = digest
 	}
 	plan := modelfetch.Plan{
 		Mode:           modelfetch.ModeStage,
@@ -371,15 +373,23 @@ func goMultiFilePlan(model *inferencev1alpha1.Model, staging *StagingPlan, base,
 	// A mixed set takes the shell's per-file path, which hands every file a URL
 	// and strips the scheme at fetch time. A set whose files all come from the
 	// base takes the shell's single-source path, which joins bucket and prefix
-	// as "${S3_PREFIX}/$rel".
+	// as "${S3_PREFIX}/$rel". A spec.fileDestinations rename is mixed: its
+	// source path is no longer the destination the base would serve.
 	mixed := len(staging.Sources) > 0
 	plan.Files = make([]modelfetch.FileSpec, 0, len(staging.Files))
 	for _, name := range staging.Files {
 		spec := modelfetch.FileSpec{Path: name, Auth: modelfetch.AuthPlain}
 		source := staging.Sources[name]
-		effective := source
-		if effective == "" {
-			effective = strings.TrimRight(base, "/") + "/" + name
+		// fetchURL resolves a renamed entry's source path against base, so the
+		// plan names the same URL the shell manifest would.
+		effective := staging.fetchURL(name, base)
+		// The URL the downloader fetches: an absolute source as-is, a
+		// repo-relative rename joined against base, and "" when the base
+		// serves the file — the single-source path joins it at fetch time,
+		// as the shell's loop does.
+		urlOut := source
+		if source != "" && !strings.Contains(source, "://") {
+			urlOut = effective
 		}
 		switch {
 		case isS3Source(effective):
@@ -407,9 +417,9 @@ func goMultiFilePlan(model *inferencev1alpha1.Model, staging *StagingPlan, base,
 			}
 		case isHFAuthSourceForEndpoint(effective, hfEndpoint):
 			spec.Auth = modelfetch.AuthHF
-			spec.URL = source
+			spec.URL = urlOut
 		default:
-			spec.URL = source
+			spec.URL = urlOut
 		}
 		spec.SHA256 = strings.ToLower(string(digests[name]))
 		plan.Files = append(plan.Files, spec)

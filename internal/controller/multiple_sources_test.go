@@ -124,7 +124,7 @@ func TestMultipleSourcesRejectInvalidPaths(t *testing.T) {
 		{"file:///tmp/model.bin"},
 		{"s3://bucket/"},
 	} {
-		if _, err := ResolveFileSet(files, "", nil); err == nil {
+		if _, err := ResolveFileSet(files, "", nil, nil); err == nil {
 			t.Errorf("accepted %v", files)
 		}
 	}
@@ -186,7 +186,7 @@ func TestMultipleSourcesAdmissionAndReconcile(t *testing.T) {
 func TestMultipleSourcesPrefetchAndGlob(t *testing.T) {
 	const external = "https://huggingface.co/other/repo/resolve/main/encoders/encoder.bin"
 	m := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Generation: 2}, Spec: inferencev1alpha1.ModelSpec{Source: "hf://org/repo", Files: []string{"weights.bin", "*.json", external}}}
-	plan, err := ResolveFileSet(m.Spec.Files, "", []string{"weights.bin", "config.json"})
+	plan, err := ResolveFileSet(m.Spec.Files, "", []string{"weights.bin", "config.json"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

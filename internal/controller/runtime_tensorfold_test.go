@@ -395,7 +395,7 @@ func TestTensorFoldSampleFileSetsResolve(t *testing.T) {
 			continue
 		}
 		seen++
-		plan, err := ResolveFileSet(m.Spec.Files, m.Spec.Mmproj, listings[m.Spec.Source])
+		plan, err := ResolveFileSet(m.Spec.Files, m.Spec.Mmproj, listings[m.Spec.Source], m.Spec.FileDestinations)
 		if err != nil {
 			t.Errorf("Model %s: %v", m.Name, err)
 			continue

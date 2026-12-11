@@ -38,6 +38,25 @@ that sets `mmproj` without listing the primary model file in `files` goes to
 `spec.mmproj` must be a concrete path: no glob characters (`*`, `?`, `[`),
 no leading `/`, and no `..`.
 
+Some repositories keep the shards in a subdirectory and the projector at the
+repository root. A runtime that scans one directory then never finds the
+projector. `spec.fileDestinations` stages the projector beside the shards:
+
+```yaml
+spec:
+  source: hf://unsloth/Qwen4-35B-A3B-GGUF
+  files:
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+    - UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+    - mmproj-BF16.gguf
+  mmproj: mmproj-BF16.gguf
+  fileDestinations:
+    mmproj-BF16.gguf: UD-IQ4_XS/mmproj-BF16.gguf
+```
+
+The projector stages at `UD-IQ4_XS/mmproj-BF16.gguf`, and the operator passes
+that path to `--mmproj`. The model cache guide has the full rules.
+
 ## Example: Gemma 3 4B with vision
 
 This uses the public, ungated

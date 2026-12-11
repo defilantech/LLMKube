@@ -205,6 +205,67 @@ func TestRunListRepoFiles(t *testing.T) {
 	})
 }
 
+// TestRunListRepoFiles_FileDestinations pins the listing pod's handling of
+// spec.fileDestinations (#2654): the flag renames staged files, but the
+// result still reports the repo paths the controller sizes against, and bad
+// destinations fail the pod instead of silently listing without them.
+func TestRunListRepoFiles_FileDestinations(t *testing.T) {
+	srv, _ := glmHub(t, nil, nil)
+	treeURL := srv.URL + "/api/models/nvidia/GLM-5.3-Flash-NVFP4/tree/main?recursive=true"
+
+	t.Run("a renamed file is still reported under its repo path", func(t *testing.T) {
+		out, err := runListRepoFiles(t, "--url="+treeURL,
+			glmFilesArg("config.json", "model-00001-of-00033.safetensors"),
+			`--file-destinations={"config.json":"meta/config.json"}`)
+		if err != nil {
+			t.Fatalf("list-repo-files: %v\n%s", err, out)
+		}
+		res, err := decodeRepoListingResult(out)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if res.FileSetError != "" {
+			t.Fatalf("FileSetError = %q, want none", res.FileSetError)
+		}
+		got := map[string]int64{}
+		for _, f := range res.Files {
+			got[f.Path] = f.Size
+		}
+		if got["config.json"] != 16770 {
+			t.Errorf("config.json = %d, want the listed size under its repo path", got["config.json"])
+		}
+		if _, ok := got["meta/config.json"]; ok {
+			t.Errorf("the result carries the destination %q, want the repo path", "meta/config.json")
+		}
+		if len(got) != 2 {
+			t.Errorf("%d files returned, want the 2 the file set stages: %v", len(got), got)
+		}
+	})
+
+	t.Run("a destination key that names no file is a file-set error", func(t *testing.T) {
+		out, err := runListRepoFiles(t, "--url="+treeURL,
+			glmFilesArg("config.json"),
+			`--file-destinations={"nope.gguf":"x/nope.gguf"}`)
+		if err != nil {
+			t.Fatalf("list-repo-files: %v\n%s", err, out)
+		}
+		res, err := decodeRepoListingResult(out)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !strings.Contains(res.FileSetError, `spec.fileDestinations key "nope.gguf" does not name a spec.files entry`) || len(res.Files) != 0 {
+			t.Errorf("result = %+v, want the orphan-key error, no files", res)
+		}
+	})
+
+	t.Run("malformed --file-destinations fails the pod", func(t *testing.T) {
+		out, err := runListRepoFiles(t, "--url="+treeURL, glmFilesArg("config.json"), "--file-destinations=not-json")
+		if err == nil || !strings.Contains(out, "decoding --file-destinations") {
+			t.Errorf("err = %v, result = %q; want the decode failure", err, out)
+		}
+	})
+}
+
 func encodeRaw(t *testing.T, payload []byte) string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -329,6 +390,33 @@ func TestBuildFileListingJob_Container(t *testing.T) {
 	if c.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
 		t.Errorf("terminationMessagePolicy = %q", c.TerminationMessagePolicy)
 	}
+}
+
+func TestBuildFileListingJob_DestinationsFlag(t *testing.T) {
+	t.Run("hands spec.fileDestinations to the pod as JSON", func(t *testing.T) {
+		model := listingModel()
+		model.Spec.Files = []string{"config.json", "model-00001-of-00033.safetensors"}
+		model.Spec.FileDestinations = map[string]inferencev1alpha1.CacheDestPath{
+			"config.json": "meta/config.json",
+		}
+		r := newMultiFileGateReconciler(t, model)
+		r.FileListingImage = testListingImage
+		job, err := r.buildFileListingJob(model, testTreeURL, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(job.Spec.Template.Spec.Containers[0].Args, " ")
+		if !strings.Contains(args, `--file-destinations={"config.json":"meta/config.json"}`) {
+			t.Errorf("args = %q, want the destinations as a JSON object", args)
+		}
+	})
+
+	t.Run("omits the flag without destinations", func(t *testing.T) {
+		_, _, job := fileListingJobFixture(t, true)
+		if args := strings.Join(job.Spec.Template.Spec.Containers[0].Args, " "); strings.Contains(args, "--file-destinations") {
+			t.Errorf("args = %q, want no --file-destinations for a Model without them", args)
+		}
+	})
 }
 
 func TestBuildFileListingJob_Restricted(t *testing.T) {

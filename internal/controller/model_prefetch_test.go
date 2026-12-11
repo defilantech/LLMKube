@@ -1940,6 +1940,97 @@ var _ = Describe("Model Prefetch", func() {
 			m.Spec.PrefetchTolerations = []corev1.Toleration{{Key: "x", Operator: corev1.TolerationOpExists}}
 			Expect(prefetchFingerprint(m, nil)).To(Equal(prefetchFingerprint(m, nil)))
 		})
+
+		It("changes when a rename moves a file, and not when nothing moved", func() {
+			m := newPrefetchModel("fp-dest")
+			seedPrefetchCacheKey(m)
+			plain := &StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf"},
+				Mmproj: "mmproj.gguf", MmprojDest: "mmproj.gguf",
+			}
+			base := prefetchFingerprint(m, plain)
+			// A rename moves the staged file without touching its source
+			// spelling: the fingerprint has to notice, or a completed
+			// prefetch would stand for a layout the Model no longer stages.
+			renamed := &StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf"},
+				Sources: map[string]string{"model.gguf": "weights/model.gguf"},
+				Mmproj:  "mmproj.gguf", MmprojDest: "mmproj.gguf",
+			}
+			Expect(prefetchFingerprint(m, renamed)).NotTo(Equal(base))
+			// Giving the rename up returns to the plain fingerprint.
+			Expect(prefetchFingerprint(m, plain)).To(Equal(base))
+		})
+
+		It("leaves a plan without renames on its pre-destinations fingerprint", func() {
+			// A URL entry whose destination equals the name the URL
+			// derives is not a rename: no destination line may appear
+			// and an upgraded operator must not re-run the prefetch.
+			mixed := &StagingPlan{
+				Primary: "model.gguf",
+				Files:   []string{"model.gguf", "enc.safetensors"},
+				Sources: map[string]string{"enc.safetensors": "https://huggingface.co/other/repo/resolve/main/enc.safetensors"},
+			}
+			Expect(planHasRenames(mixed)).To(BeFalse())
+			Expect(planHasRenames(&StagingPlan{Primary: "a", Files: []string{"a"}})).To(BeFalse())
+			Expect(planHasRenames(&StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf"},
+				Sources: map[string]string{"model.gguf": "weights/model.gguf"},
+			})).To(BeTrue())
+			Expect(planHasRenames(&StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf", "mmproj.gguf"},
+				Mmproj: "mmproj.gguf", MmprojDest: "vision/mmproj.gguf",
+			})).To(BeTrue())
+		})
+
+		It("changes when a destination renames a URL entry to a non-derived name", func() {
+			// The URL entry's staged name normally follows from the URL,
+			// but a destination can move it elsewhere: the fingerprint
+			// has to notice, or a completed prefetch stands for a layout
+			// the Model no longer stages.
+			m := newPrefetchModel("fp-url-dest")
+			seedPrefetchCacheKey(m)
+			const url = "https://huggingface.co/other/repo/resolve/main/vision/enc.safetensors"
+			derived := &StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf", "vision/enc.safetensors"},
+				Sources: map[string]string{"vision/enc.safetensors": url},
+			}
+			renamed := &StagingPlan{
+				Primary: "model.gguf", Files: []string{"model.gguf", "flat.safetensors"},
+				Sources: map[string]string{"flat.safetensors": url},
+			}
+			Expect(prefetchFingerprint(m, derived)).NotTo(Equal(prefetchFingerprint(m, renamed)))
+			Expect(prefetchFingerprint(m, derived)).To(Equal(prefetchFingerprint(m, derived)))
+		})
+	})
+
+	Describe("prefetchJobModel", func() {
+		It("carries renames so the Job's storage builder re-resolves the same plan", func() {
+			m := newPrefetchModel("fp-job")
+			m.Spec.Mmproj = "mmproj-BF16.gguf"
+			plan := &StagingPlan{
+				Primary: "UD-IQ4_XS/model-00001.gguf",
+				Files:   []string{"UD-IQ4_XS/model-00001.gguf", "UD-IQ4_XS/mmproj-BF16.gguf"},
+				Sources: map[string]string{"UD-IQ4_XS/mmproj-BF16.gguf": "mmproj-BF16.gguf"},
+				Mmproj:  "mmproj-BF16.gguf", MmprojDest: "UD-IQ4_XS/mmproj-BF16.gguf",
+			}
+			jobModel := prefetchJobModel(m, plan)
+			Expect(jobModel.Spec.Files).To(Equal(plan.entries()))
+			reresolved, err := ResolveFileSet(jobModel.Spec.Files, jobModel.Spec.Mmproj, nil, jobModel.Spec.FileDestinations)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reresolved.Primary).To(Equal(plan.Primary))
+			Expect(reresolved.Files).To(Equal(plan.Files))
+			Expect(reresolved.Sources).To(Equal(plan.Sources))
+			Expect(reresolved.Mmproj).To(Equal(plan.Mmproj))
+			Expect(reresolved.MmprojDest).To(Equal(plan.MmprojDest))
+		})
+
+		It("leaves the spec untouched without a plan", func() {
+			m := newPrefetchModel("fp-job-nil")
+			jobModel := prefetchJobModel(m, nil)
+			Expect(jobModel.Spec.Files).To(BeEmpty())
+			Expect(jobModel.Spec.FileDestinations).To(BeEmpty())
+		})
 	})
 
 	Describe("InferenceService watch", func() {

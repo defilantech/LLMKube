@@ -125,6 +125,43 @@ spec:
                   admitted value fits the downloader's 64-bit arithmetic.
                 pattern: ^([1-9][0-9]{0,14}|[1-9][0-9]{0,5}(Ki|Mi|Gi|Ti|k|M|G|T))$
                 type: string
+              fileDestinations:
+                additionalProperties:
+                  description: |-
+                    CacheDestPath is a cache-relative destination for a staged Model file:
+                    a relative path inside the model's cache directory whose every
+                    "/"-separated segment is non-empty, does not begin with ".", and
+                    contains no whitespace, at most 512 characters. Refusing segments that
+                    begin with "." (".a/b", "sub/.hidden") is deliberate: cache-inspection
+                    tooling enumerates with ls -1, which hides dotfiles, so a dotfile
+                    destination would be invisible to cache maintenance.
+                    validateDestinationPath re-checks the same per-segment rules
+                    fail-closed at resolution time.
+                  maxLength: 512
+                  pattern: ^[^./\s][^/\s]*(/[^./\s][^/\s]*)*$
+                  type: string
+                description: |-
+                  FileDestinations is an optional per-file destination map for multi-file
+                  staging, keyed by file entry (the exact path or URL in spec.files, or
+                  spec.mmproj) and valued by the cache-relative path the file stages to
+                  inside the model's cache directory. A file with no entry keeps the path
+                  it derives from today. Destinations let one runtime that expects a
+                  single model directory stage a multi-file set under the names it looks
+                  for, instead of the repository's own layout (#2654). It requires
+                  spec.files and concrete file paths: a glob cannot be keyed to an unknown
+                  expanded name, and a pre-staged oci:// artifact carries its own layout,
+                  so both are rejected at admission. Every key must name a spec.files
+                  entry or spec.mmproj, and every value is a CacheDestPath: relative, no
+                  "..", no leading or trailing "/". Collisions — two entries staging to
+                  one path, or a destination equal to another file's derived path —
+                  cannot be spelled in CEL, so resolution re-checks them and fails the
+                  Model rather than staging a wrong layout. spec.fileSha256 keys remain
+                  source paths, so a pinned file keeps its digest when renamed. Any
+                  tooling that computes a Model's staged file set for cache maintenance
+                  must resolve it through these destinations too, or it will see renamed
+                  files as unreferenced.
+                maxProperties: 256
+                type: object
               fileSha256:
                 additionalProperties:
                   description: SHA256Digest is a hex-encoded SHA256 digest (64 characters,
@@ -1936,6 +1973,31 @@ spec:
             - message: fileSha256 keys must not contain whitespace
               rule: '!has(self.fileSha256) || self.fileSha256.size() == 0 || self.fileSha256.all(k,
                 !k.matches(''[[:space:]]''))'
+            - message: 'fileDestinations requires spec.files: it names where each
+                staged artifact lands in the model''s cache directory'
+              rule: '!has(self.fileDestinations) || self.fileDestinations.size() ==
+                0 || (has(self.files) && self.files.size() > 0)'
+            - message: 'fileDestinations cannot name destinations for a pre-staged
+                oci:// artifact: the artifact carries its own fixed layout'
+              rule: '!(has(self.fileDestinations) && self.fileDestinations.size()
+                > 0 && (has(self.source) && self.source.startsWith(''oci://'')))'
+            - message: 'fileDestinations needs concrete file paths: a glob cannot
+                be keyed to an unknown expanded name'
+              rule: '!has(self.fileDestinations) || self.fileDestinations.size() ==
+                0 || !has(self.files) || self.files.all(f, f.matches(''^(https?|s3)://'')
+                || (!f.contains(''*'') && !f.contains(''?'') && !f.contains(''['')))'
+            - message: every fileDestinations key must name a spec.files entry or
+                spec.mmproj
+              rule: '!has(self.fileDestinations) || self.fileDestinations.size() ==
+                0 || self.fileDestinations.all(k, (has(self.files) && self.files.exists(f,
+                f == k)) || (has(self.mmproj) && self.mmproj == k))'
+            - message: fileDestinations keys must not contain whitespace
+              rule: '!has(self.fileDestinations) || self.fileDestinations.size() ==
+                0 || self.fileDestinations.all(k, !k.matches(''[[:space:]]''))'
+            - message: 'prefetchOCI cannot be combined with fileDestinations: the
+                published artifact layout is not stageable yet'
+              rule: '!has(self.prefetchOCI) || !has(self.fileDestinations) || self.fileDestinations.size()
+                == 0'
             - message: 'downloadMaxInFlightSize caps what the downloadConcurrency
                 workers hold at once: it requires downloadConcurrency above 1'
               rule: '!has(self.downloadMaxInFlightSize) || (has(self.downloadConcurrency)
@@ -2314,8 +2376,9 @@ spec:
                 type: string
               stagedFiles:
                 description: |-
-                  StagedFiles lists the repo-relative paths staged in the model cache.
-                  Populated when spec.files or spec.mmproj are set.
+                  StagedFiles lists the cache-relative paths staged in the model cache,
+                  which spec.fileDestinations renames. Populated when spec.files or
+                  spec.mmproj are set.
                 items:
                   type: string
                 type: array

@@ -207,7 +207,7 @@ func (b *LlamaCppBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, mo
 func resolveStagedCompanions(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, modelPath, draftPath string) (draftPathOut, mmprojPath string) {
 	draftPathOut = draftPath
 	if model == nil || modelPath == "" {
-		return
+		return draftPathOut, mmprojPath
 	}
 
 	baseDir := ""
@@ -222,18 +222,27 @@ func resolveStagedCompanions(isvc *inferencev1alpha1.InferenceService, model *in
 		}
 	}
 	if baseDir == "" {
-		return
+		return draftPathOut, mmprojPath
 	}
 
 	if model.Spec.Mmproj != "" {
-		mmprojPath = stagedCachePath(baseDir, model.Spec.Mmproj)
+		// The mmproj stages under its spec.fileDestinations destination when
+		// one is declared (#2654); plan.MmprojDest carries it.
+		mmprojDest := plan.MmprojDest
+		if mmprojDest == "" {
+			mmprojDest = model.Spec.Mmproj
+		}
+		mmprojPath = stagedCachePath(baseDir, mmprojDest)
 	}
 	if draftPathOut == "" {
 		if sd := isvc.Spec.SpeculativeDecoding; sd != nil && sd.DraftModel != "" {
-			draftPathOut = stagedCachePath(baseDir, sd.DraftModel)
+			// The drafter names a spec.files entry, so a destination
+			// rename follows it (#2654): stagedNameFor resolves the
+			// declared destination, else the path the entry derives.
+			draftPathOut = stagedCachePath(baseDir, stagedNameFor(model, sd.DraftModel))
 		}
 	}
-	return
+	return draftPathOut, mmprojPath
 }
 
 func (b *LlamaCppBackend) BuildProbes(port int32) (startup, liveness, readiness *corev1.Probe) {

@@ -412,6 +412,20 @@ func prefetchFingerprint(model *inferencev1alpha1.Model, plan *StagingPlan) stri
 		for _, f := range plan.entries() {
 			_, _ = fmt.Fprintf(h, "%s\n", f)
 		}
+		// The destinations too, but only when a rename actually moved a file
+		// away from the source spelling the entries above list: a rename
+		// changes the staged set without touching the sources, and a
+		// fingerprint that ignored it would let a completed prefetch stand
+		// for a layout it no longer stages. A Model without renames — and a
+		// mixed set whose explicit sources are URLs, whose staged basenames
+		// the entries already determine — keeps the fingerprint it had
+		// before spec.fileDestinations existed, so upgrading the operator
+		// does not re-run every completed prefetch.
+		if planHasRenames(plan) {
+			for _, f := range plan.Files {
+				_, _ = fmt.Fprintf(h, "dest=%s\n", f)
+			}
+		}
 	}
 	keys := make([]string, 0, len(model.Spec.FileSHA256))
 	for k := range model.Spec.FileSHA256 {
@@ -436,7 +450,7 @@ func (r *ModelReconciler) prefetchStagingPlan(ctx context.Context, model *infere
 		return nil, nil, nil
 	}
 	if files, err := stagedFileEntries(model); err == nil {
-		plan, planErr = ResolveFileSet(files, model.Spec.Mmproj, nil)
+		plan, planErr = ResolveFileSet(files, model.Spec.Mmproj, nil, model.Spec.FileDestinations)
 		return plan, nil, planErr
 	}
 	repoFiles, err := r.repoFileListing(ctx, model)
@@ -447,21 +461,52 @@ func (r *ModelReconciler) prefetchStagingPlan(ctx context.Context, model *infere
 	if err != nil {
 		return nil, err, nil
 	}
-	plan, planErr = ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, hfFilePaths(repoFiles))
+	plan, planErr = ResolveFileSet(model.Spec.Files, model.Spec.Mmproj, hfFilePaths(repoFiles), model.Spec.FileDestinations)
 	return plan, nil, planErr
 }
 
 // prefetchJobModel returns the Model the Job is built from: a copy whose
 // spec.files is the expanded plan, so the storage builder stages concrete
 // paths without consulting status.stagedFiles (which the serving pods trust
-// only once the Model is Ready for its generation).
+// only once the Model is Ready for its generation). The plan's renames ride
+// along as spec.fileDestinations, keyed by the resolved entries, so the Job's
+// storage builder re-resolves the same destinations the plan describes.
 func prefetchJobModel(model *inferencev1alpha1.Model, plan *StagingPlan) *inferencev1alpha1.Model {
 	jobModel := model.DeepCopy()
 	seedPrefetchCacheKey(jobModel)
 	if plan != nil {
 		jobModel.Spec.Files = plan.entries()
+		if dests := reverseDestinations(plan); len(dests) > 0 {
+			jobModel.Spec.FileDestinations = dests
+		}
 	}
 	return jobModel
+}
+
+// reverseDestinations inverts the plan's destination→source mapping back into
+// spec.fileDestinations form (source entry → destination), for the entries
+// that carry an explicit source. The result keys every renamed source by the
+// exact spelling plan.entries() produced, so re-resolving those entries with
+// it reproduces the plan's layout.
+func reverseDestinations(plan *StagingPlan) map[string]inferencev1alpha1.CacheDestPath {
+	var dests map[string]inferencev1alpha1.CacheDestPath
+	for _, name := range plan.Files {
+		source, ok := plan.Sources[name]
+		if !ok || source == name {
+			continue
+		}
+		if dests == nil {
+			dests = make(map[string]inferencev1alpha1.CacheDestPath, len(plan.Sources))
+		}
+		dests[source] = inferencev1alpha1.CacheDestPath(name)
+	}
+	if plan.Mmproj != "" && plan.MmprojDest != "" && plan.MmprojDest != plan.Mmproj {
+		if dests == nil {
+			dests = make(map[string]inferencev1alpha1.CacheDestPath)
+		}
+		dests[plan.Mmproj] = inferencev1alpha1.CacheDestPath(plan.MmprojDest)
+	}
+	return dests
 }
 
 // ensurePrefetchStatus returns the entry for claim, appending a Pending one.
