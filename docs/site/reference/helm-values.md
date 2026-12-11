@@ -81,6 +81,8 @@ Controller manager configuration
 | `controllerManager.routerProxy.tag` | `""` | Image tag. Empty defaults to the chart appVersion, which matches the tag the release pipeline publishes for this chart version. |
 | `controllerManager.routerProxy.digest` | `""` | Image digest (sha256:...) - takes precedence over tag when set. |
 | `controllerManager.routerProxy.defaultLiteLLMURL` | `""` | Cluster-wide default URL for ModelRouter External backends whose provider=litellm and url is unspecified. Lets platform teams centralize the LiteLLM proxy endpoint so application teams can declare `external: {provider: litellm, model: ...}` without repeating the LiteLLM Service URL on every ModelRouter. Empty means application teams must include url explicitly. Example (in-cluster LiteLLM at the standard port): defaultLiteLLMURL: "`http://litellm.litellm.svc.cluster.local:4000`" |
+| `controllerManager.modelPool` |  | ModelPool settings. |
+| `controllerManager.modelPool.imagePullerImage` | `""` | Image the spec.keepImagesPulled DaemonSets run beside the member image they mount (#2648). It only has to stay running. Empty keeps the controller's default, registry.k8s.io/pause:3.10; set a mirror for an air-gapped cluster. |
 
 ## serviceAccount
 

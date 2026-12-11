@@ -1,0 +1,21 @@
+suite: modelpool image puller image
+templates:
+  - deployment.yaml
+
+tests:
+  # Unset, the flag is omitted so the controller's compiled-in default
+  # (registry.k8s.io/pause:3.10) applies (#2648).
+  - it: should omit the flag by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --modelpool-image-puller-image=
+          any: true
+
+  - it: should pass a mirrored image to the controller
+    set:
+      controllerManager.modelPool.imagePullerImage: mirror.example.com/pause:3.10
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --modelpool-image-puller-image=mirror.example.com/pause:3.10

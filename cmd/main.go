@@ -188,6 +188,7 @@ func main() {
 	var driRenderGID int64
 	var emitScrapeAnnotations bool
 	var routerProxyImage string
+	var modelPoolImagePullerImage string
 	var defaultLiteLLMURL string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -312,6 +313,10 @@ func main() {
 		"Default container image for ModelRouter-managed router-proxy pods. "+
 			"Empty falls back to the controller's compiled-in default. "+
 			"Per-ModelRouter spec.proxy.image overrides this.")
+	flag.StringVar(&modelPoolImagePullerImage, "modelpool-image-puller-image", controller.DefaultImagePullerImage,
+		"Container image the ModelPool spec.keepImagesPulled DaemonSets run beside the "+
+			"member image they mount. It only has to stay running; override it for a "+
+			"registry mirror in an air-gapped cluster.")
 	flag.StringVar(&defaultLiteLLMURL, "default-litellm-url", "",
 		"Cluster-wide default URL for External backends with provider=litellm "+
 			"that omit url. Lets operators centralize the LiteLLM proxy "+
@@ -859,6 +864,10 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		Scheme:    mgr.GetScheme(),
 		Recorder:  mgr.GetEventRecorder("modelpool-controller"),
+		// keepImagesPulled mounts member images as image volumes, so it shares
+		// the oci:// source's ImageVolume floor (#2648).
+		ServerVersion:    serverVersion,
+		ImagePullerImage: modelPoolImagePullerImage,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ModelPool")
 		os.Exit(1)

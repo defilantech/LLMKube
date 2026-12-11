@@ -196,6 +196,20 @@ every namespace, in a Role per watched namespace otherwise.
   - pods/eviction
   verbs:
   - create
+# ModelPool spec.keepImagesPulled runs one image-puller DaemonSet per member
+# (#2648).
+- apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - apps
   resources:
