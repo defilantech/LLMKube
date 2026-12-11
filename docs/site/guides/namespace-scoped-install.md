@@ -34,7 +34,7 @@ one and does not create the namespace.
 | Controller flag | none | `--watch-namespaces=<list>` |
 | Admission webhooks | every namespace | the listed namespaces (`namespaceSelector`) |
 
-The chart passes the same list to the controller's `--watch-namespaces` flag
+The chart passes the same list to the controller's `--watch-namespaces` flag,
 to the RBAC templates and to the webhooks' `namespaceSelector`, so the cache, the
 grants and admission cannot disagree.
 
