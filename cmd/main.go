@@ -373,6 +373,17 @@ func main() {
 			"Model shares its cache directory, and while the cleanup Job of a claim has not finished. When the "+
 			"time is up the Model is released and a Warning event names the directories left behind. "+
 			"0 means the default, 10m.")
+	var orphanCacheGracePeriod time.Duration
+	flag.DurationVar(&orphanCacheGracePeriod, "orphan-cache-grace-period", 0,
+		"Turns on the orphan cache sweep (#2169) and sets its grace period: a cache entry that no Model "+
+			"has referenced for this long is removed from the operator's cache claims (the shared claim of a "+
+			"namespace and the per-service claims). An entry a Model references again starts over, and one a "+
+			"pod or an unfinished Job still uses is kept. The time an entry was first seen unreferenced is "+
+			"kept on the claim, so a restart does not start the period over, and the first look at a claim "+
+			"after a start removes nothing. The sweep runs every quarter of the period, at least every hour "+
+			"and at most every minute. A claim an InferenceService or a Model brings with "+
+			"spec.modelCache.claimName is never swept. "+
+			"0, the default, turns the sweep off.")
 	var enablePyrraSLO bool
 	flag.BoolVar(&enablePyrraSLO, "enable-pyrra-slo", false,
 		"Enable rendering Pyrra ServiceLevelObjective resources for InferenceServices with spec.slo. "+
@@ -807,6 +818,63 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Model")
 		os.Exit(1)
 	}
+
+	// The orphan cache sweep (#2169), off unless a grace period is set.
+	if orphanCacheGracePeriod < 0 {
+		setupLog.Error(nil, "--orphan-cache-grace-period must not be negative", "value", orphanCacheGracePeriod.String())
+		os.Exit(1)
+	}
+	if orphanCacheGracePeriod > 0 {
+		sweeper := &controller.OrphanSweeper{
+			Client:             mgr.GetClient(),
+			APIReader:          mgr.GetAPIReader(),
+			Recorder:           mgr.GetEventRecorder("orphan-cache-sweep"),
+			Log:                ctrl.Log.WithName("orphan-cache-sweep"),
+			GracePeriod:        orphanCacheGracePeriod,
+			InitContainerImage: initContainerImage,
+			InitContainerUser:  initContainerUser,
+			DefaultFSGroup:     defaultFSGroup,
+			// The Model controller's locks: a prefetch and the removal of
+			// an orphaned entry never start from the same view, and the
+			// controller's copy of a local source is not removed under a
+			// reconcile that uses it.
+			StagerStart:   modelReconciler.StagerStartLocker(),
+			LocalCopyLock: modelReconciler.LocalCopyLock,
+		}
+		// With a model cache path this pod may mount a cache claim there,
+		// which holds the controller's copies of local sources. The sweep
+		// reads which claim from this pod, so it has to know the pod: its
+		// own namespace, which is not the leader election's when that is
+		// set to another one, and its name.
+		sweepable := true
+		if modelCachePath != "" {
+			ns := watchcanary.ResolveNamespace("", "")
+			// POD_NAME where the Deployment sets it; a pod's hostname is its
+			// name unless the pod sets another.
+			host, err := os.Getenv("POD_NAME"), error(nil)
+			if host == "" {
+				host, err = os.Hostname()
+			}
+			if ns == "" || err != nil || host == "" {
+				if err == nil {
+					err = fmt.Errorf("no POD_NAMESPACE, no service account namespace or no hostname")
+				}
+				setupLog.Error(err, "the orphan cache sweep is not started: the controller's own pod is not known, "+
+					"so the claim it mounts at --model-cache-path cannot be told from the others",
+					"namespace", ns, "hostname", host)
+				sweepable = false
+			}
+			sweeper.ControllerPod = types.NamespacedName{Namespace: ns, Name: host}
+			sweeper.ControllerCachePath = modelCachePath
+		}
+		if sweepable {
+			if err := mgr.Add(sweeper); err != nil {
+				setupLog.Error(err, "unable to add the orphan cache sweep")
+				os.Exit(1)
+			}
+		}
+	}
+
 	isvcReconciler := &controller.InferenceServiceReconciler{
 		Client:                mgr.GetClient(),
 		Scheme:                mgr.GetScheme(),

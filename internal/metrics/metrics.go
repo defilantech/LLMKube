@@ -553,6 +553,18 @@ var (
 		[]string{labelRouter, "pool", "member", "reason"},
 	)
 
+	// ModelCacheOrphanReclaimedBytesTotal counts the bytes the orphan cache
+	// sweep (--orphan-cache-grace-period, #2169) removed from a cache claim:
+	// the size of each cache entry no Model referenced, measured right before
+	// its removal.
+	ModelCacheOrphanReclaimedBytesTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "llmkube_model_cache_orphan_reclaimed_bytes_total",
+			Help: "Total bytes of orphaned model cache entries (referenced by no Model) the orphan cache sweep removed, by cache claim.",
+		},
+		[]string{labelNamespace, "claim"},
+	)
+
 	// ModelPoolReclaimsTotal counts slot reclaims: the controller returned the
 	// shared slot to spec.default after the resident non-default member went
 	// idle for the pool's reclaimAfter under the "reclaim" swap policy, or
@@ -714,6 +726,7 @@ var ControllerCollectors = []prometheus.Collector{
 	ReconcileDuration,
 	ModelPoolResident,
 	ModelPoolReclaimsTotal,
+	ModelCacheOrphanReclaimedBytesTotal,
 	MultiNodeGuardSuspendsTotal,
 	WatchCanaryLastObservedTimestamp,
 	WatchCanaryUp,

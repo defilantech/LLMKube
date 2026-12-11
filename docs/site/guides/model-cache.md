@@ -1103,6 +1103,154 @@ a Model on `Retain`.
 
 `config/samples/model_reclaim_policy.yaml` is a complete example.
 
+### Removing orphaned entries on a schedule (the orphan cache sweep)
+
+`reclaimPolicy: Delete` covers a Model that is deleted from now on. It does
+not cover what is already on a claim: the directory of a Model that was
+deleted with `Retain`, the one an earlier `spec.source` of a Model left
+behind, a download whose Model went away before it finished. `llmkube cache
+clear --orphaned` removes those when someone runs it. The orphan cache sweep
+is the same rule, run by the controller, with a grace period.
+
+It is off by default. A grace period turns it on:
+
+```yaml
+controllerManager:
+  orphanCacheGracePeriod: 168h
+```
+
+This sets the operator flag `--orphan-cache-grace-period`. The value is a Go
+duration, so a week is `168h`; there is no unit for days. A cache entry is
+orphaned when no Model in the claim's namespace resolves to its key, which is
+what `cache clear --orphaned` goes by. For every cache claim the operator
+manages (the shared `llmkube-model-cache` of a namespace and the
+`<isvc>-model-cache` claims of `perService` mode) the sweep:
+
+1. lists the entries of the claim that are named like a cache key (sixteen
+   hex digits) from a short Job in the claim's namespace that mounts the
+   claim read-only. Anything else at the top of the claim is not looked at;
+2. records on the claim when each orphaned entry was first seen, in the
+   annotation `inference.llmkube.dev/orphan-cache-first-seen`, and when it
+   last looked, in `inference.llmkube.dev/orphan-cache-last-look`. An
+   `OrphanCacheFound` event on the claim names the entries a pass found;
+3. removes an entry that has been orphaned for the whole grace period with a
+   second Job. An `OrphanCacheReclaimed` event on the claim says what a pass
+   removed, with the sizes, and the bytes are counted in
+   `llmkube_model_cache_orphan_reclaimed_bytes_total`.
+
+```bash
+kubectl get events -A --field-selector reason=OrphanCacheReclaimed
+```
+
+A pass sends one event of a kind per claim. It names up to five entries and
+counts the rest; the operator's log has a line for every entry removed, with
+its key and size.
+
+A pass runs every quarter of the grace period, at most once a minute and at
+least once an hour, so an entry goes up to that long after it is due.
+
+What is kept:
+
+- An entry a Model references again. Its time starts over if it is orphaned
+  once more.
+- An entry in use: a pod or an unfinished Job on the claim that names the key
+  in a command, an argument or an environment variable, as the operator's
+  serving and prefetch pods do, and every entry while a pod of a Model that no
+  longer exists still has the claim mounted. An `OrphanCacheWaiting` event
+  names the entry and what holds it, on every pass until it is free.
+- Every entry, the first time the controller sees it in a listing after it
+  starts. That look only records, so a restart or an upgrade removes nothing
+  by itself. The times are on the claim, so a restart does not start the
+  grace period over either.
+- Everything on a claim the sweep has not looked at for longer than three of
+  its intervals, because it was off, the controller was down, or the claim
+  could not be read. The recorded times are from before the gap and say
+  nothing about what the entries were during it, so they all start over. A
+  claim the running controller looked at on its previous pass is not affected,
+  however long that pass took.
+
+Right before a removal the controller reads the Models, the pods and the Jobs
+again, and it creates the removal Job under the lock a prefetch takes to
+start. A Model created at that moment either is seen, or its prefetch finds
+the removal Job and waits for it, as it waits for the cleanup Job of
+`reclaimPolicy`. A Model counts from the moment it exists, before the
+controller has written its status.
+
+That covers a prefetch. A serving pod that downloads its model itself does
+not wait for a removal Job: one that starts in the seconds a removal runs on
+the very entry it needs can have its files taken from under it, and has to
+be restarted. The cleanup Job of `reclaimPolicy` has the same gap. Only an
+entry that was orphaned for the whole grace period is ever in that position.
+
+What is not swept:
+
+- A claim you named with `spec.modelCache.claimName` on an InferenceService
+  or a Model. A second pod on a `ReadWriteOnce` claim you own can stall it.
+  Remove a directory there by hand.
+- A claim that is not `Bound`, and a `ReadWriteOncePod` claim while a pod is
+  on it. It is looked at again when it is free; after more than three
+  intervals its times start over then.
+- A claim no pod has mounted whose volume can only be reached on a tainted
+  node. Without a pod on the claim the Jobs carry no tolerations, the listing
+  pod is not scheduled, and the operator's log has an error for the claim on
+  every pass. On a claim a pod has mounted the Jobs follow that pod.
+
+On a `ReadWriteOnce` claim a pod has mounted, both Jobs run on that pod's
+node and tolerate its taints. Both Jobs run the init image under the
+`restricted` Pod Security profile as `--init-container-user`, like the
+cleanup Job above, and the removal Job removes what that user may. Files a
+serving pod downloaded under its own `runAsUser` stay, and an
+`OrphanCacheLeftBehind` Warning names the entries; `llmkube cache clear
+--orphaned -n <namespace>` removes them. The Warning repeats on every pass
+for as long as such an entry is there.
+
+The chart's cache claim in the operator's namespace also holds the
+controller's copies of local sources, for the Models of every namespace. On
+that claim a local-source Model of any namespace keeps its copy, and the
+controller removes what it can itself, as its own user and before the Job
+runs, so a copy that a Model is being given at that moment is not taken from
+under it; the event says `by the controller`. The Job gets what the
+controller could not remove. The
+controller reads which claim that is from its own pod, which it finds by its
+namespace and host name. Until it has read it, it sweeps no claim of its own
+namespace, and a controller that cannot tell which pod it is (one run outside
+the cluster) does not start the sweep and says so in its log.
+
+Limits worth knowing:
+
+- One listing holds 230 entries, one pass removes at most 40 from a claim,
+  and the times of 2000 entries fit on a claim. A claim with more is read in
+  turns, one listing a pass, so a large backlog takes several passes, and
+  where the controller's place in a long listing is lost with a restart it
+  starts from the beginning.
+- An entry a removal Job could not remove is tried again on later passes,
+  after the entries that have not been tried, and the Warning repeats until
+  someone removes it.
+- A Job has five minutes, scheduling and image pull included. One that does
+  not finish is deleted and tried again on the next pass; the operator's log
+  has the reason.
+- A custom `--init-container-image` has to bring `sh`, `ls`, `grep`, `sort`,
+  `awk`, `head`, `du`, `cut` and `rm`. A listing whose image lacks one fails
+  and nothing is removed.
+- Each pass starts one short pod per cache claim, one claim after the other.
+  With `perService` caches in many namespaces that is one pod per service per
+  pass, and a pass over many claims takes as long as their pods take to
+  start.
+- A `ReadWriteOnce` claim no pod has mounted is attached to the node the
+  listing pod lands on, for as long as that pod runs. A serving pod that
+  starts on another node in that moment waits for it.
+- As for `reclaimPolicy`, a pod you run yourself that mounts the claim and
+  reads `/models/<key>` by path is not seen. Leave the sweep off, or keep
+  such files on a claim of your own.
+- `cache clear --orphaned` is the immediate version: no grace period, and it
+  does not look at what pods use.
+
+To turn the sweep off, unset the value. The two annotations stay on the
+claims and do nothing. If the sweep is turned on again more than three passes
+later, the times start over. `kubectl annotate pvc <claim>
+inference.llmkube.dev/orphan-cache-first-seen-
+inference.llmkube.dev/orphan-cache-last-look-` removes them.
+
 ### Relaxing the taint
 
 As an alternative to pre-provisioning, changing a GPU node's taint from

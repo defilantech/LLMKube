@@ -74,6 +74,7 @@
         },
         "reconcileTimeout": { "type": "string" },
         "modelReclaimTimeout": { "type": "string" },
+        "orphanCacheGracePeriod": { "type": "string" },
         "resources": {
           "type": "object",
           "additionalProperties": false,

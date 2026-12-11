@@ -82,6 +82,10 @@ spec:
         # How long a deleted Model with reclaimPolicy Delete is held (#2454).
         - --model-reclaim-timeout={{ . }}
         {{- end }}
+        {{- with .Values.controllerManager.orphanCacheGracePeriod }}
+        # The orphan cache sweep and its grace period (#2169); off when unset.
+        - --orphan-cache-grace-period={{ . }}
+        {{- end }}
         # The release this controller runs, which metal agents are checked
         # against for version skew (#2408): the image tag, else appVersion.
         - --controller-version={{ .Values.controllerManager.image.tag | default .Chart.AppVersion }}
