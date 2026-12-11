@@ -798,7 +798,11 @@ slow?" needs upstream metrics, not the proxy log.
 The failure outcomes carry the underlying `error`. The same value labels
 `llmkube_router_requests_total`, which counts every request the proxy
 answers on an inference endpoint, and `llmkube_router_request_duration_seconds` observes each of
-them. The `router` label on these and the other `llmkube_router_*` series is the ModelRouter's name.
+them: requests a backend answers are timed from dispatch start until the
+response body is fully forwarded to the client or the client copy fails,
+while requests rejected before or during dispatch record their dispatch
+time, zero when nothing was dispatched, or the dispatch-attempt time when
+the router declined before contacting a backend. The `router` label on these and the other `llmkube_router_*` series is the ModelRouter's name.
 For a request no backend served, the `backend` label is the last
 backend the proxy tried, and empty when it tried none (`bad_request`,
 `no_route`, `fail_closed`, `budget_exceeded`). `llmkube_router_backend_health` is

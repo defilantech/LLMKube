@@ -166,7 +166,7 @@ var (
 	RouterRequestDuration = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "llmkube_router_request_duration_seconds",
-			Help:    "Duration of router-proxy requests.",
+			Help:    "End-to-end duration of router-proxy requests. Requests a backend answers are timed from dispatch start until the response body is fully forwarded to the client or the client copy fails; requests rejected before or during dispatch record their dispatch time, zero when nothing was dispatched, or the dispatch-attempt time when the router declined before contacting a backend.",
 			Buckets: prometheus.DefBuckets,
 		},
 		[]string{labelRouter, "rule", labelBackend},
@@ -413,12 +413,14 @@ var (
 	)
 
 	// RouterFirstTokenSeconds captures time-to-first-byte (TTFT) for
-	// streaming responses. Operators use it to size user-facing
-	// timeouts and to compare local vs. cloud TTFT for the same model.
+	// streaming responses, measured to the first body byte forwarded to
+	// the client, not to the arrival of the upstream's response headers.
+	// Operators use it to size user-facing timeouts and to compare local
+	// vs. cloud TTFT for the same model.
 	RouterFirstTokenSeconds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "llmkube_router_first_token_seconds",
-			Help:    "Time from inbound request to first upstream response byte (streaming TTFT).",
+			Help:    "Time from dispatch start to the first body byte forwarded to the client (streaming TTFT); a stream that forwards no body byte observes the time the copy ended.",
 			Buckets: prometheus.ExponentialBuckets(0.01, 2, 12), // 10ms to ~20s
 		},
 		[]string{labelRouter, labelBackend},
