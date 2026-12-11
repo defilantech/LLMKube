@@ -373,6 +373,38 @@ func TestActivatorCoalesceHoldsCrossModelUntilDrain(t *testing.T) {
 	}
 }
 
+// TestActivatorHeldRequestGivingUpScalesMemberDown pins the leave path of a
+// held request: the last caller for a member that is not resident and that no
+// swap is loading gives up, and the member is scaled back to zero so nothing
+// keeps it scaled up for nobody. The resident is left alone.
+func TestActivatorHeldRequestGivingUpScalesMemberDown(t *testing.T) {
+	fake := newFakeMemberController()
+	a := NewActivator(context.Background(), fake, "r", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	judgeRel, err := a.Acquire(ctx, testPool("judge"))
+	if err != nil {
+		t.Fatalf("Acquire judge: %v", err)
+	}
+	defer judgeRel()
+
+	// judge is busy, so the coder request is held and no swap starts; its
+	// hold budget runs out first.
+	hctx, hcancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer hcancel()
+	if _, err := a.Acquire(hctx, testPool("coder")); !errors.Is(err, ErrHoldBudgetExceeded) {
+		t.Fatalf("held coder Acquire: err = %v, want ErrHoldBudgetExceeded", err)
+	}
+
+	waitFor(t, "coder to be scaled back down", func() bool {
+		return fake.deactivateCount("coder") >= 1
+	})
+	if got := fake.deactivateCount("judge"); got != 0 {
+		t.Errorf("judge deactivate count = %d, want 0 (the busy resident must stay)", got)
+	}
+}
+
 // TestActivatorKeepsNewResidentForItsWaiters is the window right after a swap
 // completes (#2533). The swap goroutine makes judge resident and wakes every
 // held request at once. If a coder request takes the lock before the judge
