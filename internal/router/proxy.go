@@ -463,9 +463,9 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 
 		start := time.Now()
 		chosen, resp, err := p.dispatchWithFallback(ctx, &decision, r.Header, body, upstreamPath)
-		elapsed := time.Since(start)
+		headerElapsed := time.Since(start)
 		if err != nil {
-			p.writeDispatchError(w, r, anthropic, &features, &decision, chosen, err, elapsed)
+			p.writeDispatchError(w, r, anthropic, &features, &decision, chosen, err, headerElapsed)
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -487,7 +487,9 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		// keeps the tail, where an SSE usage chunk lives.
 		captured := captureForBudget(resp, scopeKeys)
 
-		streamed, copyErr := streamResponse(w, resp, isStream)
+		streamed, copyErr, firstByte := streamResponse(w, resp, isStream)
+		end := time.Now()
+		fullElapsed := end.Sub(start)
 		outcome := responseOutcome(r.Context(), streamed, copyErr)
 		var auditErr []any
 		if copyErr != nil {
@@ -519,29 +521,37 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			p.budgetGauge.request()
 		}
 
-		p.audit(features, decision, chosen, resp.StatusCode, outcome, elapsed, ba, auditErr...)
-		p.observeRequest(&features, &decision, chosen, outcome, elapsed)
+		p.audit(features, decision, chosen, resp.StatusCode, outcome, fullElapsed, ba, auditErr...)
+		p.observeRequest(&features, &decision, chosen, outcome, fullElapsed)
 
-		// Record TTFT for streaming responses. We approximate first-byte
-		// time as the time the response body began flowing: the proxy
-		// writes the status line immediately on streamResponse entry, so
-		// the elapsed window from dispatch start to the first flush is a
-		// close proxy of TTFT. Non-streaming responses skip this gauge —
-		// their TTFT equals their total duration and is already captured
-		// by RouterRequestDuration.
+		// Record TTFT for streaming responses. The first token is the
+		// first body byte forwarded to the client, not the arrival of the
+		// upstream's headers: a backend that answers 200 before generation
+		// starts would otherwise read near zero (#2677). A stream that
+		// never writes a body byte falls back to copy-end time, so every
+		// stream observes exactly once. Non-streaming responses skip this
+		// gauge: their TTFT equals their total duration and is already
+		// captured by RouterRequestDuration.
 		if isStream && chosen != nil {
-			prommetrics.RouterFirstTokenSeconds.WithLabelValues(p.routerName, chosen.Name).Observe(elapsed.Seconds())
+			ttft := firstByte
+			if ttft.IsZero() {
+				ttft = end
+			}
+			prommetrics.RouterFirstTokenSeconds.WithLabelValues(p.routerName, chosen.Name).Observe(ttft.Sub(start).Seconds())
 		}
 
 		// Record budget utilization against the resolved per-request
 		// deadline. scope=rule when a rule's timeout drove the cap, else
 		// scope=proxy. Values above 1.0 mean the request consumed more
 		// time than the cap allowed (shouldn't happen for successful
-		// dispatches, but the gauge is float so it's safe).
+		// dispatches, but the gauge is float so it's safe). Utilization
+		// stays header-scoped: the rule/backend/proxy timeouts bound the
+		// wait for response headers, so full-request elapsed would read
+		// above 1.0 on every long healthy stream.
 		if chosen != nil {
 			resolved := resolveDispatchTimeout(&decision, chosen, p.disp.ResponseHeaderTimeout())
 			if resolved > 0 {
-				util := elapsed.Seconds() / resolved.Seconds()
+				util := headerElapsed.Seconds() / resolved.Seconds()
 				scope := "proxy"
 				if decision.Rule != nil && decision.Rule.Timeout > 0 {
 					scope = "rule"
@@ -1234,11 +1244,12 @@ func resolveSwapBudget(pool *BackendPool, proxyDefault time.Duration) time.Durat
 
 // streamResponse copies the upstream response to the client. Returns
 // true if we treated the response as a stream (set SSE-friendly headers
-// and flushed after every chunk). The decision is driven by the
-// request's "stream": true flag and the upstream Content-Type. The error
-// is the copy's, wrapped in errClientWrite when writing to the client
-// failed.
-func streamResponse(w http.ResponseWriter, resp *http.Response, requestedStream bool) (bool, error) {
+// and flushed after every chunk), the copy's error (wrapped in
+// errClientWrite when writing to the client failed), and the time the
+// first body byte was written to the client, or the zero time when the
+// body never wrote a byte (#2677). The decision is driven by the
+// request's "stream": true flag and the upstream Content-Type.
+func streamResponse(w http.ResponseWriter, resp *http.Response, requestedStream bool) (bool, error, time.Time) {
 	upstreamCT := resp.Header.Get("Content-Type")
 	isSSE := strings.HasPrefix(upstreamCT, "text/event-stream")
 	isStream := requestedStream || isSSE
@@ -1260,7 +1271,7 @@ func streamResponse(w http.ResponseWriter, resp *http.Response, requestedStream 
 	cw := &clientWriter{w: w}
 	if !isStream {
 		_, err := io.Copy(cw, resp.Body)
-		return false, cw.wrap(err)
+		return false, cw.wrap(err), cw.firstByte()
 	}
 
 	var flush func()
@@ -1268,7 +1279,7 @@ func streamResponse(w http.ResponseWriter, resp *http.Response, requestedStream 
 		flush = f.Flush
 	}
 	_, err := PipeBody(cw, resp.Body, flush)
-	return true, cw.wrap(err)
+	return true, cw.wrap(err), cw.firstByte()
 }
 
 // errClientWrite marks a response copy that failed writing to the client,
@@ -1276,19 +1287,34 @@ func streamResponse(w http.ResponseWriter, resp *http.Response, requestedStream 
 var errClientWrite = errors.New("writing response to client")
 
 // clientWriter records whether a write to the client failed, so a copy error
-// can be attributed to the side that raised it.
+// can be attributed to the side that raised it, and when the first body byte
+// reached the client, which is the router's time to first token (#2677).
 type clientWriter struct {
 	w      io.Writer
 	failed bool
+	// firstAt is written only from the handler goroutine: both the
+	// non-streaming io.Copy and the streaming PipeBody run synchronously
+	// inside streamResponse, so it needs no lock.
+	firstAt time.Time
 }
 
 func (c *clientWriter) Write(b []byte) (int, error) {
 	n, err := c.w.Write(b)
+	// A partial write (n > 0 with an error) still delivered body bytes to
+	// the client, so it counts as the first byte even though the copy is
+	// already failed.
+	if n > 0 && c.firstAt.IsZero() {
+		c.firstAt = time.Now()
+	}
 	if err != nil {
 		c.failed = true
 	}
 	return n, err
 }
+
+// firstByte returns when the client received its first body byte, or the
+// zero time when no body byte was ever written.
+func (c *clientWriter) firstByte() time.Time { return c.firstAt }
 
 func (c *clientWriter) wrap(err error) error {
 	if err != nil && c.failed {

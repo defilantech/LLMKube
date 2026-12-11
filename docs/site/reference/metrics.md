@@ -76,14 +76,14 @@ The router-proxy binary serves `RouterRegistry` ([`cmd/router-proxy/main.go`](ht
 | `llmkube_router_endpoint_source_ready` | gauge | `backend`, `router` | Whether the router proxy's EndpointSlice watch for a backend has synced (1) or not (0). |
 | `llmkube_router_endpoint_waiting_requests` | histogram | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Engine waiting requests of one pod, one observation per router proxy load sample. |
 | `llmkube_router_fail_closed_total` | counter | `classification`, `router`, `rule` | Total number of requests rejected by the fail-closed gate. |
-| `llmkube_router_first_token_seconds` | histogram | `backend`, `router` | Time from inbound request to first upstream response byte (streaming TTFT). |
+| `llmkube_router_first_token_seconds` | histogram | `backend`, `router` | Time from dispatch start to the first body byte forwarded to the client (streaming TTFT); a stream that forwards no body byte observes the time the copy ended. |
 | `llmkube_router_placements_total` | counter | `backend`, `reason`, `result`, `router` | Router proxy placement decisions for balanced backends, by result and reason (waiting, kv_full, not_ready or quarantined; empty otherwise). |
 | `llmkube_router_prefill_tokens_estimated_total` | counter | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Estimated uncached prompt tokens this router proxy replica has sent to one pod. |
 | `llmkube_router_prefix_cached_tokens_total` | counter | `backend`, `router` | Estimated prompt tokens of requests placed with prefix affinity that the chosen pod already held. |
 | `llmkube_router_prefix_changed_placements_total` | counter | `backend`, `router` | Placements reported as prefix_match that load alone, with no prefix credit, would have sent to a different pod. |
 | `llmkube_router_prefix_match_ratio` | histogram | `backend`, `router` | Share of each request's estimated prompt tokens that the chosen pod already held, for requests placed with prefix affinity. |
 | `llmkube_router_prefix_prompt_tokens_total` | counter | `backend`, `router` | Estimated prompt tokens of requests placed with prefix affinity. |
-| `llmkube_router_request_duration_seconds` | histogram | `backend`, `router`, `rule` | Duration of router-proxy requests. |
+| `llmkube_router_request_duration_seconds` | histogram | `backend`, `router`, `rule` | End-to-end duration of router-proxy requests. Requests a backend answers are timed from dispatch start until the response body is fully forwarded to the client or the client copy fails; requests rejected before or during dispatch record their dispatch time, zero when nothing was dispatched, or the dispatch-attempt time when the router declined before contacting a backend. |
 | `llmkube_router_requests_total` | counter | `backend`, `classification`, `outcome`, `router`, `rule` | Total number of router-proxy requests. |
 | `llmkube_router_session_bindings` | gauge | `backend`, `router` | Session-to-pod bindings held by the router proxy for a backend. |
 | `llmkube_router_session_bindings_created_total` | counter | `backend`, `router` | Session keys this router proxy replica bound to a pod while holding no binding for them; an upper bound on sessions started while the table has room. Sessions that start while it is full are not counted. |
