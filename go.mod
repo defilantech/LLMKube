@@ -1,6 +1,6 @@
 module github.com/defilantech/llmkube
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/defilantech/socair-verify v0.1.0
@@ -18,7 +18,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.11.1
 	go.uber.org/zap v1.28.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/grpc v1.85.0
 	gopkg.in/yaml.v3 v3.0.1
