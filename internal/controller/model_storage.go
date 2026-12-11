@@ -1322,7 +1322,7 @@ func modelStagingPlan(model *inferencev1alpha1.Model) (*StagingPlan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid fileset: %w", err)
 	}
-	plan, err := ResolveFileSet(files, model.Spec.Mmproj, nil)
+	plan, err := ResolveFileSet(files, model.Spec.Mmproj, nil, model.Spec.FileDestinations)
 	if err != nil {
 		return nil, fmt.Errorf("invalid fileset: %w", err)
 	}
@@ -2902,8 +2902,9 @@ func buildPrefetchVerifyCommand(verifyDigest bool) string {
 func stagingDownloadConfig(model *inferencev1alpha1.Model, plan *StagingPlan, base, dir, hfEndpoint string, useCache bool) (string, []corev1.EnvVar) {
 	digests := make(map[string]inferencev1alpha1.SHA256Digest, len(model.Spec.FileSHA256))
 	for entry, digest := range model.Spec.FileSHA256 {
-		name, _ := fileEntryPath(entry)
-		digests[name] = digest
+		// Keyed by destination: the shell looks a pinned digest up by the
+		// file's $rel, which a spec.fileDestinations entry renames (#2654).
+		digests[stagedNameFor(model, entry)] = digest
 	}
 	env := append(multiFileInitEnvVars(base, dir, plan.Files, digests), downloadConcurrencyEnv(model)...)
 	if len(plan.Sources) == 0 {
@@ -2911,10 +2912,9 @@ func stagingDownloadConfig(model *inferencev1alpha1.Model, plan *StagingPlan, ba
 	}
 	var manifest strings.Builder
 	for _, name := range plan.Files {
-		source := plan.Sources[name]
-		if source == "" {
-			source = strings.TrimRight(base, "/") + "/" + name
-		}
+		// fetchURL resolves a renamed entry's source path against base, so a
+		// destination the repository never spelled still fetches its bytes.
+		source := plan.fetchURL(name, base)
 		auth := "plain"
 		if isS3Source(source) {
 			auth = "s3"

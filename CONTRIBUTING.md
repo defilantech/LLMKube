@@ -97,7 +97,7 @@ Look for issues labeled:
 ### Prerequisites
 
 **Required:**
-- **Go 1.27.4+** (the version `go.mod` pins): Install from [golang.org](https://golang.org/dl/)
+- **Go 1.27.5+** (the version `go.mod` pins): Install from [golang.org](https://golang.org/dl/)
 - **Docker 17.03+**: For building images
 - **kubectl**: Configured with a cluster (minikube, kind, GKE, etc.)
 - **Kubernetes cluster**: a recent release (minikube, kind, or cloud). CI runs the e2e suite on kind's default node image, which is Kubernetes v1.37.0 as of November 2026; older versions are not tested
@@ -257,6 +257,18 @@ git diff --exit-code  # Should be no changes
   `Ready` while no endpoint was backed by anything, and the test asserted only
   `Phase == "Ready"`. The rule, and how to prove an assertion bites, are in
   [AGENTS.md](AGENTS.md) under "Definition of done".
+
+### A test flaked
+
+When a test fails and then passes on a re-run of the same commit, don't only
+re-run it: comment on its open
+[`flaky-test`](https://github.com/defilantech/LLMKube/issues?q=is%3Aissue+is%3Aopen+label%3Aflaky-test)
+issue with the run link, or open one titled `[FLAKY] <TestName> (<package>)`.
+The flake ledger (`.github/workflows/flake-ledger.yml`) does the same daily for
+failures on `main` or in the merge queue, and passes on a re-run; two of our
+worst flakes were product bugs. A test that flakes on `main` twice in a week is
+fixed, or quarantined (skipped with the issue number in the skip message),
+within a week.
 
 ### Adding entry to model catalog
 

@@ -67,6 +67,11 @@ type gatedOrigin struct {
 	fakeLength string
 	// stallFirstHead names files whose first HEAD never answers.
 	stallFirstHead map[string]bool
+	// strictPaths serves exactly the paths files lists, with no basename
+	// fallback: a case that must prove which path a transfer used — a
+	// rename's source path, not its destination (#2654) — lists
+	// repository-relative keys, and any other path 404s at the transfer.
+	strictPaths bool
 }
 
 // configure changes the origin's HEAD behavior (noLength, fakeLength,
@@ -97,7 +102,13 @@ func newGatedOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
 		o.gates[name] = make(chan struct{})
 	}
 	o.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name := path.Base(r.URL.Path)
+		o.mu.Lock()
+		strict := o.strictPaths
+		o.mu.Unlock()
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if !strict {
+			name = path.Base(r.URL.Path)
+		}
 		body, ok := o.files[name]
 		if !ok {
 			http.NotFound(w, r)
@@ -160,6 +171,17 @@ func newGatedOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
 		}
 	}))
 	t.Cleanup(o.srv.Close)
+	return o
+}
+
+// newStrictPathOrigin returns an origin that serves only the exact paths
+// files lists: a request for any other path — a rename's destination that
+// the repository never spelled — 404s at the transfer instead of resolving
+// by basename (#2654).
+func newStrictPathOrigin(t *testing.T, files map[string][]byte) *gatedOrigin {
+	t.Helper()
+	o := newGatedOrigin(t, files)
+	o.configure(func(o *gatedOrigin) { o.strictPaths = true })
 	return o
 }
 

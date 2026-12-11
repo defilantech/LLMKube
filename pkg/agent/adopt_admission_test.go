@@ -140,6 +140,19 @@ func adoptedRecheckIn(t *testing.T, a *MetalAgent, clk *fakeClock) time.Duration
 	return at.Sub(clk.t)
 }
 
+// adoptedRequeueAt returns the absolute time default/phi's re-check is armed
+// for, failing when none is scheduled.
+func adoptedRequeueAt(t *testing.T, a *MetalAgent) time.Time {
+	t.Helper()
+	a.watcher.requeueMu.Lock()
+	defer a.watcher.requeueMu.Unlock()
+	at, ok := a.watcher.requeued["default/phi"]
+	if !ok {
+		t.Fatal("no re-check is scheduled for default/phi")
+	}
+	return at
+}
+
 // adoptedRecheckQueued reports whether a re-check of default/phi is scheduled.
 func adoptedRecheckQueued(t *testing.T, a *MetalAgent) bool {
 	t.Helper()
@@ -208,7 +221,7 @@ func TestAdoptedEngine_ReestimateCountsTowardCumulativeAdmission(t *testing.T) {
 	if err := a.config.K8sClient.Create(context.Background(), second); err != nil {
 		t.Fatal(err)
 	}
-	err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", "")
+	_, _, err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", "")
 	if err == nil {
 		t.Fatalf("a second 40.1 GB model was admitted next to an adopted engine charging %s",
 			formatMemory(p.AdmittedBytes))
@@ -253,7 +266,7 @@ func TestAdoptedEngine_AdmissionReestimatesAPendingEngineFirst(t *testing.T) {
 			// The admission step of alpha's fresh start, with the inputs
 			// reconcileProcess derives for it.
 			cacheTypeK, cacheTypeV := resolveCacheTypes(isvc)
-			alphaErr = a.checkMemoryAdmission(context.Background(), isvc, model,
+			_, _, alphaErr = a.checkMemoryAdmission(context.Background(), isvc, model,
 				admissionContextSize(isvc), cacheTypeK, cacheTypeV)
 		}
 	}
@@ -290,7 +303,7 @@ func TestAdoptedEngine_PendingPassLeavesASpecChangedEngineAlone(t *testing.T) {
 	adoptEngineRecord(t, a, old)
 
 	cacheTypeK, cacheTypeV := resolveCacheTypes(alpha)
-	alphaErr := a.checkMemoryAdmission(context.Background(), alpha, model,
+	_, _, alphaErr := a.checkMemoryAdmission(context.Background(), alpha, model,
 		admissionContextSize(alpha), cacheTypeK, cacheTypeV)
 
 	if got := a.processes["default/phi"].AdmittedBytes; got != adoptedSeedBytes {
@@ -410,7 +423,7 @@ func TestAdoptedEngine_AdmissionKeepsRecordedChargeWhenTheServiceIsUnreadable(t 
 	}
 
 	cacheTypeK, cacheTypeV := resolveCacheTypes(alpha)
-	if err := a.checkMemoryAdmission(context.Background(), alpha, model,
+	if _, _, err := a.checkMemoryAdmission(context.Background(), alpha, model,
 		admissionContextSize(alpha), cacheTypeK, cacheTypeV); err != nil {
 		t.Fatalf("an unreadable adopted engine's InferenceService failed the admission: %v", err)
 	}
@@ -875,7 +888,7 @@ func TestAdoptedEngine_ReestimateMatchesFreshAdmission(t *testing.T) {
 	fresh := phi.DeepCopy()
 	freshAgent, _ := newCumulativeAgent(t, MetalAgentConfig{}, fresh)
 	cacheTypeK, cacheTypeV := resolveCacheTypes(fresh)
-	if err := freshAgent.checkMemoryAdmission(context.Background(), fresh, model, 131072,
+	if _, _, err := freshAgent.checkMemoryAdmission(context.Background(), fresh, model, 131072,
 		cacheTypeK, cacheTypeV); err != nil {
 		t.Fatalf("a fresh admission of the same service was refused: %v", err)
 	}
@@ -904,7 +917,7 @@ func TestAdoptedEngine_DefaultContextSizeMatchesFreshAdmission(t *testing.T) {
 	phi.Spec.ParallelSlots = ptrInt32(2)
 
 	freshAgent, _ := newCumulativeAgent(t, MetalAgentConfig{}, phi.DeepCopy())
-	if err := freshAgent.checkMemoryAdmission(context.Background(), phi.DeepCopy(), model,
+	if _, _, err := freshAgent.checkMemoryAdmission(context.Background(), phi.DeepCopy(), model,
 		defaultContextSize, "", ""); err != nil {
 		t.Fatalf("a fresh admission at the default context size was refused: %v", err)
 	}
@@ -951,7 +964,7 @@ func TestAdmission_PublishesHostBudgetWhenTheModelBudgetDoesNotResolve(t *testin
 	a, _ := newCumulativeAgent(t, MetalAgentConfig{}, isvc)
 	memoryBudgetBytes.Set(0)
 
-	if err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
 		t.Fatal("a Model budget that does not resolve was admitted")
 	}
 	if got := testutil.ToFloat64(memoryBudgetBytes); got != float64(cumulativeBudget) {

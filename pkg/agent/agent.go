@@ -485,6 +485,11 @@ type MetalAgent struct {
 	// it starts. Tests use it to poll in milliseconds; production leaves it
 	// nil.
 	tuneWatcher func(*InferenceServiceWatcher)
+
+	// servingBudgetRefitInterval is how often runServingBudgetRefitLoop
+	// re-fits the serving engines' charges against their Model's budget
+	// (#2597). Zero means the default; tests set it to tick quickly.
+	servingBudgetRefitInterval time.Duration
 }
 
 // ManagedProcess represents a running inference process (llama-server, oMLX, or Ollama model).
@@ -555,10 +560,13 @@ type ManagedProcess struct {
 	// process this agent started (#2535).
 	AdmissionReestimated bool
 
-	// adoptedCharge is the estimate and budget an adopted engine's charge was
-	// re-estimated with, so a report that charge produced can be re-checked
-	// without I/O when other services' charges change (#2535).
-	adoptedCharge *adoptedCharge
+	// servingCharge is the estimate and budget the engine's charge was written
+	// with, so a report that charge produced can be re-fitted against a moved
+	// Model budget without recomputing the estimate (#2535, #2597). It is set
+	// for an engine this agent spawned when admission passes, and for an
+	// adopted one by its re-estimate; a process stored without one is re-fitted
+	// from its recorded bytes.
+	servingCharge *servingCharge
 
 	// healthFailures counts this process's consecutive failed health probes.
 	// Guarded by MetalAgent.mu; a replacement process starts again at zero.
@@ -953,6 +961,12 @@ func (a *MetalAgent) Start(ctx context.Context) error {
 	// endpoint to refresh the llmkube.ai/agent-heartbeat annotation and
 	// self-heal any missed registration (#663, #657).
 	go a.runHeartbeatLoop(ctx)
+
+	// Start the serving-budget re-fit loop (#2597): a Model edit reaches no
+	// serving engine through the watcher, so every engine's charge is re-fitted
+	// against the budget its Model sets today on a tick, reported or cleared as
+	// it stops or starts fitting. The engine itself is never touched.
+	go a.runServingBudgetRefitLoop(ctx)
 
 	// Start Apple Silicon power sampler (if enabled). The sampler shells out
 	// to powermetrics under sudo and publishes the apple_power_*_watts gauges
@@ -1490,9 +1504,10 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		a.logger.Debugw("inference service already has a process with matching spec",
 			"key", key, "healthy", existing.Healthy)
 		// Charge an adopted engine what admission would charge today, then
-		// clear the report once that charge fits again (#2535).
+		// re-fit the engine's charge against the budget its Model sets now and
+		// report or clear the standing report (#2535, #2597).
 		if !a.reestimateAdoptedCharge(ctx, isvc, key, existing) {
-			a.recheckAdoptedChargeReport(ctx, isvc, key, existing)
+			a.recheckServingCharge(ctx, isvc, key, existing)
 		}
 		return nil
 	}
@@ -1576,9 +1591,10 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		return err
 	}
 
-	// Get GPU layers if specified
+	// Get GPU layers if specified. spec.hardware is optional: a Model that
+	// sets none falls through to the defaults below (#2597).
 	gpuLayers := int32(0) // Default: auto-detect (executor will use 99)
-	if model.Spec.Hardware.GPU != nil {
+	if model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil {
 		gpuLayers = model.Spec.Hardware.GPU.Layers
 	}
 
@@ -1591,8 +1607,11 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// or q8_0 KV.
 	cacheTypeK, cacheTypeV := resolveCacheTypes(isvc)
 
-	// Pre-flight memory check
-	if err := a.checkMemoryAdmission(ctx, isvc, model, contextSize, cacheTypeK, cacheTypeV); err != nil {
+	// Pre-flight memory check. The estimate it admits the start with becomes
+	// the engine's charge record, stored with the process below (#2597).
+	admittedEstimate, admittedContextSize, err := a.checkMemoryAdmission(
+		ctx, isvc, model, contextSize, cacheTypeK, cacheTypeV)
+	if err != nil {
 		return err
 	}
 	// Admission reserved the estimate; give it back unless the store below
@@ -1657,6 +1676,8 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// it when several engines run (#2412).
 	process.ServedModel = engineServedName(runtime, cfg)
 	process.Hailo = inferencev1alpha1.IsHailoSource(model.Spec.Source)
+	// The engine's charge record for the later re-fits (#2597).
+	process.servingCharge = spawnedChargeRecord(admittedEstimate, admittedContextSize)
 
 	// Store process and update metrics. The admission reservation moves onto
 	// the record in the same critical section, so the budget it holds is
@@ -2483,14 +2504,16 @@ func (a *MetalAgent) memoryTotals() (total, hostTotal uint64, err error) {
 // by default: an unsized llama-server wires its weights and KV cache into
 // unevictable memory, and admitting one blind is how the 2026-06-09 host
 // panic happened. MemoryCheckModeWarn restores the legacy log-and-proceed
-// behavior.
+// behavior. On a nil error it returns the estimate the start was admitted
+// with and the context size that estimate took, so the caller can store the
+// engine's charge record for the later re-fits (#2597).
 func (a *MetalAgent) checkMemoryAdmission(
 	ctx context.Context,
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
 	contextSize int,
 	cacheTypeK, cacheTypeV string,
-) error {
+) (MemoryEstimate, int, error) {
 	// An admission must not fit against an adopted engine's recorded charge,
 	// which the current estimate may no longer hold: re-estimate the pending
 	// adopted engines whatever order the watcher delivers them in (#2535). One
@@ -2499,7 +2522,7 @@ func (a *MetalAgent) checkMemoryAdmission(
 	estimate, err := a.estimateModelMemory(ctx, model, contextSize, cacheTypeK, cacheTypeV,
 		derefInt32(isvc.Spec.ParallelSlots))
 	if err != nil {
-		return a.failModelEstimate(ctx, isvc, model, err)
+		return MemoryEstimate{}, contextSize, a.failModelEstimate(ctx, isvc, model, err)
 	}
 	a.sizeProbes.forget(types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}.String())
 	memoryEstimatedBytes.WithLabelValues(isvc.Name, isvc.Namespace).Set(float64(estimate.TotalBytes))
@@ -2510,7 +2533,7 @@ func (a *MetalAgent) checkMemoryAdmission(
 	// budget, every other engine against the cgroup's.
 	b, err := a.resolveAdmissionBudget(ctx, isvc, model, estimate, admissionBudgetOptions{publishHostBudget: true})
 	if err != nil {
-		return a.failMemoryCheck(ctx, isvc, err.Error())
+		return estimate, contextSize, a.failMemoryCheck(ctx, isvc, err.Error())
 	}
 	a.logger.Infow("resolved memory budget",
 		"mode", b.resolved.Mode, "source", b.resolved.Source)
@@ -2522,8 +2545,8 @@ func (a *MetalAgent) checkMemoryAdmission(
 	fit := a.fitAdmissionLocked(key, b, estimate)
 	if !fit.fits {
 		a.mu.Unlock()
-		return a.refuseInsufficientMemory(ctx, isvc, fit.message+kvNotCountedNote(estimate, contextSize),
-			fit.logKV...)
+		return MemoryEstimate{}, contextSize,
+			a.refuseInsufficientMemory(ctx, isvc, fit.message+kvNotCountedNote(estimate, contextSize), fit.logKV...)
 	}
 	a.reservedMemory[key] = memoryReservation{bytes: estimate.TotalBytes, hostWide: b.hostWide}
 	a.updateCommittedMetricLocked()
@@ -2547,7 +2570,24 @@ func (a *MetalAgent) checkMemoryAdmission(
 		}
 	}
 
-	return nil
+	return estimate, contextSize, nil
+}
+
+// spawnedChargeRecord returns the engine's charge record for the later re-fits
+// (#2597): the estimate admission passed and the context size it took, with no
+// budget resolved yet, which the first re-check does. An unsized start (warn
+// mode after a failed estimate) yields no record: a zero estimate would report
+// "0 B required" beside any committed sibling, and the re-check skips an
+// engine nothing ever sized until a later admission gives it one.
+func spawnedChargeRecord(estimate MemoryEstimate, contextSize int) *servingCharge {
+	if estimate.TotalBytes == 0 {
+		return nil
+	}
+	return &servingCharge{
+		estimate:    estimate,
+		contextSize: contextSize,
+		backoff:     refusalRecheckInitial,
+	}
 }
 
 // kvNotCountedNote is appended to an InsufficientMemory message whose
@@ -2587,7 +2627,7 @@ func (a *MetalAgent) refuseInsufficientMemory(
 	prev := statusBeforeRefusal(isvc)
 	isvc.Status.SchedulingStatus = EventReasonInsufficientMemory
 	isvc.Status.SchedulingMessage = msg
-	if a.publishRefusal(ctx, isvc, prev) {
+	if emitted, _ := a.publishRefusal(ctx, isvc, prev); emitted {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: isvc.Namespace, Name: isvc.Name},
 			corev1.EventTypeWarning, EventReasonInsufficientMemory, "Refusing to start: %s", msg)
 	}
@@ -2697,7 +2737,7 @@ func (a *MetalAgent) failMemoryCheck(
 	prev := statusBeforeRefusal(isvc)
 	isvc.Status.SchedulingStatus = EventReasonMemoryCheckFailed
 	isvc.Status.SchedulingMessage = reason
-	if a.publishRefusal(ctx, isvc, prev) {
+	if emitted, _ := a.publishRefusal(ctx, isvc, prev); emitted {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: isvc.Namespace, Name: isvc.Name},
 			corev1.EventTypeWarning, EventReasonMemoryCheckFailed,
 			"Memory admission check could not be completed and failed closed: %s", reason,

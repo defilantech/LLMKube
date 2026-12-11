@@ -11,7 +11,7 @@
 #
 # Checked: the FROM lines of every tracked Dockerfile, and the devcontainer
 # image. A tag passes when its version, before any "-variant" suffix, equals
-# go.mod's go line exactly ("1.27.4", "1.27.4-alpine").
+# go.mod's go line exactly ("1.27.5", "1.27.5-alpine").
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

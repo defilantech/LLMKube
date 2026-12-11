@@ -93,7 +93,7 @@ func TestCheckMemoryAdmission_RefusesWhenRunningModelsFillBudget(t *testing.T) {
 	a, rec := newCumulativeAgent(t, MetalAgentConfig{}, isvc)
 	a.processes["default/first"] = &ManagedProcess{Name: "first", Namespace: "default", AdmittedBytes: gib(40.1)}
 
-	err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", "")
+	_, _, err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", "")
 	if err == nil {
 		t.Fatal("second 40 GiB model admitted next to a running 40 GiB model on a 48 GiB budget")
 	}
@@ -122,7 +122,7 @@ func TestCheckMemoryAdmission_ReservesAdmittedEstimate(t *testing.T) {
 	isvc := cumulativeISVC("only")
 	a, _ := newCumulativeAgent(t, MetalAgentConfig{}, isvc)
 
-	if err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
 		t.Fatalf("a single 40 GiB model on a 48 GiB budget was refused: %v", err)
 	}
 	if got := a.reservedMemory["default/only"].bytes; got < gib(40) || got > gib(40.2) {
@@ -140,16 +140,16 @@ func TestCheckMemoryAdmission_ReservationCountsAgainstConcurrentStart(t *testing
 	a, _ := newCumulativeAgent(t, MetalAgentConfig{}, first, second)
 	model := sizedModel("33.0 GiB")
 
-	if err := a.checkMemoryAdmission(context.Background(), first, model, 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), first, model, 2048, "", ""); err != nil {
 		t.Fatalf("first admission refused: %v", err)
 	}
-	if err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", ""); err == nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", ""); err == nil {
 		t.Fatal("second admission passed while the first one's estimate was still reserved")
 	}
 
 	// Once the first start gives its reservation back, the second fits.
 	a.releaseAdmission("default/first")
-	if err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), second, model, 2048, "", ""); err != nil {
 		t.Fatalf("second admission refused after the first reservation was released: %v", err)
 	}
 }
@@ -161,7 +161,7 @@ func TestCheckMemoryAdmission_RespawnExcludesItsOwnRecord(t *testing.T) {
 	a, _ := newCumulativeAgent(t, MetalAgentConfig{}, isvc)
 	a.processes["default/svc"] = &ManagedProcess{Name: "svc", Namespace: "default", AdmittedBytes: gib(40.1)}
 
-	if err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
 		t.Fatalf("respawn refused against its own record: %v", err)
 	}
 }
@@ -178,13 +178,13 @@ func TestCheckMemoryAdmission_StoppedProcessFreesBudget(t *testing.T) {
 	}
 	model := sizedModel("33.0 GiB")
 
-	if err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
 		t.Fatal("admitted while the first service was running")
 	}
 	if err := a.deleteProcess(context.Background(), "default/first"); err != nil {
 		t.Fatalf("deleteProcess: %v", err)
 	}
-	if err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 		t.Fatalf("still refused after the first service stopped: %v", err)
 	}
 }
@@ -200,7 +200,7 @@ func TestCheckMemoryAdmission_ClampsModelBudgetToHost(t *testing.T) {
 	t.Run("clamped by default", func(t *testing.T) {
 		isvc := cumulativeISVC("big")
 		a, rec := newCumulativeAgent(t, MetalAgentConfig{}, isvc)
-		if err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
+		if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err == nil {
 			t.Fatal("a Model memoryBudget above the host's budget let a 60 GiB model onto a 48 GiB budget")
 		}
 		events := strings.Join(drainEvents(rec), "\n")
@@ -215,7 +215,7 @@ func TestCheckMemoryAdmission_ClampsModelBudgetToHost(t *testing.T) {
 		one := 1.0
 		m := sizedModel("50.0 GiB")
 		m.Spec.Hardware = &inferencev1alpha1.HardwareSpec{MemoryFraction: &one}
-		if err := a.checkMemoryAdmission(context.Background(), isvc, m, 2048, "", ""); err == nil {
+		if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, m, 2048, "", ""); err == nil {
 			t.Fatal("memoryFraction 1.0 let a 60 GiB model onto a 48 GiB budget")
 		}
 		if events := strings.Join(drainEvents(rec), "\n"); !strings.Contains(events, EventReasonMemoryBudgetClamped) {
@@ -226,7 +226,7 @@ func TestCheckMemoryAdmission_ClampsModelBudgetToHost(t *testing.T) {
 	t.Run("override flag allows it", func(t *testing.T) {
 		isvc := cumulativeISVC("big")
 		a, rec := newCumulativeAgent(t, MetalAgentConfig{AllowModelMemoryBudgetOverride: true}, isvc)
-		if err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
+		if _, _, err := a.checkMemoryAdmission(context.Background(), isvc, model, 2048, "", ""); err != nil {
 			t.Fatalf("override flag set, Model budget 100Gi, 60 GiB model refused: %v", err)
 		}
 		if events := strings.Join(drainEvents(rec), "\n"); strings.Contains(events, EventReasonMemoryBudgetClamped) {
@@ -302,7 +302,7 @@ func TestCheckMemoryAdmission_HostWideServiceDoesNotFillCgroupBudget(t *testing.
 	}
 
 	// 0.4 GiB * 1.2 + 0.5 GiB = 0.98 GiB.
-	if err := a.checkMemoryAdmission(context.Background(), small, sizedModel("0.4 GiB"), 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), small, sizedModel("0.4 GiB"), 2048, "", ""); err != nil {
 		t.Fatalf("1 GiB llama-server service refused under an empty 3 GiB cgroup budget: %v", err)
 	}
 	if got := testutil.ToFloat64(memoryCommittedBytes); got != float64(gib(20)+a.reservedMemory["default/small"].bytes) {
@@ -313,7 +313,7 @@ func TestCheckMemoryAdmission_HostWideServiceDoesNotFillCgroupBudget(t *testing.
 	}
 
 	// 1.8 GiB * 1.2 + 0.5 GiB = 2.66 GiB, over the 2.02 GiB the cgroup has left.
-	err := a.checkMemoryAdmission(context.Background(), second, sizedModel("1.8 GiB"), 2048, "", "")
+	_, _, err := a.checkMemoryAdmission(context.Background(), second, sizedModel("1.8 GiB"), 2048, "", "")
 	if err == nil {
 		t.Fatal("second llama-server service admitted past the 3 GiB cgroup budget")
 	}
@@ -335,13 +335,13 @@ func TestCheckMemoryAdmission_CgroupServiceCountsTowardHostBudget(t *testing.T) 
 	}
 
 	// 33 GiB -> 40.1 GiB; 2.9 + 40.1 fits the 48 GiB host-wide budget.
-	if err := a.checkMemoryAdmission(context.Background(), fits, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
+	if _, _, err := a.checkMemoryAdmission(context.Background(), fits, sizedModel("33.0 GiB"), 2048, "", ""); err != nil {
 		t.Fatalf("Ollama service refused although it fits host-wide next to the in-cgroup service: %v", err)
 	}
 	delete(a.reservedMemory, "default/fits")
 
 	// 38 GiB -> 46.1 GiB fits 48 GiB alone, not next to the 2.9 GiB service.
-	err := a.checkMemoryAdmission(context.Background(), over, sizedModel("38.0 GiB"), 2048, "", "")
+	_, _, err := a.checkMemoryAdmission(context.Background(), over, sizedModel("38.0 GiB"), 2048, "", "")
 	if err == nil {
 		t.Fatal("Ollama service admitted past the host-wide budget the in-cgroup service shares")
 	}
@@ -370,7 +370,7 @@ func TestCheckMemoryAdmission_OnePoolWithoutCgroupLimit(t *testing.T) {
 			a.processes["default/ollama"] = &ManagedProcess{
 				Name: "ollama", Namespace: "default", Runtime: runtimeOllama, AdmittedBytes: gib(20),
 			}
-			err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", "")
+			_, _, err := a.checkMemoryAdmission(context.Background(), isvc, sizedModel("33.0 GiB"), 2048, "", "")
 			if err == nil {
 				t.Fatal("40 GiB service admitted next to a 20 GiB Ollama model on a 48 GiB budget")
 			}

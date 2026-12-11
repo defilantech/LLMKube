@@ -225,18 +225,24 @@ func (a *MetalAgent) fitAdmissionLocked(key string, b *admissionBudget, estimate
 	return admissionFit{fits: true, committed: committed}
 }
 
-// adoptedChargeReportPrefix opens the report an adopted engine's re-estimated
-// charge writes when it does not fit. It is how a later fit tells this report
-// from any other scheduling status, so the report can be cleared (#2535).
-const adoptedChargeReportPrefix = "adopted engine is serving over its memory budget: "
+// servingChargeReportPrefix opens the report a serving engine's charge writes
+// when it does not fit, for an engine this agent spawned or adopted. It is how
+// a later fit tells this report from any other scheduling status, so the report
+// can be cleared (#2535, #2597).
+const servingChargeReportPrefix = "engine is serving over its memory budget: "
 
-// adoptedCharge is the estimate and budget an adopted engine's charge was
-// re-estimated with, kept on the process so a report that charge produced can
-// be re-fitted without recomputing the estimate (#2535).
-type adoptedCharge struct {
+// adoptedServingChargeReportPrefix is the pre-#2597 wording of the same report,
+// kept recognizable so a report an older agent wrote is rewritten and cleared
+// like any other.
+const adoptedServingChargeReportPrefix = "adopted engine is serving over its memory budget: "
+
+// servingCharge is the estimate and budget a serving engine's charge was
+// written with, kept on the process so a report that charge produced can be
+// re-fitted without recomputing the estimate (#2535, #2597).
+type servingCharge struct {
 	estimate MemoryEstimate
 	// contextSize is the context size estimate was taken at, so a re-check
-	// can word the report the way the re-estimate did.
+	// can word the report the way the admission or re-estimate did.
 	contextSize int
 	budget      *admissionBudget
 	// backoff is the wait before the next re-check of a report this charge
@@ -289,7 +295,7 @@ func (a *MetalAgent) reestimateAdoptedCharge(
 	var fit admissionFit
 	if budget != nil {
 		fit = a.fitAdmissionLocked(key, budget, estimate)
-		p.adoptedCharge = &adoptedCharge{
+		p.servingCharge = &servingCharge{
 			estimate: estimate, contextSize: contextSize, budget: budget, backoff: refusalRecheckInitial,
 		}
 	}
@@ -305,11 +311,11 @@ func (a *MetalAgent) reestimateAdoptedCharge(
 	}
 	if fit.fits {
 		// The engine fits now, and an earlier report may still say it does not.
-		a.clearAdoptedChargeReport(ctx, isvc)
+		a.clearServingChargeReport(ctx, isvc)
 		return true
 	}
-	a.reportAdoptedChargeOverBudget(ctx, isvc, key,
-		adoptedChargeReportPrefix+fit.message+kvNotCountedNote(estimate, contextSize),
+	a.reportServingChargeOverBudget(ctx, isvc, key,
+		servingChargeReportPrefix+fit.message+kvNotCountedNote(estimate, contextSize),
 		fit.logKV...)
 	return true
 }
@@ -353,60 +359,153 @@ func (a *MetalAgent) reestimatePendingAdoptedCharges(ctx context.Context) {
 	}
 }
 
-// recheckAdoptedChargeReport re-checks an adopted engine's re-estimated charge
-// when a report it wrote may have outlived its cause: another service's charge,
-// or the Model's own budget, may have changed since (#2535). Each check reads
+// recheckServingCharge re-fits a serving engine's charge against the budget
+// its Model sets today, for every engine this agent serves, spawned or adopted
+// (#2597): a Model edit never moves an InferenceService's resourceVersion, so
+// nothing else would look at a running engine's budget again. Each check reads
 // the Model and re-resolves the budget the way admission does, keeping the
-// estimate stored at the re-estimate. A check that fits clears the report. One
-// that still fails keeps it, rewrites the message when the numbers changed, and
-// arms the next check on the same backoff a start refusal uses, starting at
-// refusalRecheckInitial and doubling to refusalRecheckMax. The report's own
-// publishRefusal arms the first check; this arms the ones after it.
-func (a *MetalAgent) recheckAdoptedChargeReport(
+// estimate stored at the admission or the re-estimate. A check that fits
+// clears the report; one that does not fit reports it through the same status
+// and Warning Event a start refusal uses the first time, and rewrites the
+// standing report's message without an Event after that, arming the next check
+// on the same backoff a start refusal uses. An engine stored without a charge
+// record is fitted with its recorded bytes at the context size its service
+// asks for. The engine itself is never touched.
+func (a *MetalAgent) recheckServingCharge(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, key string, p *ManagedProcess,
 ) {
-	if !hasAdoptedChargeReport(isvc) {
+	a.mu.RLock()
+	current := a.processes[key] == p
+	pendingAdoption := p.Adopted && !p.AdmissionReestimated
+	charge := p.servingCharge
+	admitted := p.AdmittedBytes
+	a.mu.RUnlock()
+	if !current {
+		// The engine was replaced or stopped; the next pass or reconcile
+		// rechecks whichever process serves the key now.
 		return
 	}
-	a.mu.Lock()
-	charge := p.adoptedCharge
-	a.mu.Unlock()
-	if charge == nil {
+	if pendingAdoption {
+		// An adopted engine whose charge has not been re-estimated yet is
+		// reestimateAdoptedCharge's job: fitting the pre-restart bytes here
+		// could clear a valid report on stale numbers. The next pass retries
+		// the re-estimate.
 		return
+	}
+	if charge == nil && admitted == 0 {
+		return
+	}
+	if charge == nil {
+		derived := &servingCharge{
+			estimate:    MemoryEstimate{TotalBytes: admitted},
+			contextSize: admissionContextSize(isvc),
+			backoff:     refusalRecheckInitial,
+		}
+		// Materialize the derived record on the process, so the backoff and a
+		// resolved budget persist into the next check instead of starting from
+		// zero every pass. A concurrent pass may have published one between
+		// this pass's read and the store below; its record wins, carrying the
+		// state both passes share. A process replaced meanwhile is caught by
+		// the re-validation below, before any I/O.
+		a.mu.Lock()
+		charge = derived
+		if a.processes[key] != p {
+			a.mu.Unlock()
+			return
+		}
+		if published := p.servingCharge; published != nil {
+			charge = published
+		} else {
+			p.servingCharge = derived
+		}
+		a.mu.Unlock()
 	}
 
 	// A Model that has gone away, or a budget that will not resolve, keeps the
 	// report on the numbers that wrote it and tries again next time.
-	budget, err := a.recheckAdoptedBudget(ctx, isvc, charge.estimate)
+	budget, err := a.recheckServingBudget(ctx, isvc, charge.estimate)
 	if err != nil {
-		a.logger.Warnw("keeping an adopted engine's memory report: its budget cannot be re-resolved",
+		a.logger.Warnw("keeping a serving engine's memory report: its budget cannot be re-resolved",
 			"key", key, "error", err)
 	}
 
 	a.mu.Lock()
+	if a.processes[key] != p {
+		// The engine was replaced or stopped while this pass read the Model;
+		// the next pass or reconcile rechecks whichever process serves the key
+		// now, so a status write here would name an engine that is gone.
+		a.mu.Unlock()
+		return
+	}
+	if published := p.servingCharge; published != nil && published != charge {
+		if published.estimate.TotalBytes != charge.estimate.TotalBytes {
+			// A concurrent pass re-estimated the charge while this pass read
+			// the Model: the budget resolved here belongs to the old estimate,
+			// and installing it on the new record would pair a Fits computed
+			// for the wrong bytes. The pass that published owns the next
+			// check (#2597).
+			a.mu.Unlock()
+			return
+		}
+		// Same estimate: the published record's state wins and this pass fits
+		// it with the budget it resolved.
+		charge = published
+	}
 	if budget != nil {
 		charge.budget = budget
 	}
+	if charge.budget == nil {
+		// Neither the stored charge nor this check resolved a budget: there is
+		// nothing to fit against, and a standing report keeps its numbers. Arm
+		// the next check on the refusal ladder (5s first, then doubling), so
+		// an engine whose budget never resolves is looked at again (#2597).
+		wait := charge.backoff
+		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+		a.mu.Unlock()
+		a.requeueAt(key, a.clock().Add(wait))
+		return
+	}
 	fit := a.fitAdmissionLocked(key, charge.budget, charge.estimate)
-	charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+	msg := servingChargeReportPrefix + fit.message + kvNotCountedNote(charge.estimate, charge.contextSize)
+	if !fit.fits && hasServingChargeReport(isvc) {
+		// A standing report's re-check steps the wait up toward the cap; the
+		// first report leaves the ladder at its start for publishRefusal's
+		// 5s arm, and a fit resets it for the next episode.
+		charge.backoff = min(2*charge.backoff, refusalRecheckMax)
+	}
+	if fit.fits {
+		charge.backoff = refusalRecheckInitial
+	}
 	wait := charge.backoff
-	msg := adoptedChargeReportPrefix + fit.message + kvNotCountedNote(charge.estimate, charge.contextSize)
 	a.mu.Unlock()
 
 	if fit.fits {
-		if a.clearAdoptedChargeReport(ctx, isvc) {
+		if a.clearServingChargeReport(ctx, isvc) {
 			return
 		}
-	} else {
-		a.rewriteAdoptedChargeReport(ctx, isvc, msg)
+		a.requeueAt(key, a.clock().Add(wait))
+		return
 	}
-	a.requeueAt(key, a.clock().Add(wait))
+	if hasServingChargeReport(isvc) {
+		// A standing report keeps its single Event and its own backoff: the
+		// re-check rewrites the message when the numbers moved and arms the
+		// next check, emitting nothing. ensureProcess forgets the refusal
+		// record after every successful reconcile, so the report on the
+		// object, not the record, is what marks a re-check (#2597).
+		a.rewriteServingChargeReport(ctx, isvc, msg)
+		a.requeueAt(key, a.clock().Add(wait))
+		return
+	}
+	// The first report: publishRefusal writes the status, notes the refusal
+	// for dedup and arms the 5s re-check, and the Warning Event follows only
+	// when that write stuck.
+	a.reportServingChargeOverBudget(ctx, isvc, key, msg, fit.logKV...)
 }
 
-// recheckAdoptedBudget reads the Model and resolves the budget it sets today
+// recheckServingBudget reads the Model and resolves the budget it sets today
 // with the function admission uses, so a host-wide or cgroup limit that moved
-// is picked up too. It resolves quietly: the re-check writes no Event.
-func (a *MetalAgent) recheckAdoptedBudget(
+// is picked up too. It resolves quietly: a re-check writes no Event of its own.
+func (a *MetalAgent) recheckServingBudget(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, estimate MemoryEstimate,
 ) (*admissionBudget, error) {
 	model, err := a.fetchModelForReconcile(ctx, isvc)
@@ -416,89 +515,212 @@ func (a *MetalAgent) recheckAdoptedBudget(
 	return a.resolveAdmissionBudget(ctx, isvc, model, estimate, admissionBudgetOptions{quiet: true})
 }
 
-// rewriteAdoptedChargeReport updates a standing report's message when a
+// rewriteServingChargeReport updates a standing report's message when a
 // re-check resolved a budget that words it differently, so the status quotes
 // the numbers the Model has now. It emits no Event and leaves any other status
 // alone.
-func (a *MetalAgent) rewriteAdoptedChargeReport(
+func (a *MetalAgent) rewriteServingChargeReport(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, msg string,
 ) {
 	namespaced := types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}
 	fresh := &inferencev1alpha1.InferenceService{}
 	if err := a.config.K8sClient.Get(ctx, namespaced, fresh); err != nil {
-		a.logger.Warnw("failed to fetch InferenceService to update an adopted engine's memory report",
+		a.logger.Warnw("failed to fetch InferenceService to update a serving engine's memory report",
 			"key", namespaced.String(), "error", err)
 		return
 	}
-	if !hasAdoptedChargeReport(fresh) || fresh.Status.SchedulingMessage == msg {
+	if !hasServingChargeReport(fresh) || fresh.Status.SchedulingMessage == msg {
 		return
 	}
 	fresh.Status.SchedulingMessage = msg
 	if err := a.config.K8sClient.Status().Update(ctx, fresh); err != nil {
-		a.logger.Warnw("failed to update an adopted engine's memory report",
+		a.logger.Warnw("failed to update a serving engine's memory report",
 			"key", namespaced.String(), "error", err)
 	}
 }
 
-// hasAdoptedChargeReport reports whether isvc carries the report an adopted
-// engine's re-estimated charge writes.
-func hasAdoptedChargeReport(isvc *inferencev1alpha1.InferenceService) bool {
-	return isvc.Status.SchedulingStatus == EventReasonInsufficientMemory &&
-		strings.HasPrefix(isvc.Status.SchedulingMessage, adoptedChargeReportPrefix)
+// hasServingChargeReport reports whether isvc carries the report a serving
+// engine's charge writes, under either the current or the pre-#2597 prefix.
+func hasServingChargeReport(isvc *inferencev1alpha1.InferenceService) bool {
+	if isvc.Status.SchedulingStatus != EventReasonInsufficientMemory {
+		return false
+	}
+	msg := isvc.Status.SchedulingMessage
+	return strings.HasPrefix(msg, servingChargeReportPrefix) ||
+		strings.HasPrefix(msg, adoptedServingChargeReportPrefix)
 }
 
-// clearAdoptedChargeReport clears that report once a fit passes: its cause is
+// clearServingChargeReport clears that report once a fit passes: its cause is
 // gone. It reads the object fresh because the controller may have written since
 // the list, and leaves any other status alone. It reports whether no report of
 // ours is left on the object.
-func (a *MetalAgent) clearAdoptedChargeReport(
+func (a *MetalAgent) clearServingChargeReport(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService,
 ) bool {
-	if !hasAdoptedChargeReport(isvc) {
+	if !hasServingChargeReport(isvc) {
 		return true
 	}
 	namespaced := types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}
 	fresh := &inferencev1alpha1.InferenceService{}
 	if err := a.config.K8sClient.Get(ctx, namespaced, fresh); err != nil {
-		a.logger.Warnw("failed to fetch InferenceService to clear an adopted engine's memory report",
+		a.logger.Warnw("failed to fetch InferenceService to clear a serving engine's memory report",
 			"key", namespaced.String(), "error", err)
 		return false
 	}
-	if !hasAdoptedChargeReport(fresh) {
+	if !hasServingChargeReport(fresh) {
 		return true
 	}
 	fresh.Status.SchedulingStatus = ""
 	fresh.Status.SchedulingMessage = ""
 	if err := a.config.K8sClient.Status().Update(ctx, fresh); err != nil {
-		a.logger.Warnw("failed to clear an adopted engine's memory report",
+		a.logger.Warnw("failed to clear a serving engine's memory report",
 			"key", namespaced.String(), "error", err)
 		return false
 	}
+	// The report's lifecycle ends here: a later report for the same engine is
+	// a new one and gets its own Event, even on the refit loop's path, where
+	// no successful reconcile forgets the record (#2597).
+	a.refusals.forget(namespaced.String())
 	return true
 }
 
-// reportAdoptedChargeOverBudget reports a serving engine whose re-estimated
-// charge does not fit, through the status and Warning event admission refusals
-// use. The text says serving over budget, not refused: the engine keeps
-// running. It writes a freshly read object: the copy the watcher listed may be
-// behind the controller's own write, which the status update would refuse.
-func (a *MetalAgent) reportAdoptedChargeOverBudget(
+// reportServingChargeOverBudget reports a serving engine whose charge does not
+// fit, through the status and Warning event admission refusals use. The text
+// says serving over budget, not refused: the engine keeps running. It writes a
+// freshly read object: the copy the watcher listed may be behind the
+// controller's own write, which the status update would refuse. An object that
+// already carries the report gets the message kept current without a second
+// Event, so a concurrent pass or a wiped refusal record cannot double-report.
+func (a *MetalAgent) reportServingChargeOverBudget(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, key, msg string, logKV ...interface{},
 ) {
-	a.logger.Warnw("adopted engine is serving over its memory budget",
+	a.logger.Warnw("engine is serving over its memory budget",
 		append([]interface{}{"key", key, "reason", msg}, logKV...)...)
 	namespaced := types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}
 	fresh := &inferencev1alpha1.InferenceService{}
 	if err := a.config.K8sClient.Get(ctx, namespaced, fresh); err != nil {
-		a.logger.Warnw("failed to fetch InferenceService to report an adopted engine over budget",
+		a.logger.Warnw("failed to fetch InferenceService to report an engine over budget",
 			"key", key, "error", err)
 		return
 	}
 	prev := statusBeforeRefusal(fresh)
+	if hasServingChargeReport(fresh) {
+		// The live object already carries the report. Keep its message
+		// current when the numbers moved; the pass that wrote the report owns
+		// its requeue, and no second Event goes out (#2597).
+		if prev.message != msg {
+			fresh.Status.SchedulingMessage = msg
+			if err := a.config.K8sClient.Status().Update(ctx, fresh); err != nil {
+				a.logger.Warnw("failed to update a serving engine's memory report",
+					"key", key, "error", err)
+			}
+		}
+		return
+	}
 	fresh.Status.SchedulingStatus = EventReasonInsufficientMemory
 	fresh.Status.SchedulingMessage = msg
-	if a.publishRefusal(ctx, fresh, prev) {
+	// The Warning Event follows only when the status write stuck: a failed
+	// write leaves the retry to report again, and the single Event goes out
+	// once with the status that lands (#2597).
+	emitted, statusOK := a.publishRefusal(ctx, fresh, prev, servingChargeReportPrefix)
+	if emitted && statusOK {
 		a.emitInferenceEvent(ctx, &ManagedProcess{Namespace: fresh.Namespace, Name: fresh.Name},
 			corev1.EventTypeWarning, EventReasonInsufficientMemory, "%s", msg)
+	}
+	if !statusOK {
+		// The status did not stick: drop the record the failed attempt noted,
+		// so the retry reports the episode again and its Event is not swallowed
+		// by the dedup of an attempt that emitted nothing.
+		a.refusals.forget(namespaced.String())
+	}
+}
+
+// defaultServingBudgetRefitInterval is how often the agent re-fits every
+// serving engine's charge against the budget its Model sets today (#2597). A
+// Model edit never moves an InferenceService's resourceVersion, so the watcher
+// alone would never look at a running engine's budget again. The interval
+// matches the heartbeat's: responsive enough for a budget edit, and one Model
+// Get per engine per tick is a fraction of the watcher's own poll load.
+const defaultServingBudgetRefitInterval = 30 * time.Second
+
+// runServingBudgetRefitLoop re-fits the serving engines on a tick until ctx
+// ends (#2597). The reconcile path re-fits an engine when its InferenceService
+// is delivered; this loop covers the edits no event carries, a Model's budget
+// among them. An engine whose re-check arms a backoff requeue (a standing
+// report, a failed clear) is delivered by the watcher as well, so the tick only
+// has to notice what nothing else does.
+func (a *MetalAgent) runServingBudgetRefitLoop(ctx context.Context) {
+	interval := a.servingBudgetRefitInterval
+	if interval <= 0 {
+		interval = defaultServingBudgetRefitInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.refitServingBudgets(ctx)
+	}
+}
+
+// refitServingBudgets re-fits one pass of every engine this agent serves,
+// spawned or adopted, with a charge record or fitted from its recorded bytes
+// (#2597). It snapshots the engines under mu and does the re-check's I/O
+// unlocked, like the watcher's poll; a re-check that fails keeps whatever
+// report stands and tries again on the next tick. A service that is deleting,
+// stopped, or whose spec moved is left to the reconcile that delivers it, and
+// an adopted engine is charged what admission would charge today first, so
+// the loop mirrors reconcileProcess's matching-spec branch.
+func (a *MetalAgent) refitServingBudgets(ctx context.Context) {
+	a.mu.RLock()
+	snapshot := make([]*ManagedProcess, 0, len(a.processes))
+	for _, p := range a.processes {
+		snapshot = append(snapshot, p)
+	}
+	a.mu.RUnlock()
+	for _, p := range snapshot {
+		if ctx.Err() != nil {
+			return
+		}
+		namespaced := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
+		isvc := &inferencev1alpha1.InferenceService{}
+		if err := a.config.K8sClient.Get(ctx, namespaced, isvc); err != nil {
+			a.logger.Warnw("skipping a serving engine whose InferenceService is not available; "+
+				"any standing report keeps its numbers until the next pass",
+				"key", namespaced.String(), "error", err)
+			continue
+		}
+		if isvc.DeletionTimestamp != nil || isvcStopped(isvc) {
+			// The reconcile that delivers this service owns a deleting or
+			// stopped one; a report here would name an engine that is on its
+			// way out.
+			continue
+		}
+		key := namespaced.String()
+		a.mu.RLock()
+		current := a.processes[key] == p
+		specHash := ""
+		if current {
+			specHash = p.SpecHash
+		}
+		a.mu.RUnlock()
+		if !current {
+			continue // replaced or stopped mid-pass; the next pass snapshots fresh
+		}
+		if !sameEngineSpec(specHash, isvc) {
+			continue // the spec moved; the reconcile stops and respawns the engine
+		}
+		// Mirror reconcileProcess's matching-spec branch: charge an adopted
+		// engine what admission would charge today, then re-fit the charge
+		// against the budget its Model sets now (#2535, #2597).
+		if !a.reestimateAdoptedCharge(ctx, isvc, key, p) {
+			a.recheckServingCharge(ctx, isvc, key, p)
+		}
 	}
 }

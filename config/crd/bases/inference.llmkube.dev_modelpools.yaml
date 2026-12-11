@@ -93,6 +93,27 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              keepImagesPulled:
+                description: |-
+                  KeepImagesPulled keeps every member's runtime container image pulled on
+                  the nodes that member can run on, including while the member is held at
+                  zero replicas. A member that runs no Pod holds no reference to
+                  its image, so the kubelet's image garbage collection may remove it, and
+                  an image changed through spec.image or a new operator default is not
+                  pulled until the next swap, where the pull counts toward swapBudget.
+                  When true, the operator runs one DaemonSet per member, owned by the
+                  pool, whose Pods mount the member's image as a read-only image volume
+                  and run nothing else. It runs on the nodes that match the node
+                  selector, node affinity and tolerations of the member's Deployment and,
+                  when the member requests an extended resource such as nvidia.com/gpu,
+                  advertise it in status.allocatable; it follows the member's image,
+                  those constraints and the nodes as they change. A member that gets its
+                  GPU only through a DRA claim is placed by its copied constraints alone,
+                  so give it a node selector. Metal and multiNode members are not
+                  covered. It costs node disk, not GPU. Requires
+                  Kubernetes >= 1.36 (ImageVolume GA) and a node runtime that serves image
+                  volumes. Defaults to false.
+                type: boolean
               members:
                 description: |-
                   Members lists the InferenceServices that share the pool's GPU slot. Each

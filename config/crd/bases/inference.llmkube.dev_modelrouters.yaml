@@ -2612,9 +2612,10 @@ spec:
                             Backends is a ModelPool member that is not resident and the resident
                             member is busy. "Wait" (default) holds the request open until the
                             incumbent drains and the target loads, bounded by the pool's
-                            swapBudget. "IfIdle" only starts a swap when the incumbent is idle;
-                            while it is busy the pooled backend is skipped immediately and the
-                            request falls through to the next entry in Backends, so a rule such
+                            swapBudget. Against an idle incumbent, both modes first wait out the
+                            pool's swapDelay before swapping. "IfIdle" only starts a swap when the
+                            incumbent is idle; while it is busy the pooled backend is skipped
+                            immediately and the request falls through to the next entry in Backends, so a rule such
                             as [preferred-model, resident-model] serves on whichever is warm
                             instead of queueing behind in-flight work. Non-pooled backends and
                             same-model requests are unaffected.

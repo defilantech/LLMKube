@@ -133,45 +133,57 @@ func (fx multiFixture) plan(t *testing.T, dir string) modelfetch.Plan {
 	if q, ok := maxInFlightBytes(fx.model); ok {
 		plan.MaxInFlightBytes = q
 	}
+	// Production names the base source on every plan, mixed set included:
+	// goMultiFilePlan sets Source: base unconditionally, and the engine
+	// joins it with the path of a file the base serves (no explicit URL).
+	plan.Source = base
 	if len(staging.Sources) == 0 {
-		plan.Source = base
 		plan.SourceKind = fixtureSourceKind(base, fx.hfEndpoint)
 	} else {
 		// A mixed set takes the HTTP branch with per-file auth, as
 		// stagingDownloadConfig renders it.
 		plan.SourceKind = modelfetch.SourceKindHTTP
 	}
+	mixed := len(staging.Sources) > 0
 	for _, name := range staging.Files {
 		spec := modelfetch.FileSpec{Path: name, SHA256: digests[name]}
-		explicit, isExplicit := staging.Sources[name]
+		source := staging.Sources[name]
+		// effective and urlOut mirror goMultiFilePlan and the shell manifest:
+		// detection uses the base-resolved fetch URL; the URL field is the
+		// source as-is when absolute, the base-joined source for a repo-
+		// relative rename, and "" when the base serves the file (the engine
+		// joins plan.Source with its path at fetch time).
+		effective := staging.fetchURL(name, base)
+		urlOut := source
+		if source != "" && !strings.Contains(source, "://") {
+			urlOut = effective
+		}
 		switch {
-		case isExplicit && isS3Source(explicit):
+		case isS3Source(effective):
 			spec.Auth = modelfetch.AuthS3
-			spec.URL = explicit
-		case !isExplicit && isS3Source(base):
-			bucket, key, err := parseS3Source(base + "/" + name)
-			if err != nil {
-				t.Fatalf("parseS3Source(%q): %v", base+"/"+name, err)
+			if mixed {
+				// A mixed set hands every file its own s3:// URL — a
+				// repo-relative rename onto an S3 base included — the
+				// way goMultiFilePlan's mixed branch and the shell
+				// manifest do.
+				spec.URL = effective
+			} else {
+				bucket, key, err := parseS3Source(base + "/" + name)
+				if err != nil {
+					t.Fatalf("parseS3Source(%q): %v", base+"/"+name, err)
+				}
+				spec.S3Bucket, spec.S3Key = bucket, key
 			}
-			spec.Auth = modelfetch.AuthS3
-			spec.S3Bucket, spec.S3Key = bucket, key
-		case isHFAuthSourceForEndpoint(sourceOf(base, explicit), fx.hfEndpoint):
+		case isHFAuthSourceForEndpoint(effective, fx.hfEndpoint):
 			spec.Auth = modelfetch.AuthHF
-			spec.URL = explicit
+			spec.URL = urlOut
 		default:
 			spec.Auth = modelfetch.AuthPlain
-			spec.URL = explicit
+			spec.URL = urlOut
 		}
 		plan.Files = append(plan.Files, spec)
 	}
 	return plan
-}
-
-func sourceOf(base, explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	return base
 }
 
 func fixtureSourceKind(base, hfEndpoint string) string {
@@ -189,9 +201,12 @@ func digestsByPath(t *testing.T, model *inferencev1alpha1.Model) map[string]stri
 	t.Helper()
 	out := map[string]string{}
 	for entry, digest := range model.Spec.FileSHA256 {
-		name, err := fileEntryPath(entry)
-		if err != nil {
-			t.Fatalf("fileEntryPath(%q): %v", entry, err)
+		// Keyed by the destination the file stages under: a spec.fileDestinations
+		// rename keeps its digest under the new name, as stagingDownloadConfig
+		// and goMultiFilePlan key it (#2654).
+		name := stagedNameFor(model, entry)
+		if name == "" {
+			t.Fatalf("stagedNameFor(%q): derived no staged name", entry)
 		}
 		out[name] = strings.ToLower(string(digest))
 	}
@@ -520,6 +535,153 @@ func TestFetchPlan_LooksLikeTheRenderedEnv(t *testing.T) {
 	}
 }
 
+// TestStagingDownloadConfig_DestinationRenames pins the rendered contract of
+// spec.fileDestinations (#2654): MODEL_FILES and the digest map are keyed by
+// the destination, the manifest fetches a renamed file from its repo path,
+// and the Go plan names the same URL, destination and digest. The shell's
+// orphan precheck refuses a digest whose path is not in MODEL_FILES, so a
+// source-keyed digest map would abort the download instead of verifying it.
+func TestStagingDownloadConfig_DestinationRenames(t *testing.T) {
+	o := newGatedOrigin(t, map[string][]byte{
+		"UD-IQ4_XS/model-00001.gguf": []byte("shard"),
+		"mmproj-BF16.gguf":           []byte("projector"),
+	})
+	o.releaseAll()
+	model := newMultiModel(o.srv.URL, []string{"UD-IQ4_XS/model-00001.gguf", "mmproj-BF16.gguf"})
+	model.Spec.Mmproj = "mmproj-BF16.gguf"
+	model.Spec.FileDestinations = map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj-BF16.gguf": "UD-IQ4_XS/mmproj-BF16.gguf",
+	}
+	const digest = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+	model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+		"mmproj-BF16.gguf": inferencev1alpha1.SHA256Digest(digest),
+	}
+	staging, err := modelStagingPlan(model)
+	if err != nil || staging == nil {
+		t.Fatalf("modelStagingPlan: %v (plan %v)", err, staging)
+	}
+	base := stagingRepoBase(model.Spec.Source, "")
+	// The production join: the base never keeps its trailing slash, and a
+	// fetched path is appended to it with exactly one "/".
+	join := func(p string) string { return strings.TrimRight(base, "/") + "/" + p }
+	dir := t.TempDir()
+	_, env := stagingDownloadConfig(model, staging, base, dir, "", true)
+	values := map[string]string{}
+	for _, e := range env {
+		values[e.Name] = e.Value
+	}
+
+	if got, want := values["MODEL_FILES"], "UD-IQ4_XS/model-00001.gguf\nUD-IQ4_XS/mmproj-BF16.gguf"; got != want {
+		t.Errorf("MODEL_FILES = %q, want %q", got, want)
+	}
+	// The digest stays keyed on the source path in the spec, and is looked up
+	// by the destination it stages to.
+	if got := values["MODEL_FILE_SHA256"]; !strings.Contains(got, digest+" UD-IQ4_XS/mmproj-BF16.gguf") {
+		t.Errorf("MODEL_FILE_SHA256 = %q, want the digest under the destination", got)
+	}
+	// The manifest fetches the projector from its repo path and publishes it
+	// at the destination; the shard keeps its own path on both sides.
+	lines := strings.Split(strings.TrimRight(values["MODEL_DOWNLOADS"], "\n"), "\n")
+	byDest := map[string][]string{}
+	for _, line := range lines {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatalf("MODEL_DOWNLOADS line %q is not dest, url, auth", line)
+		}
+		byDest[fields[0]] = fields
+	}
+	if got := byDest["UD-IQ4_XS/mmproj-BF16.gguf"]; len(got) != 3 ||
+		got[1] != join("mmproj-BF16.gguf") || got[2] != "plain" {
+		t.Errorf("the projector's manifest row = %v, want %q plain", got, join("mmproj-BF16.gguf"))
+	}
+	if got := byDest["UD-IQ4_XS/model-00001.gguf"]; len(got) != 3 ||
+		got[1] != join("UD-IQ4_XS/model-00001.gguf") {
+		t.Errorf("the shard's manifest row = %v, want its own path %q", got, join("UD-IQ4_XS/model-00001.gguf"))
+	}
+
+	// The Go plan names the same URL, destination and digest.
+	plan := goMultiFilePlan(model, staging, base, dir, true, false, "", "")
+	got := map[string]modelfetch.FileSpec{}
+	for _, f := range plan.Files {
+		got[f.Path] = f
+	}
+	// The shard keeps the single-source contract: no URL of its own, the
+	// engine joins the base source at fetch time (fetcher.fileSource).
+	shard := got["UD-IQ4_XS/model-00001.gguf"]
+	if shard.URL != "" || shard.Auth != modelfetch.AuthPlain {
+		t.Errorf("the shard spec = %+v, want no URL and plain auth", shard)
+	}
+	proj := got["UD-IQ4_XS/mmproj-BF16.gguf"]
+	if proj.URL != join("mmproj-BF16.gguf") {
+		t.Errorf("the projector URL = %q, want it fetched from the repo path %q", proj.URL, join("mmproj-BF16.gguf"))
+	}
+	if proj.SHA256 != digest {
+		t.Errorf("the projector digest = %q, want %q: a renamed file keeps its pinned digest", proj.SHA256, digest)
+	}
+	if _, ok := got["mmproj-BF16.gguf"]; ok {
+		t.Errorf("the plan still names the projector at its repo path")
+	}
+}
+
+// TestStagingDownloadConfig_S3BaseWithRenames pins the S3 shape of a
+// spec.fileDestinations rename (#2654): a rename onto an s3:// base makes
+// the set mixed, so every file carries its own s3:// URL on both the shell
+// manifest and the Go plan — the renamed one fetched from its repo path —
+// with S3 auth. Nothing in admission rejects an s3:// source with
+// destinations, so this shape is reachable.
+func TestStagingDownloadConfig_S3BaseWithRenames(t *testing.T) {
+	model := newMultiModel("s3://bucket/models/repo", []string{"UD-IQ4_XS/model-00001.gguf", "mmproj-BF16.gguf"})
+	model.Spec.Mmproj = "mmproj-BF16.gguf"
+	model.Spec.FileDestinations = map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj-BF16.gguf": "UD-IQ4_XS/mmproj-BF16.gguf",
+	}
+	staging, err := modelStagingPlan(model)
+	if err != nil || staging == nil {
+		t.Fatalf("modelStagingPlan: %v (plan %v)", err, staging)
+	}
+	base := stagingRepoBase(model.Spec.Source, "")
+	dir := t.TempDir()
+	_, env := stagingDownloadConfig(model, staging, base, dir, "", true)
+	values := map[string]string{}
+	for _, e := range env {
+		values[e.Name] = e.Value
+	}
+
+	// The manifest fetches the projector from its repo path under the S3
+	// prefix with s3 auth, and publishes it at the destination.
+	byDest := map[string][]string{}
+	for _, line := range strings.Split(strings.TrimRight(values["MODEL_DOWNLOADS"], "\n"), "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatalf("MODEL_DOWNLOADS line %q is not dest, url, auth", line)
+		}
+		byDest[fields[0]] = fields
+	}
+	if got := byDest["UD-IQ4_XS/mmproj-BF16.gguf"]; len(got) != 3 ||
+		got[1] != "s3://bucket/models/repo/mmproj-BF16.gguf" || got[2] != "s3" {
+		t.Errorf("the projector's manifest row = %v, want [s3://bucket/models/repo/mmproj-BF16.gguf s3]", got)
+	}
+
+	// The Go plan names the same URLs with S3 auth: a mixed set keeps the
+	// HTTP source kind and hands every file its own s3:// object.
+	plan := goMultiFilePlan(model, staging, base, dir, true, false, "", "")
+	if plan.SourceKind != modelfetch.SourceKindHTTP {
+		t.Errorf("SourceKind = %q, want HTTP for a mixed set", plan.SourceKind)
+	}
+	got := map[string]modelfetch.FileSpec{}
+	for _, f := range plan.Files {
+		got[f.Path] = f
+	}
+	proj := got["UD-IQ4_XS/mmproj-BF16.gguf"]
+	if proj.Auth != modelfetch.AuthS3 || proj.URL != "s3://bucket/models/repo/mmproj-BF16.gguf" {
+		t.Errorf("the projector spec = %+v, want s3 auth at s3://bucket/models/repo/mmproj-BF16.gguf", proj)
+	}
+	shard := got["UD-IQ4_XS/model-00001.gguf"]
+	if shard.Auth != modelfetch.AuthS3 || shard.URL != "s3://bucket/models/repo/UD-IQ4_XS/model-00001.gguf" {
+		t.Errorf("the shard spec = %+v, want s3 auth at its own repo path", shard)
+	}
+}
+
 func TestFetchParity_MultiFileSerialAndMixedSources(t *testing.T) {
 	// serial: runGoMulti and runGoPlan set the process environment the Go engine reads (setMultiEnv), and Go refuses t.Setenv in a parallel test.
 	requireLinuxShell(t)
@@ -535,6 +697,8 @@ func TestFetchParity_MultiFileSerialAndMixedSources(t *testing.T) {
 	t.Run("a truncated transfer fails and keeps the partial", caseATruncatedTransferFailsAndKeepsThePartial)
 
 	t.Run("mixed sources carry each file's own auth", caseMixedSourcesCarryEachFileSOwnAuth)
+
+	t.Run("fileDestinations stage a renamed file beside the shards", caseFileDestinationsStageRenamedFilesBesideTheShards)
 }
 
 // authOrigin is an origin that records the Authorization header and can serve
@@ -1659,6 +1823,69 @@ func caseAColdSerialRunPublishesEveryFileAndItsSizeRecord(t *testing.T) {
 		}
 		if partials := allTempPartials(t, dir); len(partials) != 0 {
 			t.Errorf("%s left partials %v", name, partials)
+		}
+	}
+}
+
+// caseFileDestinationsStageRenamedFilesBesideTheShards is the Strata layout
+// from issue #2654: a GGUF repo whose shards live under a subdirectory and
+// whose vision projector sits at the repo root. spec.fileDestinations stages
+// the projector beside the shards, under the name the runtime scans for; the
+// digest stays keyed on the source path. Both sides must fetch the projector
+// from its repo path, publish it at the destination, and verify it there —
+// the origin serves only repo paths, so a destination-path fetch 404s.
+func caseFileDestinationsStageRenamedFilesBesideTheShards(t *testing.T) {
+	files := map[string][]byte{
+		"UD-IQ4_XS/model-00001-of-00002.gguf": bytes.Repeat([]byte("s1"), 2000),
+		"UD-IQ4_XS/model-00002-of-00002.gguf": bytes.Repeat([]byte("s2"), 2000),
+		"mmproj-BF16.gguf":                    bytes.Repeat([]byte("p"), 1000),
+	}
+	o := newStrictPathOrigin(t, files)
+	o.releaseAll()
+	model := newMultiModel(o.srv.URL, []string{
+		"UD-IQ4_XS/model-00001-of-00002.gguf",
+		"UD-IQ4_XS/model-00002-of-00002.gguf",
+		"mmproj-BF16.gguf",
+	})
+	model.Spec.Mmproj = "mmproj-BF16.gguf"
+	model.Spec.FileDestinations = map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj-BF16.gguf": "UD-IQ4_XS/mmproj-BF16.gguf",
+	}
+	model.Spec.FileSHA256 = map[string]inferencev1alpha1.SHA256Digest{
+		"mmproj-BF16.gguf": inferencev1alpha1.SHA256Digest(digestOf(files["mmproj-BF16.gguf"])),
+	}
+	fx := multiFixture{model: model, useCache: true}
+	shell, jar := parityMulti(t, fx, hostFS())
+	if shell.failed() || jar.failed() {
+		t.Fatalf("the renamed run failed: shell %v, go %v", shell.err, jar.err)
+	}
+	// The serial command verifies and publishes silently by design (#1965):
+	// the "SHA256 OK for" and "Published" log lines belong to the concurrent
+	// pool command only. The destination stamp asserted below is the proof
+	// that the renamed projector was hashed against its pin and published.
+	for name, dir := range map[string]string{"shell": shell.dir, "go": jar.dir} {
+		for rel, body := range map[string][]byte{
+			"UD-IQ4_XS/model-00001-of-00002.gguf": files["UD-IQ4_XS/model-00001-of-00002.gguf"],
+			"UD-IQ4_XS/model-00002-of-00002.gguf": files["UD-IQ4_XS/model-00002-of-00002.gguf"],
+			"UD-IQ4_XS/mmproj-BF16.gguf":          files["mmproj-BF16.gguf"],
+		} {
+			got, err := os.ReadFile(filepath.Join(dir, rel))
+			if err != nil || !bytes.Equal(got, body) {
+				t.Errorf("%s: %s is %d bytes (err %v), want %d", name, rel, len(got), err, len(body))
+			}
+			record, err := os.ReadFile(filepath.Join(dir, rel+".llmkube-size"))
+			if err != nil || string(record) != strconv.Itoa(len(body)) {
+				t.Errorf("%s: %s size record = %q (err %v)", name, rel, record, err)
+			}
+		}
+		// The projector stages beside the shards, not at the cache root: the
+		// repo's own layout must not reappear next to the renamed one.
+		if _, err := os.Stat(filepath.Join(dir, "mmproj-BF16.gguf")); !os.IsNotExist(err) {
+			t.Errorf("%s: the projector also staged at the repo's root path (err %v)", name, err)
+		}
+		stamp, err := os.ReadFile(filepath.Join(dir, "UD-IQ4_XS/mmproj-BF16.gguf.sha256"))
+		if err != nil || !strings.HasPrefix(string(stamp), string(model.Spec.FileSHA256["mmproj-BF16.gguf"])+" ") {
+			t.Errorf("%s: the destination stamp = %q (err %v)", name, stamp, err)
 		}
 	}
 }

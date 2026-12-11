@@ -12,12 +12,16 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -667,4 +671,163 @@ func TestApplyReclaimOwnerReclaimDown(t *testing.T) {
 			t.Fatalf("with-default: owner=%q want %q", owner, reclaimDefault)
 		}
 	})
+}
+
+// #2648: the puller name is also its selector label, so it must fit a label
+// value however long the pool and member names are, and stay distinct.
+func TestImagePullerNameFitsALabelValue(t *testing.T) {
+	long := strings.Repeat("m", 60)
+	a := imagePullerName("pool", long+"-a")
+	b := imagePullerName("pool", long+"-b")
+	for _, name := range []string{a, b} {
+		if len(name) > 63 {
+			t.Fatalf("imagePullerName = %q (%d chars), want <= 63", name, len(name))
+		}
+		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+			t.Fatalf("imagePullerName = %q is not a DNS-1123 label: %v", name, errs)
+		}
+	}
+	if a == b {
+		t.Fatalf("members %q and %q share the puller name %q", long+"-a", long+"-b", a)
+	}
+	if got := imagePullerName("pro2000", "d3-flash"); got != "pro2000-pull-d3-flash" {
+		t.Fatalf("imagePullerName(pro2000, d3-flash) = %q, want pro2000-pull-d3-flash", got)
+	}
+}
+
+// #2648: only a device-plugin resource narrows the puller. A native resource
+// fits every node's allocatable in some amount, so pinning on it would pin to
+// nothing useful.
+func TestExtendedResourceRequests(t *testing.T) {
+	c := corev1.Container{Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("4"),
+			corev1.ResourceMemory:           resource.MustParse("16Gi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("10Gi"),
+			"hugepages-2Mi":                 resource.MustParse("1Gi"),
+		},
+		Limits: corev1.ResourceList{
+			"nvidia.com/gpu":            resource.MustParse("2"),
+			"amd.com/gpu":               resource.MustParse("0"),
+			"kubernetes.io/something":   resource.MustParse("1"),
+			"requests.example.com/fpga": resource.MustParse("1"),
+		},
+	}}
+	got := extendedResourceRequests(c)
+	if len(got) != 1 {
+		t.Fatalf("extendedResourceRequests = %v, want only nvidia.com/gpu", got)
+	}
+	if q := got["nvidia.com/gpu"]; q.Cmp(resource.MustParse("2")) != 0 {
+		t.Fatalf("nvidia.com/gpu = %s, want 2", q.String())
+	}
+}
+
+func TestNodeAdvertises(t *testing.T) {
+	want := corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("2")}
+	node := func(gpus string) *corev1.Node {
+		n := &corev1.Node{}
+		if gpus != "" {
+			n.Status.Allocatable = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse(gpus)}
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		gpus string
+		want bool
+	}{{"", false}, {"0", false}, {"1", false}, {"2", true}, {"8", true}} {
+		if got := nodeAdvertises(node(tc.gpus), want); got != tc.want {
+			t.Errorf("nodeAdvertises(allocatable %q) = %v, want %v", tc.gpus, got, tc.want)
+		}
+	}
+}
+
+// #2648: node-affinity terms are ORed, so the node pin has to be ANDed into
+// each one; appended as its own term it would widen the puller instead. The
+// API server takes one value per metadata.name requirement, so each term is
+// repeated per node.
+func TestPinToNodes(t *testing.T) {
+	zone := corev1.NodeSelectorRequirement{Key: "topology.kubernetes.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"z1"}}
+	arch := corev1.NodeSelectorRequirement{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64"}}
+	preferred := []corev1.PreferredSchedulingTerm{{Weight: 1, Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{zone}}}}
+	pinOf := func(term corev1.NodeSelectorTerm) string {
+		if len(term.MatchFields) != 1 {
+			t.Fatalf("term %+v carries %d field requirements, want 1", term, len(term.MatchFields))
+		}
+		f := term.MatchFields[0]
+		if f.Key != metav1.ObjectNameField || f.Operator != corev1.NodeSelectorOpIn || len(f.Values) != 1 {
+			t.Fatalf("field requirement %+v, want metadata.name In [one node]", f)
+		}
+		return f.Values[0]
+	}
+
+	t.Run("no affinity gets one term per node", func(t *testing.T) {
+		got := pinToNodes(nil, []string{"gpu-a", "gpu-b"})
+		terms := got.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		if len(terms) != 2 || pinOf(terms[0]) != "gpu-a" || pinOf(terms[1]) != "gpu-b" {
+			t.Fatalf("terms = %+v, want one term pinned to each of gpu-a, gpu-b", terms)
+		}
+	})
+
+	t.Run("every term is narrowed per node, an empty one stays empty, the input is untouched", func(t *testing.T) {
+		in := &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
+				{MatchExpressions: []corev1.NodeSelectorRequirement{zone}},
+				{MatchExpressions: []corev1.NodeSelectorRequirement{arch}},
+				{},
+			}},
+			PreferredDuringSchedulingIgnoredDuringExecution: preferred,
+		}}
+		got := pinToNodes(in, []string{"gpu-a", "gpu-b"})
+		terms := got.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		if len(terms) != 5 {
+			t.Fatalf("got %d terms, want 5 (2 terms x 2 nodes, plus the empty one)", len(terms))
+		}
+		want := []struct {
+			key, node string
+		}{
+			{zone.Key, "gpu-a"}, {zone.Key, "gpu-b"}, {arch.Key, "gpu-a"}, {arch.Key, "gpu-b"},
+		}
+		for i, w := range want {
+			if len(terms[i].MatchExpressions) != 1 || terms[i].MatchExpressions[0].Key != w.key {
+				t.Errorf("term %d lost its own requirement: %+v", i, terms[i].MatchExpressions)
+			}
+			if got := pinOf(terms[i]); got != w.node {
+				t.Errorf("term %d pinned to %q, want %q", i, got, w.node)
+			}
+		}
+		if len(terms[4].MatchFields) != 0 || len(terms[4].MatchExpressions) != 0 {
+			t.Errorf("empty term (matches no node) became %+v, which would widen the puller", terms[4])
+		}
+		if len(got.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 {
+			t.Errorf("preferred terms dropped")
+		}
+		for i, term := range in.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+			if len(term.MatchFields) != 0 {
+				t.Errorf("input term %d was mutated: %+v", i, term)
+			}
+		}
+	})
+}
+
+// #2648: Node status is rewritten on kubelet heartbeats; only a change to
+// allocatable can move a puller's pin, so only that may wake the pools.
+func TestNodeAllocatableChanged(t *testing.T) {
+	base := &corev1.Node{Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}
+	heartbeat := base.DeepCopy()
+	heartbeat.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastHeartbeatTime: metav1.Now()}}
+	moreGPUs := base.DeepCopy()
+	moreGPUs.Status.Allocatable["nvidia.com/gpu"] = resource.MustParse("2")
+
+	if nodeAllocatableChanged.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: heartbeat}) {
+		t.Error("a heartbeat-only update passed the predicate")
+	}
+	if !nodeAllocatableChanged.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: moreGPUs}) {
+		t.Error("an allocatable change was filtered out")
+	}
+	if !nodeAllocatableChanged.Create(event.CreateEvent{Object: base}) {
+		t.Error("a node create was filtered out")
+	}
+	if !nodeAllocatableChanged.Delete(event.DeleteEvent{Object: base}) {
+		t.Error("a node delete was filtered out")
+	}
 }

@@ -381,3 +381,35 @@ func TestPoll_RequeueAtWaitsUntilDue(t *testing.T) {
 		t.Fatalf("later poll = %v, want the re-check delivered once", got)
 	}
 }
+
+// A standing report whose numbers move between checks is still one report: a
+// dedupKey keeps the first note's Event count and backoff while the message
+// changes (#2597). Without a dedupKey the same moves are new refusals, as the
+// start-refusal paths always behaved.
+func TestRefusalRecheck_DedupKeyKeepsOneReport(t *testing.T) {
+	const reason = EventReasonInsufficientMemory
+	const key = "default/phi"
+	dedup := servingChargeReportPrefix
+
+	var r refusalRechecks
+	changed, wait := r.note(key, reason, "msg v1", dedup, 1)
+	if !changed || wait != refusalRecheckInitial {
+		t.Errorf("first note: changed = %v, wait = %v, want true and %v",
+			changed, wait, refusalRecheckInitial)
+	}
+	changed, wait = r.note(key, reason, "msg v2 with moved numbers", dedup, 1)
+	if changed {
+		t.Error("a moved number read as a new report: changed = true, want false")
+	}
+	if wait != 2*refusalRecheckInitial {
+		t.Errorf("wait = %v, want %v", wait, 2*refusalRecheckInitial)
+	}
+
+	var plain refusalRechecks
+	plain.note(key, reason, "msg v1", "", 1)
+	changed, wait = plain.note(key, reason, "msg v2", "", 1)
+	if !changed || wait != refusalRecheckInitial {
+		t.Errorf("plain note after a message change: changed = %v, wait = %v, want true and %v",
+			changed, wait, refusalRecheckInitial)
+	}
+}

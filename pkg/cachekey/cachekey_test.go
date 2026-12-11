@@ -195,3 +195,93 @@ func TestEffectiveKeySingleFile(t *testing.T) {
 		t.Errorf("EffectiveKey single-file = %q, want empty", got)
 	}
 }
+
+// destModel builds the multi-file Model from the review repro: one repo, one
+// projector renamed to a shared destination name.
+func destModel(dests map[string]inferencev1alpha1.CacheDestPath) *inferencev1alpha1.Model {
+	return &inferencev1alpha1.Model{
+		Spec: inferencev1alpha1.ModelSpec{
+			Source:           "hf://org/repo",
+			Files:            []string{"UD-IQ4_XS/model.gguf", "mmproj.gguf"},
+			Mmproj:           "mmproj.gguf",
+			FileDestinations: dests,
+		},
+	}
+}
+
+// Two Models that rename different files to the same destination must not
+// share a cache directory: IfNotPresent would otherwise let the second Model
+// serve the first one's bytes under the destination name.
+func TestModelSourceKeyDistinguishesDestinations(t *testing.T) {
+	bf16 := destModel(map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj.gguf":          "mmproj.gguf",
+		"UD-IQ4_XS/model.gguf": "model.gguf",
+	})
+	f16 := destModel(map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj.gguf":          "mmproj.gguf",
+		"UD-IQ4_XS/model.gguf": "other.gguf",
+	})
+	if a, b := ModelSourceKey(bf16), ModelSourceKey(f16); a == b {
+		t.Errorf("Models differing only in destinations share cache key %q", a)
+	}
+}
+
+// A Model with destinations keys differently from the same Model without
+// them: the staged layout is no longer the source's alone.
+func TestModelSourceKeyDestinationsVsNone(t *testing.T) {
+	withDests := destModel(map[string]inferencev1alpha1.CacheDestPath{"mmproj.gguf": "mmproj.gguf"})
+	withoutDests := destModel(nil)
+	if a, b := ModelSourceKey(withDests), ModelSourceKey(withoutDests); a == b {
+		t.Errorf("Model with destinations shares source-only key %q", a)
+	}
+}
+
+// Models without destinations keep their pre-destinations key, so an operator
+// upgrade re-downloads nothing.
+func TestModelSourceKeyWithoutDestinationsStable(t *testing.T) {
+	got := ModelSourceKey(destModel(nil))
+	if want := Compute("hf://org/repo"); got != want {
+		t.Errorf("ModelSourceKey without destinations = %q, want the source-only key %q", got, want)
+	}
+}
+
+// The key folds sorted "source -> destination" pairs after the source, the
+// same way URL file entries fold in, so declaration order cannot split one
+// destination map across two keys.
+func TestModelSourceKeyFoldsSortedPairs(t *testing.T) {
+	m := destModel(map[string]inferencev1alpha1.CacheDestPath{
+		"mmproj.gguf":          "projector.gguf",
+		"UD-IQ4_XS/model.gguf": "model.gguf",
+	})
+	want := Compute("hf://org/repo\n" +
+		"UD-IQ4_XS/model.gguf -> model.gguf\n" +
+		"mmproj.gguf -> projector.gguf")
+	if got := ModelSourceKey(m); got != want {
+		t.Errorf("ModelSourceKey = %q, want the source plus sorted destination pairs %q", got, want)
+	}
+}
+
+// URL entries and destinations fold together: an explicit URL source with a
+// rename keys on both, so neither the origin nor the layout can be swapped
+// under a cached file.
+func TestModelSourceKeyURLsAndDestinations(t *testing.T) {
+	m := &inferencev1alpha1.Model{
+		Spec: inferencev1alpha1.ModelSpec{
+			Source: "hf://org/repo",
+			Files: []string{
+				"https://example.com/origin/model.gguf",
+				"UD-IQ4_XS/model.gguf",
+			},
+			FileDestinations: map[string]inferencev1alpha1.CacheDestPath{
+				"UD-IQ4_XS/model.gguf": "extra.gguf",
+			},
+		},
+	}
+	want := Compute("hf://org/repo\n" +
+		"https://example.com/origin/model.gguf\n" +
+		"UD-IQ4_XS/model.gguf\n" +
+		"UD-IQ4_XS/model.gguf -> extra.gguf")
+	if got := ModelSourceKey(m); got != want {
+		t.Errorf("ModelSourceKey = %q, want source, URLs and destination pairs %q", got, want)
+	}
+}
