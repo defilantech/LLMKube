@@ -5,6 +5,33 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2](https://github.com/defilantech/LLMKube/compare/v0.11.1...v0.11.2) (2026-12-12)
+
+
+### Features
+
+* add the radiance runtime ([#2641](https://github.com/defilantech/LLMKube/issues/2641)) ([60d90ce](https://github.com/defilantech/LLMKube/commit/60d90ce5f8da10dc9ffa18f0f69e0e8943564c7d))
+* **api:** add spec.fileDestinations ([#2654](https://github.com/defilantech/LLMKube/issues/2654)) ([#2663](https://github.com/defilantech/LLMKube/issues/2663)) ([e8e5c81](https://github.com/defilantech/LLMKube/commit/e8e5c81fda6b2ba16cb2fad33d4ef5362e4f066d))
+* **controller:** add namespace-scoped watch with per-namespace RBAC ([#2638](https://github.com/defilantech/LLMKube/issues/2638)) ([7aa8098](https://github.com/defilantech/LLMKube/commit/7aa80981eebb8b5b4df564458587c315cb5d3010))
+* force a chosen ModelPool member resident with spec.activeMember and llmkube pool swap ([#2667](https://github.com/defilantech/LLMKube/issues/2667)) ([dc778e1](https://github.com/defilantech/LLMKube/commit/dc778e1d2738973418228efbaf0b013b187cdb6a))
+* **modelpool:** keep stopped members' images pulled with keepImagesPulled ([#2664](https://github.com/defilantech/LLMKube/issues/2664)) ([2b2b154](https://github.com/defilantech/LLMKube/commit/2b2b154cd582f6b856f9a60e72c30c8680b17202))
+* report a serving Metal engine whose Model memoryBudget is lowered below its charge ([#2674](https://github.com/defilantech/LLMKube/issues/2674)) ([853ce72](https://github.com/defilantech/LLMKube/commit/853ce72daa9950a40c1d3541c5ed653bbbed63db))
+
+
+### Bug Fixes
+
+* **cli:** keep the controller's local-source copies in cache clear --orphaned ([#2649](https://github.com/defilantech/LLMKube/issues/2649)) ([b152cf8](https://github.com/defilantech/LLMKube/commit/b152cf80310c4cf74d1498d4b587df5e91e0a261))
+* **router:** hold a pooled request until the member's Service routes ([#2653](https://github.com/defilantech/LLMKube/issues/2653)) ([23baf39](https://github.com/defilantech/LLMKube/commit/23baf39fd5bce7007c9de7744f7ad3a6098358ca))
+* **router:** measure latency metrics to the forwarded body, not response headers ([#2678](https://github.com/defilantech/LLMKube/issues/2678)) ([2bd89b5](https://github.com/defilantech/LLMKube/commit/2bd89b59d24535c44de329e2423f7cb37295ce17))
+* **router:** skip swapDelay when re-holding a refused dispatch ([#2670](https://github.com/defilantech/LLMKube/issues/2670)) ([832d0b7](https://github.com/defilantech/LLMKube/commit/832d0b7e0d0c07b80193b808851b8e4ce96b6370))
+
+
+### Documentation
+
+* clarify poolActivation swapDelay and a guide sentence ([#2671](https://github.com/defilantech/LLMKube/issues/2671)) ([7496311](https://github.com/defilantech/LLMKube/commit/7496311cbd4c0bd7f103640551ca5a022ce1b9e3))
+* describe InsufficientMemory on a serving engine ([#2600](https://github.com/defilantech/LLMKube/issues/2600)) ([cd3d411](https://github.com/defilantech/LLMKube/commit/cd3d411a2e541b0885c45b3911c47f8bc6c3504a))
+* refresh ROADMAP.md for v0.10.19 ([#2486](https://github.com/defilantech/LLMKube/issues/2486)) ([32c951d](https://github.com/defilantech/LLMKube/commit/32c951d45c1c1d7d3893fe2c4a922edb66c73713))
+
 ## [0.11.1](https://github.com/defilantech/LLMKube/compare/v0.11.0...v0.11.1) (2026-12-07)
 
 
