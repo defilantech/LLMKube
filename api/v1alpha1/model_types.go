@@ -65,6 +65,7 @@ type CacheDestPath string
 // +kubebuilder:validation:XValidation:rule="!has(self.downloadConcurrency) || (has(self.files) && self.files.size() > 0 && (!has(self.source) || (!self.source.startsWith('pvc://') && !self.source.startsWith('oci://'))))",message="downloadConcurrency sets how many spec.files the downloader stages at once: it requires spec.files, and a pvc:// or oci:// source is not downloaded"
 // +kubebuilder:validation:XValidation:rule="!(has(self.prefetch) && self.prefetch && has(self.modelCache) && has(self.modelCache.persistence) && self.modelCache.persistence == 'Ephemeral')",message="prefetch cannot be combined with modelCache.persistence Ephemeral: there is no cache volume to stage into"
 // +kubebuilder:validation:XValidation:rule="!has(self.prefetchOCI) || !has(self.modelCache)",message="prefetchOCI cannot be combined with modelCache; configure service caches on InferenceService"
+// +kubebuilder:validation:XValidation:rule="!has(self.modelCache) || !has(self.modelCache.runtimeCache) || !has(self.modelCache.runtimeCache.storage)",message="modelCache.runtimeCache.storage is supported on the InferenceService only; set it on each service"
 type ModelSpec struct {
 	// Source defines where to obtain the model. It may be omitted when every
 	// files entry is an absolute http(s) or s3 object URL.

@@ -50,6 +50,12 @@ func resolveEffectiveModelCache(isvc *inferencev1alpha1.InferenceService, model 
 	if model != nil && model.Spec.ModelCache != nil {
 		inherited := model.Spec.ModelCache.DeepCopy()
 		inherited.Prefetch = false
+		// The Model CRD rejects runtimeCache.storage (#2635); a Model written
+		// past that rule must not hand a claim to every service that
+		// references it.
+		if inherited.RuntimeCache != nil {
+			inherited.RuntimeCache.Storage = nil
+		}
 		cache.spec = inherited
 	}
 	return cache
@@ -112,6 +118,15 @@ func (e effectiveModelCache) runtimeCacheMountPath() string {
 		return ""
 	}
 	return e.spec.RuntimeCache.MountPath
+}
+
+// runtimeCacheStorage returns the claim the runtime cache asks for of its own
+// (#2635), or nil when it lives on the model cache claim.
+func (e effectiveModelCache) runtimeCacheStorage() *inferencev1alpha1.RuntimeCacheStorageSpec {
+	if e.spec == nil || e.spec.RuntimeCache == nil {
+		return nil
+	}
+	return e.spec.RuntimeCache.Storage
 }
 
 // pvcName returns the name of the model cache PVC for the given mode. An

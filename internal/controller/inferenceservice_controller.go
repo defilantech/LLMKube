@@ -148,6 +148,11 @@ type InferenceServiceReconciler struct {
 	// reader.
 	PodLogReader PodLogReader
 
+	// APIReader re-reads the runtime cache claim uncached after a create
+	// conflict, when the cache has not caught up; nil falls back to the
+	// client (tests).
+	APIReader client.Reader
+
 	// RelayImage is the image for Metal relay pods (router-proxy in --relay
 	// mode). Wired from --router-proxy-image; empty uses the router-proxy default.
 	RelayImage string
@@ -312,9 +317,15 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	r.warnIgnoredModelCacheClaim(inferenceService, model, cache)
 	r.warnPrefetchTargetMismatch(inferenceService, model, cache)
 	r.warnUnboundedEphemeralCache(inferenceService, cache)
-	// One runtime-cache decision per reconcile, so the warning and the render
-	// cannot disagree and the cache claim is read once.
-	runtimeCache := r.runtimeCachePlanFor(ctx, inferenceService, model, cache, resolveBackend(inferenceService))
+	// One runtime-cache decision per reconcile, settled by ensureRuntimeCachePVC,
+	// so the warning and the render cannot disagree and each claim is read once.
+	runtimeCache, err := r.ensureRuntimeCachePVC(ctx, inferenceService,
+		r.runtimeCachePlanFor(ctx, inferenceService, model, cache, resolveBackend(inferenceService)))
+	if err != nil {
+		log.Error(err, "Failed to ensure runtime cache PVC exists", "namespace", inferenceService.Namespace)
+		return r.updateStatusWithSchedulingInfo(ctx, inferenceService, PhaseFailed, modelReady, 0, inferenceService.Status.Replicas, desiredReplicas, "",
+			fmt.Sprintf("Failed to ensure runtime cache PVC: %v", err), nil)
+	}
 	r.warnRuntimeCacheNotApplied(inferenceService, runtimeCache)
 
 	isMetal := isMetalModel(model)
@@ -400,6 +411,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, lifetimeRequeue)
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, hpaRequeue)
+	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, runtimeCache.requeueAfter)
 	// A Ready multiNode group with a failure count comes back once it has
 	// stayed Ready long enough for the count to be forgotten (#1856).
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, multiNodeRecreateResetRequeue(inferenceService, time.Now()))

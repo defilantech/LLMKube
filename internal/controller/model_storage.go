@@ -237,23 +237,20 @@ func (r *InferenceServiceReconciler) warnUnboundedEphemeralCache(
 			"overrun evicts this pod rather than filling the node")
 }
 
-// warnIgnoredModelCacheStorageClass emits a ModelCacheStorageClassIgnored
-// warning event when spec.modelCache.storageClassName is set but the claim the
-// service will mount already exists with a different class. The class of an
-// existing claim never changes (storageClassName is immutable once bound): in
-// shared mode the first writer's class is final for the namespace, and in
-// perService mode an edit against the service's own claim is ignored until the
-// claim is deleted. Neither case may pass silently (#1963).
-func (r *InferenceServiceReconciler) warnIgnoredModelCacheStorageClass(
+// warnIgnoredStorageClass emits a warning event (reason) that the class
+// requested in field is ignored because the existing claim already has another.
+// The class of an existing claim never changes (storageClassName is immutable
+// once bound): for the model cache, in shared mode the first writer's class is
+// final for the namespace, and in perService mode an edit against the
+// service's own claim is ignored until the claim is deleted. Neither case may
+// pass silently (#1963).
+func (r *InferenceServiceReconciler) warnIgnoredStorageClass(
 	isvc *inferencev1alpha1.InferenceService,
-	cache effectiveModelCache,
+	requested string,
 	existing *corev1.PersistentVolumeClaim,
+	field, claimKind, reason string,
 ) {
-	if r.Recorder == nil {
-		return
-	}
-	requested := cache.storageClassName()
-	if requested == "" {
+	if r.Recorder == nil || requested == "" {
 		return
 	}
 	existingClass := "the cluster default"
@@ -263,9 +260,9 @@ func (r *InferenceServiceReconciler) warnIgnoredModelCacheStorageClass(
 	if existingClass == requested {
 		return
 	}
-	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCacheStorageClassIgnored", "Reconcile",
-		"spec.modelCache.storageClassName %q is ignored: model cache PVC %q already exists with class %q and the field is immutable once the claim is created; the existing class stays in effect until the claim is deleted",
-		requested, existing.Name, existingClass)
+	r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, reason, "Reconcile",
+		"%s %q is ignored: %s %q already exists with class %q and the field is immutable once the claim is created; the existing class stays in effect until the claim is deleted",
+		field, requested, claimKind, existing.Name, existingClass)
 }
 
 // warnIgnoredModelCacheSize emits a ModelCacheSizeIgnored warning event when
@@ -292,11 +289,6 @@ func (r *InferenceServiceReconciler) warnIgnoredModelCacheSize(
 // rejection is reported as a ModelCacheResizeRejected warning rather than an
 // error, because the service runs fine on the claim it already has. The
 // operator needs no StorageClass read for this.
-//
-// A Pending claim is left alone: its request is immutable until it binds, so
-// a patch could only be rejected. The claim is grown on a reconcile after it
-// binds (the serving pod's own events trigger one). A size at or below the
-// current request is a no-op, so a smaller size never shrinks a claim.
 func (r *InferenceServiceReconciler) growModelCachePVC(
 	ctx context.Context,
 	isvc *inferencev1alpha1.InferenceService,
@@ -325,6 +317,46 @@ func (r *InferenceServiceReconciler) growModelCachePVC(
 		}
 		return nil
 	}
+	return r.growOwnedPVC(ctx, isvc, pvc, requested, desired, modelCacheGrowth)
+}
+
+// pvcGrowth names one claim growOwnedPVC grows for a service: the field that
+// sizes it, what its events call the claim, and the reasons they carry.
+type pvcGrowth struct {
+	field          string
+	claimKind      string
+	rejectedReason string
+}
+
+// modelCacheGrowth is how growOwnedPVC reports on the perService model cache
+// claim.
+var modelCacheGrowth = pvcGrowth{
+	field:          "modelCache.size",
+	claimKind:      "model cache PVC",
+	rejectedReason: "ModelCacheResizeRejected",
+}
+
+// growOwnedPVC raises the storage request of a claim the operator created for
+// isvc, which the caller has checked it controls, to desired (requested is the
+// value as the user wrote it, for the events). A rejected patch is a warning,
+// not an error.
+//
+// A Pending claim is left alone: its request is immutable until it binds, so
+// a patch could only be rejected. The claim is grown on a reconcile after it
+// binds (the serving pod's own events trigger one). A size at or below the
+// current request is a no-op, so a smaller size never shrinks a claim.
+func (r *InferenceServiceReconciler) growOwnedPVC(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	pvc *corev1.PersistentVolumeClaim,
+	requested string,
+	desired resource.Quantity,
+	g pvcGrowth,
+) error {
+	current := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+	if desired.Cmp(current) <= 0 {
+		return nil
+	}
 	if pvc.Status.Phase != corev1.ClaimBound {
 		return nil
 	}
@@ -334,15 +366,15 @@ func (r *InferenceServiceReconciler) growModelCachePVC(
 	if err := r.Patch(ctx, pvc, patch); err != nil {
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
 			if r.Recorder != nil {
-				r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "ModelCacheResizeRejected", "Reconcile",
-					"modelCache.size %q is not applied: growing model cache PVC %q from %s was rejected (%v); the claim keeps its current size. One cause is a StorageClass without allowVolumeExpansion: true",
-					requested, pvc.Name, current.String(), err)
+				r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, g.rejectedReason, "Reconcile",
+					"%s %q is not applied: growing %s %q from %s was rejected (%v); the claim keeps its current size. One cause is a StorageClass without allowVolumeExpansion: true",
+					g.field, requested, g.claimKind, pvc.Name, current.String(), err)
 			}
 			return nil
 		}
-		return fmt.Errorf("failed to grow model cache PVC %q: %w", pvc.Name, err)
+		return fmt.Errorf("failed to grow %s %q: %w", g.claimKind, pvc.Name, err)
 	}
-	logf.FromContext(ctx).Info("Raised model cache PVC storage request",
+	logf.FromContext(ctx).Info("Raised "+g.claimKind+" storage request",
 		"namespace", pvc.Namespace, "name", pvc.Name, "from", current.String(), "to", desired.String())
 	return nil
 }
@@ -2676,7 +2708,8 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 	pvc := &corev1.PersistentVolumeClaim{}
 	err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: namespace}, pvc)
 	if err == nil {
-		r.warnIgnoredModelCacheStorageClass(isvc, cache, pvc)
+		r.warnIgnoredStorageClass(isvc, cache.storageClassName(), pvc,
+			"spec.modelCache.storageClassName", "model cache PVC", "ModelCacheStorageClassIgnored")
 		if !shared {
 			return r.growModelCachePVC(ctx, isvc, cache, pvc)
 		}
@@ -2738,7 +2771,7 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 	// A per-service spec.modelCache.storageClassName overrides the
 	// operator-global flag for the claim created here (#1963); the class of an
 	// already-existing claim is never changed, immutability aside, which is
-	// what warnIgnoredModelCacheStorageClass surfaces in both cache modes.
+	// what warnIgnoredStorageClass surfaces in both cache modes.
 	effectiveClass := cache.storageClassName()
 	if effectiveClass == "" {
 		effectiveClass = r.ModelCacheClass

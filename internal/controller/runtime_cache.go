@@ -20,10 +20,17 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -44,13 +51,19 @@ const (
 	// subdirectory per InferenceService.
 	runtimeCacheClaimDirName = "_runtime-cache"
 
+	// runtimeCacheVolumeName is the pod volume of the runtime cache's own claim
+	// (spec.modelCache.runtimeCache.storage, #2635).
+	runtimeCacheVolumeName = "runtime-cache"
+
 	// runtimeCachePrepContainerName creates the per-service directory and the
 	// runtime's cache directories with a controlled owner.
 	runtimeCachePrepContainerName = "runtime-cache-prep"
 
 	// ReasonRuntimeCacheUnsupported reports a runtimeCache request the serving
 	// Pod cannot honor: no writable cache claim, a runtime without a persistent
-	// cache, or a Metal service with no serving container.
+	// cache, a Metal service with no serving container, or, for a claim of its
+	// own, a service that can run more than one Pod or a claim name another
+	// claim already holds.
 	ReasonRuntimeCacheUnsupported = "RuntimeCacheUnsupported"
 
 	// ReasonRuntimeCacheNeedsPrepare reports a runtimeCache request declined
@@ -83,9 +96,23 @@ type runtimeCachePlan struct {
 	// the request was declined, taken over, or never made.
 	root string
 	dirs []RuntimeCacheDir
+	// claim is the runtime cache's own claim (runtimeCache.storage, #2635),
+	// which the pod mounts in place of the model cache claim. Nil when the
+	// directory lives on the model cache claim.
+	claim *runtimeCacheClaim
 	// reason and message back the warning event when the request is declined.
 	reason  string
 	message string
+	// requeueAfter re-checks a decline that cluster state outside the
+	// service's spec decides, which no watch event maps to this service.
+	requeueAfter time.Duration
+}
+
+// runtimeCacheClaim is the claim runtimeCache.storage asks the operator for.
+type runtimeCacheClaim struct {
+	name  string
+	size  resource.Quantity
+	class string
 }
 
 // applied reports whether the serving Pod gets the mount, the env and, unless
@@ -93,6 +120,11 @@ type runtimeCachePlan struct {
 // A runtime with no built-in cache list applies with no dirs: the mount is the
 // whole feature there, and the user points the runtime at it (#2636).
 func (p runtimeCachePlan) applied() bool { return p.root != "" }
+
+// sharesWeightsVolume reports whether the applied cache lives on the model
+// cache claim, whose prefetched volume source must then be writable. A claim
+// of its own (#2635) leaves the weights volume read-only.
+func (p runtimeCachePlan) sharesWeightsVolume() bool { return p.applied() && p.claim == nil }
 
 // runtimeCacheReservedDirs are directories the per-service cache directory
 // must never hide (#2636): the read-only weights mount, the device directory
@@ -134,6 +166,10 @@ func (r *InferenceServiceReconciler) runtimeCachePlanFor(
 ) runtimeCachePlan {
 	plan := r.runtimeCachePlan(isvc, model, cache, backend)
 	if !plan.applied() {
+		return plan
+	}
+	// A claim of its own is read once, by ensureRuntimeCachePVC.
+	if plan.claim != nil {
 		return plan
 	}
 	if modes, readOnly := r.runtimeCacheClaimAccessModes(ctx, isvc, cache); readOnly {
@@ -226,7 +262,12 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	if userMountsAt(isvc.Spec.ExtraVolumeMounts, root) {
 		return runtimeCachePlan{}
 	}
+	// A claim of its own (#2635) does not depend on how the weights are
+	// stored, so the declines below, which all come from the model cache
+	// claim, do not apply to it.
+	storage := cache.runtimeCacheStorage()
 	switch {
+	case storage != nil:
 	case isvc.Spec.SkipModelInit != nil && *isvc.Spec.SkipModelInit:
 		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: "spec.modelCache.runtimeCache.enabled is ignored: spec.skipModelInit stages no model, so the Pod mounts no cache claim to keep the runtime's caches on"}
 	case !operatorStagesModel(isvc, backend):
@@ -270,7 +311,15 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	if len(dirs) > 0 && len(kept) == 0 {
 		return runtimeCachePlan{}
 	}
-	if declined, ok := r.runtimeCachePrefetchDecline(isvc, model, cache); ok {
+	var claim *runtimeCacheClaim
+	if storage != nil {
+		var declined *runtimeCachePlan
+		if claim, declined = runtimeCacheOwnClaim(isvc, storage); declined != nil {
+			return *declined
+		}
+	} else if declined, ok := r.runtimeCachePrefetchDecline(isvc, model, cache); ok {
+		// The prefetched claim stays read-only beside a claim of its own, so
+		// only the shared claim needs the group the prefetch wrote it in.
 		return declined
 	}
 	// Under never kubelet creates the missing subPath directory itself. On the
@@ -281,7 +330,173 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	if !cachePrepIncluded(r.ModelCachePrep) && !podGetsFSGroup(isvc, r.DefaultFSGroup) {
 		return runtimeCachePlan{reason: ReasonRuntimeCacheNeedsPrepare, message: runtimeCacheNeedsPrepareMessage(isvc)}
 	}
-	return runtimeCachePlan{root: root, dirs: kept}
+	return runtimeCachePlan{root: root, dirs: kept, claim: claim}
+}
+
+// runtimeCacheOwnClaim returns the claim runtimeCache.storage asks for, or the
+// declined plan when the service cannot have it.
+func runtimeCacheOwnClaim(
+	isvc *inferencev1alpha1.InferenceService,
+	storage *inferencev1alpha1.RuntimeCacheStorageSpec,
+) (*runtimeCacheClaim, *runtimeCachePlan) {
+	// The CRD requires a positive size; this is the backstop behind CEL,
+	// so no pod ever waits on a claim the operator cannot create.
+	size, err := resource.ParseQuantity(storage.Size)
+	if err != nil || size.Sign() <= 0 {
+		return nil, &runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: runtimeCacheOwnClaimDeclined + "storage.size must be a positive quantity"}
+	}
+	if why := runtimeCacheMultiPod(isvc); why != "" {
+		return nil, &runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			runtimeCacheOwnClaimDeclined+"%s, and the ReadWriteOnce claim that runtimeCache.storage creates serves one Pod, so a second Pod on another node could not mount it",
+			why)}
+	}
+	// The operator's volume beside a user volume of the same name would
+	// make the API server reject the Deployment, as devShmVolume avoids.
+	if slices.ContainsFunc(isvc.Spec.ExtraVolumes, func(v corev1.Volume) bool { return v.Name == runtimeCacheVolumeName }) {
+		return nil, &runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			runtimeCacheOwnClaimDeclined+"spec.extraVolumes already has a volume named %q, the name of the volume the operator mounts the claim from; rename that volume",
+			runtimeCacheVolumeName)}
+	}
+	return &runtimeCacheClaim{name: runtimeCacheClaimName(isvc), size: size, class: storage.StorageClassName}, nil
+}
+
+// runtimeCacheClaimName is the claim the operator creates for the runtime
+// cache of one service (#2635).
+func runtimeCacheClaimName(isvc *inferencev1alpha1.InferenceService) string {
+	return isvc.Name + "-runtime-cache"
+}
+
+// runtimeCacheMultiPod names why the service can run more than one Pod, or
+// returns "". spec.replicas is read rather than the post-suspend count, so a
+// suspended service that would resume with two Pods provisions no claim either.
+func runtimeCacheMultiPod(isvc *inferencev1alpha1.InferenceService) string {
+	switch {
+	case isvc.Spec.MultiNode != nil:
+		return "spec.multiNode runs a group of Pods"
+	case isvc.Spec.Replicas != nil && *isvc.Spec.Replicas > 1:
+		return fmt.Sprintf("spec.replicas is %d", *isvc.Spec.Replicas)
+	case isvc.Spec.Autoscaling != nil && isvc.Spec.Autoscaling.MaxReplicas > 1:
+		return fmt.Sprintf("spec.autoscaling.maxReplicas is %d", isvc.Spec.Autoscaling.MaxReplicas)
+	}
+	return ""
+}
+
+// runtimeCacheOwnClaimDeclined starts the message of a decline that comes from
+// runtimeCache.storage: the whole feature is dropped, since the directory never
+// falls back to the model cache claim.
+const runtimeCacheOwnClaimDeclined = "spec.modelCache.runtimeCache is ignored, with no fallback to the model cache claim: "
+
+// runtimeCacheForeignClaimRequeueAfter re-checks a runtime cache claim name that
+// another claim holds. Nothing maps that claim's events to this service (Owns
+// maps only owned objects, and PVCs are not watched), so its deletion takes
+// effect only on this timer. Same cadence as deploymentNameTakenRequeueAfter.
+const runtimeCacheForeignClaimRequeueAfter = 2 * time.Minute
+
+// runtimeCacheClaimGoneRequeueAfter re-checks a claim on its way out: a foreign
+// claim being deleted (typically a recreated service's old claim, held by
+// pvc-protection until its pod is gone), or one deleted between a create
+// conflict and the re-read. Short, so the new claim usually lands before the
+// new pod starts and the service rolls once.
+const runtimeCacheClaimGoneRequeueAfter = 10 * time.Second
+
+// ensureRuntimeCachePVC creates the runtime cache's own claim for a plan that
+// applies it (#2635), or grows the existing one, and returns the plan to warn
+// about and render. It runs only after the plan decided, so a declined,
+// disabled or taken-over request never provisions a claim. A claim of that
+// name this service does not control is never mounted or changed: the plan
+// comes back declined, with a requeue.
+func (r *InferenceServiceReconciler) ensureRuntimeCachePVC(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	plan runtimeCachePlan,
+) (runtimeCachePlan, error) {
+	claim := plan.claim
+	if claim == nil {
+		return plan, nil
+	}
+	key := types.NamespacedName{Name: claim.name, Namespace: isvc.Namespace}
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, key, pvc)
+	if apierrors.IsNotFound(err) {
+		newPVC := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      claim.name,
+				Namespace: isvc.Namespace,
+				Labels: map[string]string{
+					"app.kubernetes.io/name":       "llmkube",
+					"app.kubernetes.io/component":  "runtime-cache",
+					"app.kubernetes.io/managed-by": "llmkube-controller",
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: claim.size},
+				},
+			},
+		}
+		if claim.class != "" {
+			class := claim.class
+			newPVC.Spec.StorageClassName = &class
+		}
+		if err := setControllerReferenceUnblocked(isvc, newPVC, r.Scheme); err != nil {
+			return plan, fmt.Errorf("failed to set owner reference on runtime cache PVC: %w", err)
+		}
+		err = r.Create(ctx, newPVC)
+		if err == nil {
+			logf.FromContext(ctx).Info("Created runtime cache PVC", "namespace", isvc.Namespace, "name", claim.name)
+			return plan, nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return plan, fmt.Errorf("failed to create runtime cache PVC: %w", err)
+		}
+		// The cached read missed a claim that exists: the cache is behind,
+		// whether the claim is this service's own from a previous pass or
+		// another writer's, so the re-read goes to the API server.
+		reader := client.Reader(r.Client)
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		err = reader.Get(ctx, key, pvc)
+		if apierrors.IsNotFound(err) {
+			// Deleted in between: nothing to mount or to blame yet, so
+			// render without the cache and decide on the next pass.
+			return runtimeCachePlan{requeueAfter: runtimeCacheClaimGoneRequeueAfter}, nil
+		}
+	}
+	if err != nil {
+		return plan, fmt.Errorf("failed to read runtime cache PVC %q: %w", claim.name, err)
+	}
+	if declined, foreign := runtimeCacheForeignClaim(isvc, pvc); foreign {
+		return declined, nil
+	}
+	r.warnIgnoredStorageClass(isvc, claim.class, pvc, "spec.modelCache.runtimeCache.storage.storageClassName", "runtime cache PVC", "RuntimeCacheStorageClassIgnored")
+	return plan, r.growOwnedPVC(ctx, isvc, pvc, claim.size.String(), claim.size, runtimeCacheGrowth)
+}
+
+// runtimeCacheForeignClaim returns the declined plan for a runtime cache claim
+// this service does not control, or false for its own. A claim still being
+// deleted (one a deleted service of the same name owned) is retried rather
+// than blamed on the user.
+func runtimeCacheForeignClaim(isvc *inferencev1alpha1.InferenceService, pvc *corev1.PersistentVolumeClaim) (runtimeCachePlan, bool) {
+	if metav1.IsControlledBy(pvc, isvc) {
+		return runtimeCachePlan{}, false
+	}
+	if pvc.DeletionTimestamp != nil {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+			runtimeCacheOwnClaimDeclined+"PVC %q, which this service does not own, is being deleted; the operator retries every %s and creates the claim once it is gone",
+			pvc.Name, runtimeCacheClaimGoneRequeueAfter), requeueAfter: runtimeCacheClaimGoneRequeueAfter}, true
+	}
+	return runtimeCachePlan{reason: ReasonRuntimeCacheUnsupported, message: fmt.Sprintf(
+		runtimeCacheOwnClaimDeclined+"PVC %q already exists and was not created by the operator for this service, so it is left as it is; delete or rename it to let the operator create the claim (checked again every %s)",
+		pvc.Name, runtimeCacheForeignClaimRequeueAfter), requeueAfter: runtimeCacheForeignClaimRequeueAfter}, true
+}
+
+// runtimeCacheGrowth is how growOwnedPVC reports on the runtime cache claim.
+var runtimeCacheGrowth = pvcGrowth{
+	field:          "modelCache.runtimeCache.storage.size",
+	claimKind:      "runtime cache PVC",
+	rejectedReason: "RuntimeCacheResizeRejected",
 }
 
 // runtimeCachePrefetchDecline declines the runtime cache on a prefetched claim
@@ -387,9 +602,43 @@ func modelCacheVolumeFor(sc modelStorageConfig, cache effectiveModelCache, mode 
 	return ""
 }
 
+// runtimeCacheRender returns what an applied plan adds to the pod: the serving
+// container's mount and env, the prep container (nil under
+// --model-cache-prep=never), and the volume of the runtime cache's own claim
+// (none when the directory lives on the model cache claim). A nil mount means
+// nothing is added: the plan declines, or the pod mounts no cache claim.
+func (r *InferenceServiceReconciler) runtimeCacheRender(
+	isvc *inferencev1alpha1.InferenceService,
+	plan runtimeCachePlan,
+	sc modelStorageConfig,
+	cache effectiveModelCache,
+) (*corev1.VolumeMount, []corev1.EnvVar, *corev1.Container, []corev1.Volume) {
+	if !plan.applied() {
+		return nil, nil, nil, nil
+	}
+	var own []corev1.Volume
+	var volume string
+	if plan.claim != nil {
+		volume = runtimeCacheVolumeName
+		own = []corev1.Volume{{
+			Name: volume,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: plan.claim.name},
+			},
+		}}
+	} else {
+		volume = modelCacheVolumeFor(sc, cache, r.ModelCacheMode)
+	}
+	if volume == "" {
+		return nil, nil, nil, nil
+	}
+	return runtimeCacheMount(isvc, volume, plan.root), runtimeCacheEnvVars(plan.root, plan.dirs),
+		r.runtimeCachePrepFor(isvc, volume, plan.dirs), own
+}
+
 // runtimeCacheMount returns the mount that puts the per-service directory at
-// root. It reuses the weights volume through a subPath, so the pod never sees a
-// sibling service's cache directory.
+// root. It mounts volume (the weights volume, or the runtime cache's own claim)
+// through a subPath, so the pod never sees a sibling service's cache directory.
 func runtimeCacheMount(isvc *inferencev1alpha1.InferenceService, volume, root string) *corev1.VolumeMount {
 	return &corev1.VolumeMount{
 		Name:      volume,

@@ -191,6 +191,37 @@ func TestResolveEffectiveModelCacheCopiesTheModelBlock(t *testing.T) {
 	}
 }
 
+// runtimeCache.storage is supported on the InferenceService only (#2635): a
+// Model that carries it past the CRD rule must not give every referencing
+// service a claim, while the service's own storage and the Model's other
+// runtimeCache fields still resolve, and the Model's block stays untouched.
+func TestResolveEffectiveModelCacheIgnoresModelRuntimeCacheStorage(t *testing.T) {
+	storage := &inferencev1alpha1.RuntimeCacheStorageSpec{Size: "1Gi"}
+	model := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
+	model.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state", Storage: storage},
+	}
+
+	got := resolveEffectiveModelCache(&inferencev1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"}}, model)
+	if got.runtimeCacheStorage() != nil {
+		t.Errorf("runtimeCacheStorage() = %+v, want nil for a Model-level storage", got.runtimeCacheStorage())
+	}
+	if !got.runtimeCacheEnabled() || got.runtimeCacheMountPath() != "/state" {
+		t.Errorf("the Model's other runtimeCache fields were dropped: enabled %v, mountPath %q", got.runtimeCacheEnabled(), got.runtimeCacheMountPath())
+	}
+	if model.Spec.ModelCache.RuntimeCache.Storage == nil {
+		t.Error("ignoring the Model's storage must not clear it on the Model itself")
+	}
+
+	isvc := &inferencev1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"}}
+	isvc.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: storage},
+	}
+	if got := resolveEffectiveModelCache(isvc, model).runtimeCacheStorage(); got == nil || got.Size != "1Gi" {
+		t.Errorf("runtimeCacheStorage() = %+v, want the service's own storage", got)
+	}
+}
+
 // The service's own block is copied as well, so the type comment's claim that
 // a status write cannot change the value is literally true: the write decodes
 // the stored object back into the same pointer, so a held pointer to the

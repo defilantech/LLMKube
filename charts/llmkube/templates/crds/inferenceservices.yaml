@@ -3866,15 +3866,17 @@ spec:
                   runtimeCache:
                     description: |-
                       RuntimeCache keeps the runtime's compile and autotune caches on the
-                      cache claim this service mounts, under a per-service directory that no
-                      other service can reach. See RuntimeCacheSpec for the paths it covers,
-                      the variables that relocate them, and the cases where it is ignored.
+                      cache claim this service mounts, or on a claim of its own with storage,
+                      under a per-service directory that no other service can reach. See
+                      RuntimeCacheSpec for the paths it covers, the variables that relocate
+                      them, and the cases where it is ignored.
                     properties:
                       enabled:
                         description: |-
                           Enabled keeps the runtime's compile and autotune caches on the model
-                          cache claim, so a restarted or rescheduled Pod skips the kernel builds
-                          and autotuning it would otherwise repeat.
+                          cache claim, or on a claim of their own with storage, so a restarted or
+                          rescheduled Pod skips the kernel builds and autotuning it would
+                          otherwise repeat.
 
                           The serving Pod mounts the claim's
                           _runtime-cache/<namespace>/<name> directory, read-write, at
@@ -3891,21 +3893,22 @@ spec:
                           paths takes that cache over; a volume at the mount root itself means the
                           operator adds nothing.
 
-                          Emitted only where the serving Pod mounts a writable cache claim and the
-                          runtime implements a cache (vLLM and SGLang) or mountPath opts a runtime
-                          without a built-in list in. Everywhere else the field
-                          is reported as ignored with a RuntimeCacheUnsupported warning event, a
-                          claim with no writable access mode with a RuntimeCacheClaimReadOnly one,
-                          and a prefetched service whose own podSecurityContext.fsGroup is set to a
-                          value other than the operator's group, or to any value when the operator
-                          sets no fsGroup (--default-fsgroup=0), with a
-                          RuntimeCacheFSGroupMismatch one; with
+                          Without storage it is emitted only where the serving Pod mounts a
+                          writable cache claim and the runtime implements a cache (vLLM and
+                          SGLang) or mountPath opts a runtime without a built-in list in.
+                          Everywhere else the field is reported as ignored with a
+                          RuntimeCacheUnsupported warning event, a claim with no writable access
+                          mode with a RuntimeCacheClaimReadOnly one, and a prefetched service
+                          whose own podSecurityContext.fsGroup is set to a value other than the
+                          operator's group, or to any value when the operator sets no fsGroup
+                          (--default-fsgroup=0), with a RuntimeCacheFSGroupMismatch one; with
                           --model-cache-prep=never a Pod that gets no fsGroup (a
                           podSecurityContext without one, or none and --default-fsgroup=0) is
                           declined with a RuntimeCacheNeedsPrepare event. It cannot carry
                           enabled: true beside persistence Ephemeral, which leaves no claim to
-                          keep a cache on. The operator never deletes the
-                          directory, and it counts against the claim's size alongside the weights.
+                          keep a cache on, unless storage gives the cache a claim of its own. On
+                          the model cache claim the operator never deletes the directory, and it
+                          counts against the claim's size alongside the weights.
                         type: boolean
                       mountPath:
                         description: |-
@@ -3951,6 +3954,48 @@ spec:
                           rule: self.matches('^/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*)(/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*))*$')
                             && self != '/' && self != '/dev/shm' && self != '/models'
                             && !self.startsWith('/models/')
+                      storage:
+                        description: |-
+                          Storage keeps the per-service directory on a claim of its own instead
+                          of the model cache claim (#2635), so a full runtime cache cannot block
+                          the weights and the weights cannot block the cache. The operator
+                          creates the ReadWriteOnce PersistentVolumeClaim <name>-runtime-cache,
+                          owned by the InferenceService and deleted with it. The claim does not
+                          depend on how the weights are stored, so the declines that come from
+                          the model cache claim do not apply (see docs/MODEL-CACHE.md).
+
+                          A ReadWriteOnce claim serves one Pod, so a service that can run more
+                          than one (replicas above 1, autoscaling.maxReplicas above 1, or
+                          multiNode) is declined with a RuntimeCacheUnsupported warning event.
+                          Supported on the InferenceService only; a Model rejects it.
+                        properties:
+                          size:
+                            description: |-
+                              Size is the storage request of the <name>-runtime-cache claim. When the
+                              claim already exists with a smaller request, the operator raises it
+                              once the claim is Bound and the StorageClass expands the volume if its
+                              allowVolumeExpansion is true; a rejected request surfaces as a
+                              RuntimeCacheResizeRejected warning while the service keeps the claim
+                              as it is. A smaller size never shrinks the claim.
+                            maxLength: 64
+                            minLength: 1
+                            type: string
+                            x-kubernetes-validations:
+                            - message: size must be a positive Kubernetes quantity
+                              rule: isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))
+                          storageClassName:
+                            description: |-
+                              StorageClassName is the class of the claim the operator creates. An
+                              empty value uses the cluster default; the operator's
+                              --model-cache-storage-class does not apply. The class of an existing
+                              claim is never changed.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: size is required
+                          rule: has(self.size)
                     required:
                     - enabled
                     type: object
@@ -4030,11 +4075,12 @@ spec:
                     there is no cache volume to stage into'
                   rule: '!(has(self.persistence) && self.persistence == ''Ephemeral''
                     && has(self.prefetch) && self.prefetch)'
-                - message: 'runtimeCache cannot be enabled when persistence is Ephemeral:
-                    the weights land in an emptyDir and no claim survives to keep
-                    the runtime''s compiled kernels on'
+                - message: 'runtimeCache cannot be enabled when persistence is Ephemeral
+                    without runtimeCache.storage: the weights land in an emptyDir
+                    and no claim survives to keep the runtime''s compiled kernels
+                    on'
                   rule: '!(has(self.persistence) && self.persistence == ''Ephemeral''
-                    && has(self.runtimeCache) && self.runtimeCache.enabled)'
+                    && has(self.runtimeCache) && self.runtimeCache.enabled && !has(self.runtimeCache.storage))'
               modelRef:
                 description: ModelRef references the Model CR that contains the model
                   to serve

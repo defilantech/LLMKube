@@ -511,7 +511,8 @@ With the field set:
   the files the Job recorded on the entry are present (and hashes a single file
   against `spec.sha256` when one is pinned). `spec.modelCache.runtimeCache.enabled`
   adds a second, writable mount of the same claim at `/runtime-cache` where
-  the runtime cache is applied; the `/models` mount stays read-only. If a file
+  the runtime cache is applied on that claim (not with `runtimeCache.storage`,
+  which leaves it read-only); the `/models` mount stays read-only. If a file
   is missing the pod fails with
   `PrefetchedFilesMissing` (surfaced on the `ModelTransferHealthy`
   condition) rather than downloading on the serving node. The prefetch sets
@@ -1113,8 +1114,9 @@ paths under it.
   pod. Only a service that sets the field itself is
   warned: a `Model.spec.modelCache.runtimeCache` block reaches every service
   that references the Model.
-- `persistence: Ephemeral` cannot carry `enabled: true`: the API server rejects
-  the pair, because an emptyDir leaves no claim to keep a cache on.
+- `persistence: Ephemeral` cannot carry `enabled: true` without `storage`: the
+  API server rejects the pair, because an emptyDir leaves no claim to keep a
+  cache on.
 - Two replicas of one service share that one directory. On a node-local
   locking filesystem such as BlobFuse, locks do not exclude across nodes (the
   downloader documents the same hazard), so two replicas on different nodes
@@ -1132,8 +1134,9 @@ paths under it.
   `replicas: 0`: it scales the workload to zero even when an HPA
   (`spec.autoscaling`) or a ModelPool manages the replica count, and resuming
   restores the service's own count. `<claim>` is `llmkube-model-cache` in
-  `shared` mode, `<name>-model-cache` in `perService` mode, or the service's
-  `spec.modelCache.claimName`:
+  `shared` mode, `<name>-model-cache` in `perService` mode, the service's
+  `spec.modelCache.claimName`, or `<name>-runtime-cache` with
+  `runtimeCache.storage`:
 
   ```bash
   kubectl -n <namespace> patch inferenceservice <name> --type merge -p '{"spec":{"suspend":true}}'
@@ -1147,6 +1150,64 @@ paths under it.
   instead: only rank 0 carries the service label.
   The pod runs as root, so it can delete the directory whichever user and
   group own it. The first start afterwards compiles from scratch.
+
+#### A claim of its own
+
+`runtimeCache.storage` keeps the per-service directory on a claim of its own
+(#2635), so a full runtime cache cannot block the weights and the weights
+cannot block the cache. The operator creates `<name>-runtime-cache`,
+`ReadWriteOnce`, with the requested `size` and `storageClassName` (the
+cluster default when unset; `--model-cache-storage-class` does not apply), and
+owner-references it to the InferenceService, so it is deleted with the
+service. `size` is required and must be a positive quantity.
+
+```yaml
+spec:
+  modelCache:
+    runtimeCache:
+      enabled: true
+      storage:
+        storageClassName: local-path
+        size: 1Gi
+```
+
+- The pod mounts the same `_runtime-cache/<namespace>/<name>` subdirectory at
+  the same path (`/runtime-cache`, or `mountPath`) with the same variables,
+  from the new claim instead of the model cache claim. `runtime-cache-prep`
+  and the `--model-cache-prep=never` rule work as above, against the new
+  claim.
+- A larger `size` grows a Bound claim, as `modelCache.size` does: a class
+  without `allowVolumeExpansion` rejects it with a `RuntimeCacheResizeRejected`
+  warning and the claim keeps its size; a smaller `size` never shrinks it.
+- The claim does not depend on how the weights are stored, so the declines
+  that come from the model cache claim do not apply: `pvc://` and `oci://`
+  sources, `skipModelInit`, a runtime that stages no model (no `stageModel`
+  needed), caching disabled on the operator, `persistence: Ephemeral`, a Model
+  with no cache key, a read-only cache claim, and the prefetched `fsGroup`
+  mismatch. A prefetched claim stays read-only.
+- A `ReadWriteOnce` claim serves one pod, so a service that can run more than
+  one (`replicas` above 1, `autoscaling.maxReplicas` above 1, or `multiNode`)
+  is declined with a `RuntimeCacheUnsupported` warning, suspended or not. The
+  whole runtime cache is then dropped; it does not fall back to the model
+  cache claim.
+- A name already taken declines it the same way: a `<name>-runtime-cache`
+  claim the service does not own, or an `extraVolumes` entry named
+  `runtime-cache`. The operator never changes a claim it does not own and
+  checks it again every two minutes, so deleting it is picked up; one already
+  being deleted, such as a recreated service's old claim, is retried every
+  10 seconds.
+- The operator creates the claim only for a request it applies: a declined,
+  disabled or taken-over request provisions nothing. Removing `storage`,
+  setting `enabled: false` or going above one replica unmounts the claim but
+  keeps it until the service is deleted.
+- A changed `storageClassName` does not change an existing claim: the class
+  is immutable, so the operator warns with `RuntimeCacheStorageClassIgnored`.
+  Delete the claim to recreate it with the new class.
+- A service with a GPU replaces its pod before starting the new one, so the
+  old pod releases the claim first. One without a GPU gets the Deployment default,
+  `RollingUpdate`, which keeps the old pod until the new one is Ready: a new
+  pod scheduled on another node can then hang on a `Multi-Attach` error.
+- `storage` is supported on the InferenceService only; a Model rejects it.
 
 ## CLI Commands
 
