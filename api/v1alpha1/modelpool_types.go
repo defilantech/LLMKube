@@ -60,7 +60,8 @@ const (
 	// resident yet (cold pool, or the first activation is in flight).
 	ModelPoolPhasePending = "Pending"
 
-	// ModelPoolPhaseReady means exactly one member is resident and serving.
+	// ModelPoolPhaseReady means exactly one member, or every member of one
+	// group, is resident and serving.
 	ModelPoolPhaseReady = "Ready"
 
 	// ModelPoolPhaseSwapping means the pool is mid-swap: the incumbent is
@@ -75,8 +76,9 @@ const (
 
 // ModelPool condition types.
 const (
-	// ConditionModelPoolSlotAllocated is True when exactly one member owns the
-	// shared GPU slot and the rest are held at Stopped.
+	// ConditionModelPoolSlotAllocated is True when exactly one member, or one
+	// group of members, owns the shared GPU slot and the rest are held at
+	// Stopped.
 	ConditionModelPoolSlotAllocated = "SlotAllocated"
 
 	// ConditionModelPoolMembersValid is True when every member reference
@@ -129,14 +131,27 @@ type ModelPoolMember struct {
 	// InferenceService must live in the same namespace as the ModelPool.
 	// +kubebuilder:validation:Required
 	InferenceServiceRef corev1.LocalObjectReference `json:"inferenceServiceRef"`
+
+	// Group puts the member in a named group of members that own the slot
+	// together: a group is made resident as a whole, every member of it is
+	// loaded side by side, and a swap away from it waits until every member is
+	// idle before any is unloaded. spec.default may name a group. The members
+	// of a group run at the same time, so their GPU requests must allow that
+	// (gpuSharing shared or partitioned, a shared DRA ResourceClaim, or enough
+	// devices); the pool does not arrange it. A group name must not equal any
+	// member's name. Members without a group own the slot alone.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	Group string `json:"group,omitempty"`
 }
 
 // ModelPoolSpec defines the desired state of a ModelPool.
 //
 // A ModelPool names a set of member InferenceServices that share a single
-// exclusive GPU slot on one node. At most one member is Ready at a time; the
-// controller drains and unloads the incumbent (freeing VRAM) before the next
-// member loads. The router-proxy fronts the members and activates a stopped
+// exclusive GPU slot on one node. At most one member, or one group of members
+// (see ModelPoolMember.Group), is Ready at a time; the controller drains and
+// unloads the incumbent (freeing VRAM) before the next member loads. The router-proxy fronts the members and activates a stopped
 // member on demand, so the pool presents many models behind one slot with a
 // sticky, anti-thrash swap policy.
 //
@@ -180,9 +195,10 @@ type ModelPoolSpec struct {
 	// +listType=atomic
 	Members []ModelPoolMember `json:"members"`
 
-	// Default names the member to warm on a cold pool (before any request has
-	// picked an owner). When empty, the first request to arrive selects the
-	// owner. Must match one of the members' InferenceServiceRef names. Must be
+	// Default names the member, or the member group, to warm on a cold pool
+	// (before any request has picked an owner). When empty, the first request
+	// to arrive selects the owner. Must match one of the members'
+	// InferenceServiceRef names or one of their groups. Must be
 	// empty when SwapPolicy is "reclaim-down", which releases the slot to zero
 	// rather than returning it to a default.
 	// +optional
@@ -318,11 +334,23 @@ type ModelPoolStatus struct {
 	// +optional
 	PendingMember string `json:"pendingMember,omitempty"`
 
-	// ResidentIdleSince is when the resident non-default member was first
-	// observed idle under the "reclaim" or "reclaim-down" swap policy. It is
-	// cleared when the member serves a request again, when spec.default becomes
-	// resident, or when the slot is released, and is used to time the reclaim of
-	// the slot back to spec.default (or its release to zero).
+	// ResidentGroup is the member group that currently owns the shared GPU
+	// slot. When a group owns the slot, ResidentMember is empty, and
+	// members[].resident marks which of its members are serving.
+	// +optional
+	ResidentGroup string `json:"residentGroup,omitempty"`
+
+	// PendingGroup is the member group being loaded during a swap. When a group
+	// is pending, PendingMember is empty.
+	// +optional
+	PendingGroup string `json:"pendingGroup,omitempty"`
+
+	// ResidentIdleSince is when the resident non-default member (for a group,
+	// every member of it) was first observed idle under the "reclaim" or
+	// "reclaim-down" swap policy. It is cleared when the member serves a
+	// request again, when spec.default becomes resident, or when the slot is
+	// released, and is used to time the reclaim of the slot back to
+	// spec.default (or its release to zero).
 	// +optional
 	ResidentIdleSince *metav1.Time `json:"residentIdleSince,omitempty"`
 
@@ -356,6 +384,7 @@ type ModelPoolStatus struct {
 // +kubebuilder:printcolumn:name="Policy",type=string,JSONPath=`.spec.swapPolicy`
 // +kubebuilder:printcolumn:name="Active",type=string,JSONPath=`.spec.activeMember`
 // +kubebuilder:printcolumn:name="Resident",type=string,JSONPath=`.status.residentMember`
+// +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.status.residentGroup`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

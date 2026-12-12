@@ -216,6 +216,50 @@ var _ = Describe("ModelPool #2533 forced resident member", func() {
 		Expect(replicasOf(member(c))).To(Equal(int32(0)), "the activated member is drained back")
 	})
 
+	It("keeps a pinned resident group serving when another member is activated", func() {
+		a, s, t := poolName+"-a", poolName+"-s", poolName+"-t"
+		createMembers(map[string]int32{a: 1, s: 0, t: 0})
+		Expect(k8sClient.Create(ctx, &inferencev1alpha1.ModelPool{
+			ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default"},
+			Spec: inferencev1alpha1.ModelPoolSpec{GPU: 1, Members: []inferencev1alpha1.ModelPoolMember{
+				{InferenceServiceRef: corev1.LocalObjectReference{Name: a}},
+				{InferenceServiceRef: corev1.LocalObjectReference{Name: s}, Group: "pair"},
+				{InferenceServiceRef: corev1.LocalObjectReference{Name: t}, Group: "pair"},
+			}},
+		})).To(Succeed())
+
+		reconcileOnce()
+		setMemberPhase(ctx, a, PhaseReady, 1)
+		reconcileOnce()
+		Expect(pool().Status.ResidentMember).To(Equal(a))
+
+		// Pinning one member of the group brings the whole group in.
+		setActiveMember(s)
+		reconcileOnce()
+		Expect(replicasOf(member(s))).To(Equal(int32(1)))
+		Expect(replicasOf(member(t))).To(Equal(int32(1)), "pinning a grouped member loads its whole group")
+		setMemberPhase(ctx, s, PhaseReady, 1)
+		setMemberPhase(ctx, t, PhaseReady, 1)
+		drainEvents()
+		reconcileOnce()
+		Expect(pool().Status.ResidentGroup).To(Equal("pair"))
+		Expect(forcedSwapEvents(drainEvents())).To(HaveLen(1), "the group becoming resident is the forced-swap transition")
+
+		// The router activates a while the group serves: a's Pod is present, so
+		// the co-residence gate would hold a STARTING owner, but the group is
+		// already the recorded resident and keeps the slot.
+		isvc := member(a)
+		isvc.Spec.Replicas = ptr.To(int32(1))
+		Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+		createMemberPodRunning(ctx, a)
+		reconcileOnce()
+
+		Expect(replicasOf(member(s))).To(Equal(int32(1)), "the pinned group keeps serving")
+		Expect(replicasOf(member(t))).To(Equal(int32(1)), "the pinned group keeps serving")
+		Expect(pool().Status.ResidentGroup).To(Equal("pair"))
+		Expect(replicasOf(member(a))).To(Equal(int32(0)), "the activated member is drained back")
+	})
+
 	It("reverts an activation of another member while pinned", func() {
 		a, b, c := poolName+"-a", poolName+"-b", poolName+"-c"
 		createMembers(map[string]int32{a: 1, b: 0, c: 0})
