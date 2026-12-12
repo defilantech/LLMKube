@@ -54,7 +54,8 @@ const (
 	ReasonRuntimeCacheUnsupported = "RuntimeCacheUnsupported"
 
 	// ReasonRuntimeCacheNeedsPrepare reports a runtimeCache request declined
-	// because --model-cache-prep=never leaves nothing to create the directory.
+	// because --model-cache-prep=never leaves nothing to create the directory,
+	// on a Pod that gets no fsGroup.
 	ReasonRuntimeCacheNeedsPrepare = "RuntimeCacheNeedsPrepare"
 
 	// ReasonRuntimeCacheClaimReadOnly reports a runtimeCache request declined
@@ -87,7 +88,8 @@ type runtimeCachePlan struct {
 	message string
 }
 
-// applied reports whether the serving Pod gets the mount, the env and the prep.
+// applied reports whether the serving Pod gets the mount, the env and, unless
+// --model-cache-prep=never, the prep.
 // A runtime with no built-in cache list applies with no dirs: the mount is the
 // whole feature there, and the user points the runtime at it (#2636).
 func (p runtimeCachePlan) applied() bool { return p.root != "" }
@@ -219,9 +221,6 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 			"spec.modelCache.runtimeCache.enabled is ignored: runtime %q keeps no compile or autotune cache; only vllm and sglang do, and llama.cpp needs none. Set spec.modelCache.runtimeCache.mountPath to mount the per-service cache directory where a runtime without built-in cache variables keeps its state",
 			runtimeNameLabel(isvc))}
 	}
-	if !cachePrepIncluded(r.ModelCachePrep) {
-		return runtimeCachePlan{reason: ReasonRuntimeCacheNeedsPrepare, message: "spec.modelCache.runtimeCache.enabled is ignored: --model-cache-prep=never omits the init container that creates the per-service cache directory, and the serving container cannot write a directory kubelet created as root"}
-	}
 	// A user mount at the operator's own path owns the feature, as with
 	// /dev/shm (#2111). Nothing is injected and nothing is declined.
 	if userMountsAt(isvc.Spec.ExtraVolumeMounts, root) {
@@ -271,20 +270,69 @@ func (r *InferenceServiceReconciler) runtimeCachePlan(
 	if len(dirs) > 0 && len(kept) == 0 {
 		return runtimeCachePlan{}
 	}
-	// A prefetched claim is written by the Job in the operator's group, so a
-	// service whose own fsGroup differs would make kubelet walk and re-own
-	// every staged file on each pod start, because the runtime cache mounts
-	// that claim writable. With the operator's own default disabled there is no
-	// group the prefetch writes in, and the group-0 prep's chmod 770 clears the
-	// setgid bit that skip requires, so any fsGroup of the service's own is
-	// declined too.
-	if g := r.prefetchGate(isvc, model, cache); g.applies && g.satisfied {
-		if psc := isvc.Spec.PodSecurityContext; psc != nil && psc.FSGroup != nil &&
-			(r.DefaultFSGroup <= 0 || *psc.FSGroup != r.DefaultFSGroup) {
-			return runtimeCachePlan{reason: ReasonRuntimeCacheFSGroupMismatch, message: runtimeCacheFSGroupMismatchMessage(*psc.FSGroup, r.DefaultFSGroup)}
-		}
+	if declined, ok := r.runtimeCachePrefetchDecline(isvc, model, cache); ok {
+		return declined
+	}
+	// Under never kubelet creates the missing subPath directory itself. On the
+	// storage never requires (one that applies the pod fsGroup) it takes the
+	// volume root's group and setgid mode, so the pod can write it; without an
+	// fsGroup it is root:root 0755 and it cannot. Checked last, so a takeover
+	// or any decline above wins over it.
+	if !cachePrepIncluded(r.ModelCachePrep) && !podGetsFSGroup(isvc, r.DefaultFSGroup) {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheNeedsPrepare, message: runtimeCacheNeedsPrepareMessage(isvc)}
 	}
 	return runtimeCachePlan{root: root, dirs: kept}
+}
+
+// runtimeCachePrefetchDecline declines the runtime cache on a prefetched claim
+// whose group the pod cannot share. A prefetched claim is written by the Job in
+// the operator's group, so a service whose own fsGroup differs would make
+// kubelet walk and re-own every staged file on each pod start, because the
+// runtime cache mounts that claim writable. With the operator's own default
+// disabled there is no group the prefetch writes in, and the group-0 prep's
+// chmod 770 clears the setgid bit that skip requires, so any fsGroup of the
+// service's own is declined too.
+func (r *InferenceServiceReconciler) runtimeCachePrefetchDecline(
+	isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model,
+	cache effectiveModelCache,
+) (runtimeCachePlan, bool) {
+	if g := r.prefetchGate(isvc, model, cache); !g.applies || !g.satisfied {
+		return runtimeCachePlan{}, false
+	}
+	// Under never the pod needs an fsGroup and the prefetched claim allows
+	// only the operator's own, so with none there is no fsGroup that works.
+	if !cachePrepIncluded(r.ModelCachePrep) && r.DefaultFSGroup <= 0 {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheNeedsPrepare, message: "spec.modelCache.runtimeCache.enabled is ignored: on a prefetched cache under --model-cache-prep=never the runtime cache needs the operator's own fsGroup (--default-fsgroup above 0): the prefetch writes the claim in no group, so a podSecurityContext.fsGroup would make kubelet re-own every staged file on each pod start, and without one the per-service directory kubelet creates stays root-owned"}, true
+	}
+	if psc := isvc.Spec.PodSecurityContext; psc != nil && psc.FSGroup != nil &&
+		(r.DefaultFSGroup <= 0 || *psc.FSGroup != r.DefaultFSGroup) {
+		return runtimeCachePlan{reason: ReasonRuntimeCacheFSGroupMismatch, message: runtimeCacheFSGroupMismatchMessage(*psc.FSGroup, r.DefaultFSGroup)}, true
+	}
+	return runtimeCachePlan{}, false
+}
+
+// podGetsFSGroup reports whether the serving Pod carries an fsGroup: the one
+// inferPodSecurityContext renders, so a supplied podSecurityContext without an
+// fsGroup gets none even when --default-fsgroup is set. A group <= 0 counts as
+// none, as it does for the operator's default and for the prep.
+func podGetsFSGroup(isvc *inferencev1alpha1.InferenceService, defaultFSGroup int64) bool {
+	psc := inferPodSecurityContext(isvc, defaultFSGroup, 0, false)
+	return psc.FSGroup != nil && *psc.FSGroup > 0
+}
+
+// runtimeCacheNeedsPrepareMessage explains the never decline, naming the
+// setting that leaves the Pod without an fsGroup.
+func runtimeCacheNeedsPrepareMessage(isvc *inferencev1alpha1.InferenceService) string {
+	cause := "the operator sets no fsGroup of its own (--default-fsgroup 0)"
+	if psc := isvc.Spec.PodSecurityContext; psc != nil && psc.FSGroup != nil {
+		cause = fmt.Sprintf("spec.podSecurityContext.fsGroup is %d, which the operator treats as none", *psc.FSGroup)
+	} else if psc != nil {
+		cause = "spec.podSecurityContext sets none, and a supplied context replaces the operator's default"
+	}
+	return fmt.Sprintf(
+		"spec.modelCache.runtimeCache.enabled is ignored: --model-cache-prep=never omits the init container that creates the per-service cache directory, and the Pod gets no fsGroup because %s, so the directory kubelet creates stays root-owned and the serving container cannot write it; set spec.podSecurityContext.fsGroup above 0",
+		cause)
 }
 
 // runtimeCacheFSGroupMismatchMessage explains the prefetched-fsGroup decline.
@@ -415,6 +463,16 @@ func runtimeCachePrepInitContainer(initImage, claimDir, volume string, dirs []Ru
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          runtimeCachePrepSecurityContext(),
 	}
+}
+
+// runtimeCachePrepFor returns nil under --model-cache-prep=never; see runtimeCachePlan.
+func (r *InferenceServiceReconciler) runtimeCachePrepFor(isvc *inferencev1alpha1.InferenceService, volume string, dirs []RuntimeCacheDir) *corev1.Container {
+	if !cachePrepIncluded(r.ModelCachePrep) {
+		return nil
+	}
+	prep := runtimeCachePrepInitContainer(r.InitContainerImage, runtimeCacheClaimDir(isvc), volume,
+		dirs, resolvedCacheFSGroup(isvc, r.DefaultFSGroup), downloaderUID(isvc, resolveInitContainerUser(r.InitContainerUser)))
+	return &prep
 }
 
 // warnRuntimeCacheNotApplied emits the warning a service gets when it asks for
