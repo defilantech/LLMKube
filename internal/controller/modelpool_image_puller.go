@@ -218,23 +218,13 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 		state.notRendered = append(state.notRendered, isvc.Name)
 		return true, nil
 	}
-	// The member's Pod reaches only nodes that advertise the device resources
-	// it requests, but the puller requests none, and a toleration permits a
-	// node without restricting to it. A default GPU member has no node
-	// selector (the device request alone keeps it off CPU nodes), so without
-	// this the puller, and a copy of the image the kubelet cannot collect,
-	// would land on every untainted node.
-	var nodes []string
-	if want := extendedResourceRequests(runtime); len(want) > 0 {
-		nodes, err = r.nodesAdvertising(ctx, want)
-		if err != nil {
-			return true, err
-		}
-		if len(nodes) == 0 {
-			state.noNodes = append(state.noNodes,
-				fmt.Sprintf("%s (no node advertises %s)", isvc.Name, strings.Join(resourceNames(want), ", ")))
-			return false, nil
-		}
+	nodes, noNode, err := r.pullerNodes(ctx, isvc.Namespace, deploy.Spec.Template.Spec, runtime)
+	if err != nil {
+		return true, err
+	}
+	if noNode != "" {
+		state.noNodes = append(state.noNodes, fmt.Sprintf("%s (%s)", isvc.Name, noNode))
+		return false, nil
 	}
 	want := desiredImagePuller(pool, isvc, deploy.Spec.Template.Spec, runtime, dsName, r.imagePullerImage(), nodes)
 	if err := controllerutil.SetControllerReference(pool, want, r.Scheme); err != nil {
@@ -286,6 +276,77 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 		state.pulling = append(state.pulling, isvc.Name)
 	}
 	return true, nil
+}
+
+// pullerNodes returns the nodes to pin a member's puller to, nil to leave it
+// to the copied placement, or a non-empty noNode saying why no node can hold
+// the member.
+//
+// The member's Pod reaches only nodes that have the devices it asks for, but
+// the puller asks for none, and a toleration permits a node without
+// restricting to it. A default GPU member has no node selector (the device
+// request alone keeps it off CPU nodes), and neither, often, does a member
+// that gets its GPU from a DRA claim, so without this the puller, and a copy
+// of the image the kubelet cannot collect, would land on every node the
+// toleration lets it onto. Both device sources narrow it: the nodes whose
+// allocatable covers the extended resources, and the nodes that publish a
+// device the claims can be allocated from.
+func (r *ModelPoolReconciler) pullerNodes(
+	ctx context.Context,
+	namespace string,
+	tmpl corev1.PodSpec,
+	runtime corev1.Container,
+) (nodes []string, noNode string, err error) {
+	pinned := false
+	if want := extendedResourceRequests(runtime); len(want) > 0 {
+		nodes, err = r.nodesAdvertising(ctx, want)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(nodes) == 0 {
+			return nil, "no node advertises " + strings.Join(resourceNames(want), ", "), nil
+		}
+		pinned = true
+	}
+	if len(tmpl.ResourceClaims) > 0 {
+		var reach draNodeReach
+		reach, err = r.draNodes(ctx, namespace, tmpl.ResourceClaims)
+		if err != nil {
+			return nil, "", err
+		}
+		if reach.problem != "" {
+			return nil, reach.problem, nil
+		}
+		if reach.bounded {
+			if pinned {
+				nodes = intersectSorted(nodes, reach.nodes)
+			} else {
+				nodes = reach.nodes
+			}
+			if len(nodes) == 0 {
+				return nil, "no node publishes a DRA device its resource claims can be allocated from", nil
+			}
+		} else {
+			logf.FromContext(ctx).V(1).Info("image puller follows the copied placement: a resource claim "+
+				"can use a device not tied to a node, or its device class does not name a driver",
+				"namespace", namespace)
+		}
+	}
+	return nodes, "", nil
+}
+
+func intersectSorted(a, b []string) []string {
+	in := make(map[string]bool, len(b))
+	for _, s := range b {
+		in[s] = true
+	}
+	var out []string
+	for _, s := range a {
+		if in[s] {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // desiredImagePuller renders a member's image-puller DaemonSet from the pod
@@ -671,10 +732,10 @@ func (r *ModelPoolReconciler) findModelPoolsForDeployment(ctx context.Context, o
 	return requests
 }
 
-// findModelPoolsForNode maps a Node to every pool that keeps member images
-// pulled: any of them may have a puller pinned to the nodes advertising a
-// device resource.
-func (r *ModelPoolReconciler) findModelPoolsForNode(ctx context.Context, _ client.Object) []reconcile.Request {
+// findModelPoolsKeepingImages maps a Node or ResourceSlice to every pool that
+// keeps member images pulled: any of them may have a puller pinned to the
+// nodes advertising a device resource or publishing a DRA device.
+func (r *ModelPoolReconciler) findModelPoolsKeepingImages(ctx context.Context, _ client.Object) []reconcile.Request {
 	pools := &inferencev1alpha1.ModelPoolList{}
 	if err := r.List(ctx, pools); err != nil {
 		return nil

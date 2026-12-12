@@ -26,6 +26,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -130,6 +131,7 @@ type ModelPoolReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims;resourceclaimtemplates;resourceslices;deviceclasses,verbs=get;list;watch
 
 func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -1295,7 +1297,7 @@ func (r *ModelPoolReconciler) observeResidency(pool *inferencev1alpha1.ModelPool
 }
 
 func (r *ModelPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&inferencev1alpha1.ModelPool{}).
 		Watches(
 			&inferencev1alpha1.InferenceService{},
@@ -1316,11 +1318,25 @@ func (r *ModelPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// advertises re-pins it. Node status heartbeats are filtered out.
 		Watches(
 			&corev1.Node{},
-			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsForNode),
+			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsKeepingImages),
 			builder.WithPredicates(nodeAllocatableChanged),
-		).
-		Named("modelpool").
-		Complete(r)
+		)
+	// A DRA member's puller is pinned to the nodes publishing a device its
+	// claims can use, and a driver publishes its slices after the Node joins.
+	// A watch on a kind the API server does not serve keeps the controller
+	// from starting, so a cluster without DRA gets none; its members cannot
+	// use claims anyway.
+	if _, err := mgr.GetRESTMapper().RESTMapping(resourcev1.SchemeGroupVersion.WithKind("ResourceSlice").GroupKind(),
+		resourcev1.SchemeGroupVersion.Version); err == nil {
+		b = b.Watches(
+			&resourcev1.ResourceSlice{},
+			handler.EnqueueRequestsFromMapFunc(r.findModelPoolsKeepingImages),
+			builder.WithPredicates(resourceSliceSpecChanged),
+		)
+	} else if !apimeta.IsNoMatchError(err) {
+		return fmt.Errorf("look up ResourceSlice API: %w", err)
+	}
+	return b.Named("modelpool").Complete(r)
 }
 
 // findModelPoolsForInferenceService enqueues every ModelPool in the changed

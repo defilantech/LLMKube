@@ -108,9 +108,11 @@ spec:
                   when the member requests an extended resource such as nvidia.com/gpu,
                   advertise it in status.allocatable; it follows the member's image,
                   those constraints and the nodes as they change. A member that gets its
-                  GPU only through a DRA claim is placed by its copied constraints alone,
-                  so give it a node selector. Metal and multiNode members are not
-                  covered. It costs node disk, not GPU. Requires
+                  GPU through a DRA claim runs only on the nodes whose ResourceSlices
+                  publish a device of a driver the claim's device classes and selectors
+                  allow; when they name no driver, or the device is not node-local, the
+                  copied constraints alone place it, so give it a node selector. Metal and
+                  multiNode members are not covered. It costs node disk, not GPU. Requires
                   Kubernetes >= 1.36 (ImageVolume GA) and a node runtime that serves image
                   volumes. Defaults to false.
                 type: boolean

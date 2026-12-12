@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -460,7 +461,7 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 
 		// A Node event reaches the pool, and a node that starts advertising
 		// a GPU later is added to the pin.
-		reqs := (&ModelPoolReconciler{Client: k8sClient}).findModelPoolsForNode(ctx, &corev1.Node{})
+		reqs := (&ModelPoolReconciler{Client: k8sClient}).findModelPoolsKeepingImages(ctx, &corev1.Node{})
 		Expect(reqs).To(ContainElement(reconcile.Request{NamespacedName: types.NamespacedName{Name: poolName, Namespace: "default"}}))
 		setAllocatable(cpuNode, gpuAllocatable)
 		reconcileOnce()
@@ -506,5 +507,150 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 		Expect(cond.Reason).To(Equal("MemberTypeUnsupported"))
 		Expect(cond.Message).To(ContainSubstring(memberA))
 		Expect(cond.Message).NotTo(ContainSubstring("yet"))
+	})
+
+	// #2648 review: a member that gets its GPU from a DRA claim requests no
+	// extended resource, and as the builder renders it has the GPU toleration
+	// but no node selector. Left to the copied placement, its puller ran on
+	// every node the toleration admits, control planes included, each keeping
+	// a 10-16 GB image. It must follow the nodes that publish a device the
+	// claim's device class accepts.
+	Context("with a member whose GPU comes from a DRA claim", func() {
+		const gpuDriver = "gpu.nvidia.com"
+		className := poolName + "-gpu"
+		claimName := poolName + "-pro2000"
+		controlPlane := poolName + "-control-plane"
+		claimSpec := resourcev1.ResourceClaimSpec{Devices: resourcev1.DeviceClaim{
+			Requests: []resourcev1.DeviceRequest{{Name: "gpu", Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: className}}},
+		}}
+		// publish stands in for a DRA driver's kubelet plugin.
+		publish := func(name, driver, node string) {
+			slice := &resourcev1.ResourceSlice{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec: resourcev1.ResourceSliceSpec{
+					Driver:   driver,
+					Pool:     resourcev1.ResourcePool{Name: node, Generation: 1, ResourceSliceCount: 1},
+					NodeName: ptr.To(node),
+					Devices:  []resourcev1.Device{{Name: "dev-0"}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, slice)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, slice) })
+		}
+		// renderDRAMember renders the member with the real builder from a
+		// Model whose GPU comes from the given claim.
+		renderDRAMember := func(claim corev1.PodResourceClaim) {
+			model := &inferencev1alpha1.Model{
+				ObjectMeta: metav1.ObjectMeta{Name: poolName + "-model", Namespace: "default"},
+				Spec: inferencev1alpha1.ModelSpec{
+					Source: "https://example.com/model.gguf",
+					Format: "gguf",
+					Hardware: &inferencev1alpha1.HardwareSpec{
+						Accelerator: "cuda",
+						GPU: &inferencev1alpha1.GPUSpec{
+							Count: 1, Vendor: "nvidia",
+							ResourceClaims: []corev1.PodResourceClaim{claim},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, model)).To(Succeed())
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: memberA, Namespace: "default"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef: model.Name,
+					Replicas: ptr.To(int32(0)),
+					Runtime:  "llamacpp",
+				},
+			}
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+			builder := &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+			deploy := builder.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 0, "", "")
+			// The shape the bug needs, read from the real builder.
+			Expect(deploy.Spec.Template.Spec.NodeSelector).To(BeEmpty())
+			Expect(deploy.Spec.Template.Spec.ResourceClaims).To(HaveLen(1))
+			runtime, ok := runtimeContainer(isvc, deploy.Spec.Template.Spec.Containers)
+			Expect(ok).To(BeTrue())
+			Expect(extendedResourceRequests(runtime)).To(BeEmpty())
+			Expect(controllerutil.SetControllerReference(isvc, deploy, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, deploy)).To(Succeed())
+		}
+
+		BeforeEach(func() {
+			cp := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: controlPlane}}
+			Expect(k8sClient.Create(ctx, cp)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, cp) })
+			// A DRA-only cluster: no node advertises a device-plugin GPU.
+			setAllocatable(gpuNode, cpuAllocatable)
+
+			class := &resourcev1.DeviceClass{
+				ObjectMeta: metav1.ObjectMeta{Name: className},
+				Spec: resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{
+					Expression: `device.driver == "gpu.nvidia.com" && device.attributes["gpu.nvidia.com"].type == "gpu"`,
+				}}}},
+			}
+			Expect(k8sClient.Create(ctx, class)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, class) })
+			claim := &resourcev1.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default"},
+				Spec:       claimSpec,
+			}
+			Expect(k8sClient.Create(ctx, claim)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, claim) })
+
+			publish(gpuNode+"-gpu", gpuDriver, gpuNode)
+			// Another driver's devices on the control plane must not count.
+			publish(controlPlane+"-nic", "nic.example.com", controlPlane)
+		})
+
+		It("pins a shared claim's puller to the nodes that publish a device its class accepts", func() {
+			renderDRAMember(corev1.PodResourceClaim{Name: "gpu", ResourceClaimName: ptr.To(claimName)})
+			createPool(true, memberA)
+
+			reconcileOnce()
+
+			Expect(pinnedNodes(memberA)).To(ConsistOf(gpuNode),
+				"the puller must stay off nodes that publish no device the claim can be allocated from")
+
+			// A ResourceSlice event reaches the pool, and a node whose driver
+			// publishes a matching device later is added to the pin.
+			reqs := (&ModelPoolReconciler{Client: k8sClient}).findModelPoolsKeepingImages(ctx, &resourcev1.ResourceSlice{})
+			Expect(reqs).To(ContainElement(reconcile.Request{NamespacedName: types.NamespacedName{Name: poolName, Namespace: "default"}}))
+			publish(cpuNode+"-gpu", gpuDriver, cpuNode)
+			reconcileOnce()
+			Expect(pinnedNodes(memberA)).To(ConsistOf(gpuNode, cpuNode))
+		})
+
+		It("pins a claim template's puller the same way", func() {
+			tmpl := &resourcev1.ResourceClaimTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: claimName + "-tmpl", Namespace: "default"},
+				Spec:       resourcev1.ResourceClaimTemplateSpec{Spec: claimSpec},
+			}
+			Expect(k8sClient.Create(ctx, tmpl)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, tmpl) })
+			renderDRAMember(corev1.PodResourceClaim{Name: "gpu", ResourceClaimTemplateName: ptr.To(tmpl.Name)})
+			createPool(true, memberA)
+
+			reconcileOnce()
+
+			Expect(pinnedNodes(memberA)).To(ConsistOf(gpuNode))
+		})
+
+		It("deletes the puller and says why when no node publishes a device the claim can use", func() {
+			renderDRAMember(corev1.PodResourceClaim{Name: "gpu", ResourceClaimName: ptr.To(claimName)})
+			createPool(true, memberA)
+			reconcileOnce()
+			_, err := puller(memberA)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.Delete(ctx, &resourcev1.ResourceSlice{ObjectMeta: metav1.ObjectMeta{Name: gpuNode + "-gpu"}})).To(Succeed())
+			reconcileOnce()
+			_, err = puller(memberA)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "an unpinned puller would land on every node the toleration admits")
+			cond := imagesPulled()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("NoSchedulableNode"))
+			Expect(cond.Message).To(ContainSubstring("no node publishes a DRA device"))
+		})
 	})
 })
