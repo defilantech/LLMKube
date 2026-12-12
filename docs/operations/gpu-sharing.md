@@ -787,12 +787,24 @@ shell works.
   and reports `NoSchedulableNode`.
 - **DRA members:** a member that gets its GPU through a DRA ResourceClaim
   (the Model's `spec.hardware.gpu.resourceClaims`) requests no extended
-  resource, so its puller only follows the copied node selector, node
-  affinity and tolerations. Without an explicit node constraint that can be
-  every untainted node, and each of those nodes keeps the image. Give such a
-  member a `spec.nodeSelector` on its InferenceService (for example
-  `kubernetes.io/hostname: <gpu-node>`) to keep the puller on the nodes that
-  hold the devices.
+  resource, so its puller is pinned instead to the nodes that publish a
+  device the claim can be allocated from. For each request in the claim (a
+  shared `ResourceClaim`, or the `ResourceClaimTemplate` the member's Pods are
+  stamped from), the operator reads the drivers its DeviceClass selectors and
+  its own selectors allow (`device.driver == "..."` or
+  `device.driver in [...]`, joined with `&&` and `||`), then pins the puller
+  to the nodes with a node-local `ResourceSlice` device from one of those
+  drivers. A shared claim's own allocation is not used: it is cleared when
+  its last consumer stops, which is exactly when the member is stopped. The
+  operator watches ResourceSlices, so a node whose driver starts publishing
+  a matching device gets a puller. If no node publishes one, or the claim,
+  its template or its DeviceClass does not exist, the operator runs no
+  puller for that member and reports `NoSchedulableNode`. When a selector
+  does not name a driver, or a matching device is reachable from more than
+  one node (a `ResourceSlice` with `allNodes` or a `nodeSelector`), no node
+  list bounds the claim and the puller follows only the copied placement;
+  give such a member a `spec.nodeSelector` on its InferenceService to keep
+  the image off nodes that cannot run it.
 - **Image changes:** when the member's Deployment changes image, its puller
   rolls out surge-first, so the new image is pulled before the old Pod (and
   its hold on the old image) goes away.
@@ -800,8 +812,9 @@ shell works.
   Pod. No GPU.
 - **Status:** the pool's `ImagesPulled` condition is `True` once every puller
   Pod is available, and otherwise `False` with a reason naming the members:
-  `Pulling`, `NoSchedulableNode` (no node matches the member's placement, or
-  none advertises its device resource), `MemberNotRendered` (the member has
+  `Pulling`, `NoSchedulableNode` (no node matches the member's placement,
+  none advertises its device resource, or none publishes a DRA device its
+  claim can use), `MemberNotRendered` (the member has
   no Deployment yet), `MemberTypeUnsupported` (a metal or multi-node member:
   neither runs a Deployment, so `keepImagesPulled` does not cover it, and the
   operator runs no puller for it), `DaemonSetNameTaken` (a DaemonSet the pool
@@ -827,7 +840,13 @@ shell works.
   `keepImagesPulled`. The Helm chart and `config/rbac` grant it; if you
   maintain the operator's ClusterRole (or, with `watchNamespaces`, its Roles)
   yourself, add the rule before upgrading. Without `list` and `watch` the
-  ModelPool controller does not start.
+  ModelPool controller does not start. On a cluster that serves
+  `resource.k8s.io/v1` it also watches ResourceSlices and reads
+  DeviceClasses, ResourceClaims and ResourceClaimTemplates, so it needs
+  `get`, `list` and `watch` on `resource.k8s.io/resourceslices` and
+  `resource.k8s.io/deviceclasses` (cluster-scoped, so in the ClusterRole even
+  with `watchNamespaces`) as well; the chart and `config/rbac` grant those
+  too.
 - **Air-gapped clusters:** the `pause` image defaults to
   `registry.k8s.io/pause:3.10`. Point it at a mirror with the controller flag
   `--modelpool-image-puller-image`, or the chart value
