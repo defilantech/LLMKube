@@ -265,11 +265,12 @@ llmkube/llmkube` for the release you install. It is needed for the default
 `modelSource.downloader: shell`. With `modelSource.downloader: go` the model
 staging, cache-prep and verify containers are the operator image instead, so
 this mirror is only needed for the containers that still run the init image:
-`runtime-cache-prep` (when a service requests a runtime cache), the page-cache
-prep and memory guard (when a service sets `spec.tensorFoldConfig` or
-`spec.multiNode.memory`), and the `MetalNode` dial-back verifier. The operator
-image then has to be pullable in every namespace that serves or prefetches a
-Model, not only in `llmkube-system`.
+`runtime-cache-prep` (when a service requests a runtime cache and
+`modelCache.prep` is not `never`), the page-cache prep and memory guard (when
+a service sets `spec.tensorFoldConfig` or `spec.multiNode.memory`), and the
+`MetalNode` dial-back verifier. The operator image then has to be pullable in
+every namespace that serves or prefetches a Model, not only in
+`llmkube-system`.
 
 `server-cuda-b11854` is the tag the operator substitutes for NVIDIA GPU Models
 when the InferenceService sets no `image`, so a YAML-driven GPU deploy fails to

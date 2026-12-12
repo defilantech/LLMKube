@@ -144,6 +144,11 @@ directory. With `--default-fsgroup=0` nothing is added, and the directory is
 then writable only for a serving process that runs with group `0`, the
 convention `model-cache-prep` uses.
 
+With `--model-cache-prep=never` there is no `runtime-cache-prep`: kubelet
+creates the directory for the mount, and on the storage `never` requires (one
+that applies the pod's `fsGroup`) it takes the volume root's group and setgid
+mode, so the serving container can write it.
+
 Three overrides, in the order they win:
 
 - a `spec.env` entry naming one of the variables above: your value is used;
@@ -164,10 +169,11 @@ writable cache claim. Everywhere else it is reported as ignored with a
 cache and no `mountPath` (llama.cpp and TGI need none), a Metal Model (no serving container to
 keep a cache from), a pre-staged `pvc://` or `oci://` source,
 `spec.skipModelInit`, caching disabled on the operator, or `persistence:
-Ephemeral`. With `--model-cache-prep=never` the operator declines it with
-`RuntimeCacheNeedsPrepare`, because nothing would create the directory. A
-cache claim that offers no writable access mode (only `ReadOnlyMany`) is
-declined with `RuntimeCacheClaimReadOnly`, and a prefetched service whose own
+Ephemeral`. With `--model-cache-prep=never` a pod that gets no `fsGroup` (its
+`podSecurityContext` sets none, or it has none and `--default-fsgroup=0`) is
+declined with `RuntimeCacheNeedsPrepare`, because the directory kubelet
+creates would stay root-owned. A cache claim that offers no writable access
+mode (only `ReadOnlyMany`) is declined with `RuntimeCacheClaimReadOnly`, and a prefetched service whose own
 `podSecurityContext.fsGroup` differs from the operator's group is declined
 with `RuntimeCacheFSGroupMismatch`: the prefetch writes the claim in the
 operator's group, and mounting it writable for the runtime cache would make
@@ -219,8 +225,7 @@ kubectl -n <namespace> patch inferenceservice <name> --type merge -p '{"spec":{"
 For a `multiNode` service, wait on `-l inference.llmkube.dev/multinode-group=<name>`
 instead: only rank 0 carries the service label.
 The pod runs as root, so it can delete the directory whichever user and
-group `runtime-cache-prep` gave it. The first start afterwards compiles from
-scratch.
+group own it. The first start afterwards compiles from scratch.
 
 ## Strictly tainted GPU nodes
 

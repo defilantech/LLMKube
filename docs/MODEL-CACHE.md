@@ -1064,15 +1064,25 @@ paths under it.
   `model-cache-prep` (root, ALL capabilities dropped, `CHOWN` and `FOWNER`
   added, no privilege escalation, read-only root filesystem), plus a
   `runAsGroup: 0` of its own so the pod's own group cannot leave it unable to
-  create the directory, which is why `--model-cache-prep=never` declines the
-  feature with a
-  `RuntimeCacheNeedsPrepare` warning event. The prep hands the directory to
+  create the directory. The prep hands the directory to
   the operator's `fsGroup`, or with `--default-fsgroup=0` to the downloader's
   uid with group `0`; a pod whose own `podSecurityContext` sets no `fsGroup`
   is added to that group through `supplementalGroups`, on the pod only, so the
   serving container can write the directory. With `--default-fsgroup=0`
   nothing is added, and the directory is writable only for a serving process
   that runs with group `0`, the convention `model-cache-prep` uses.
+- Under `--model-cache-prep=never` there is no `runtime-cache-prep`: kubelet
+  creates the directory for the mount, and on the storage `never` requires
+  (one that applies the pod's `fsGroup`) it takes the volume root's group and
+  setgid mode, so the serving container can write it. A pod that gets no
+  `fsGroup` (its `podSecurityContext` sets none, or it has none and
+  `--default-fsgroup=0`) would get a root-owned directory it cannot write, so
+  the feature is declined there with a `RuntimeCacheNeedsPrepare` warning
+  event, as is a prefetched service when `--default-fsgroup=0`, since the
+  prefetched claim then admits no `fsGroup` of the service's own. On a
+  pre-provisioned claim whose storage does not apply `fsGroup`, create
+  `_runtime-cache/<namespace>/<name>` owned by the serving user beforehand, or
+  leave `runtimeCache` off: otherwise the serving container cannot write it.
 - Your `spec.env` entry for one of those variables wins. A volume you mount in
   `spec.extraVolumeMounts` exactly at one of the runtimes' default cache paths
   (`/root/.cache/vllm`, `/root/.triton/cache`, `/root/.tilelang/cache`,
@@ -1136,8 +1146,7 @@ paths under it.
   For a `multiNode` service, wait on `-l inference.llmkube.dev/multinode-group=<name>`
   instead: only rank 0 carries the service label.
   The pod runs as root, so it can delete the directory whichever user and
-  group `runtime-cache-prep` gave it. The first start afterwards compiles from
-  scratch.
+  group own it. The first start afterwards compiles from scratch.
 
 ## CLI Commands
 
@@ -1334,7 +1343,7 @@ whatever `--model-downloader` says:
 
 | Container | Rendered when |
 |-----------|---------------|
-| `runtime-cache-prep` | the service requests a runtime cache (`spec.modelCache.runtimeCache`) |
+| `runtime-cache-prep` | the service requests a runtime cache (`spec.modelCache.runtimeCache`), unless `--model-cache-prep=never` |
 | `tensorfold-memory-prep` | `spec.runtime: tensorfold` with `spec.tensorFoldConfig.dropPageCacheBeforeBoot` |
 | `multinode-memory-prep`, `multinode-memory-guard` | `spec.multiNode.memory` sets `dropPageCacheBeforeBoot`, `sysctls`, or a flush/suspend floor |
 | the `MetalNode` dial-back verifier | a `MetalNode` is verified |
@@ -1532,6 +1541,8 @@ Before this change the `fsGroup <= 0` branch ran `chown 100:100 /models && chmod
 | `never` | The prep is never injected. The downloader still runs non-root; if the volume's ownership is wrong it fails with `Permission denied` and the `ModelCacheNotWritable` diagnosis names this setting, and `--init-container-user` for the case where the prep is on with fsGroup disabled. |
 
 Use `never` only when you know the cache's ownership is right without the prep: a CSI driver with `fsGroupPolicy: File` and a pod that sets `fsGroup` (kubelet applies only the pod's fsGroup), or a claim you pre-provisioned with the downloader's ownership. A supplied `spec.podSecurityContext` replaces the operator's default, so `fsGroup` must be restated there. The one thing the operator still adds to it is the prefetch Job's group, in the `supplementalGroups` of a pod that reads a prefetched cache (see the prefetch section). Then the cache-backed pods contain no root container at all, which is what a `restricted` namespace needs, and the prefetch Job additionally carries `runAsNonRoot` with a numeric uid, `allowPrivilegeEscalation: false`, `ALL` dropped, and a pod-level `seccompProfile: RuntimeDefault`.
+
+For `spec.modelCache.runtimeCache` under `never`, see "Persistent Runtime Compile Caches".
 
 Changing the value rolls every cache-backed serving pod once, because the pod template changes. A prefetch Job whose pod has already started finishes under the setting it started with. One that has not started a pod yet keeps the template it was created with, so under `restricted` its pods are refused until the Job is deleted and rebuilt (or its `ttlSecondsAfterFinished` expires). Under `never` the shell-mode prefetch Job's containers run as `--init-container-user` (default 101, the default `curlimages/curl` user), so set that flag to your image's uid when you change `--init-container-image`; otherwise the prefetch writes as a different user from the serving downloader. With `--model-downloader=go` the Job's containers run as the operator image's user, `65532`, whatever those two flags say.
 
