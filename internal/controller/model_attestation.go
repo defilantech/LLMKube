@@ -18,7 +18,13 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -133,8 +139,22 @@ func (r *ModelReconciler) checkAttestation(ctx context.Context, model *inference
 
 // admitAttestation loads the trusted keys and the Model's attestation and
 // applies the policy. Every error names what to fix.
+//
+// Single-file Models bind the attestation subject to spec.sha256. Multi-file
+// Models (spec.files or spec.mmproj) bind a Socair model-directory attestation:
+// every staged file must be a concrete repo-relative path pinned in
+// spec.fileSha256, and every pinned digest must match the file recorded in the
+// attested directory's canonical manifest.
 func (r *ModelReconciler) admitAttestation(ctx context.Context, model *inferencev1alpha1.Model) (*verify.Attestation, error) {
-	if model.Spec.SHA256 == "" {
+	multiFile := len(model.Spec.Files) > 0 || model.Spec.Mmproj != ""
+	var staged []string
+	if multiFile {
+		var err error
+		staged, err = validateMultiFileAttestationSpec(model)
+		if err != nil {
+			return nil, err
+		}
+	} else if model.Spec.SHA256 == "" {
 		return nil, fmt.Errorf("the attestation policy requires spec.sha256, the digest the attestation must be for")
 	}
 	if model.Spec.Attestation == nil {
@@ -177,7 +197,191 @@ func (r *ModelReconciler) admitAttestation(ctx context.Context, model *inference
 	}
 
 	policy := verify.Policy{Keys: ring, AllowConditions: r.Attestation.AllowConditions, MaxAge: r.Attestation.MaxAge}
-	return policy.Admit([]byte(envelope), model.Spec.SHA256)
+	if !multiFile {
+		return policy.Admit([]byte(envelope), model.Spec.SHA256)
+	}
+	return admitDirectoryAttestation(policy, []byte(envelope), staged, model.Spec.FileSHA256)
+}
+
+// validateMultiFileAttestationSpec checks that every file a multi-file Model
+// stages can be bound to an entry in a Socair model-directory attestation:
+// concrete repo-relative paths, no destination renaming (Socair classifies and
+// checks files by path and extension), and every staged entry pinned in
+// spec.fileSha256 so the downloader verifies the exact attested bytes.
+func validateMultiFileAttestationSpec(model *inferencev1alpha1.Model) ([]string, error) {
+	if len(model.Spec.Files) == 0 {
+		return nil, fmt.Errorf("the attestation policy requires spec.files and spec.fileSha256 when spec.mmproj is set, so every staged file is pinned to an attested digest")
+	}
+	if len(model.Spec.FileDestinations) > 0 {
+		return nil, fmt.Errorf("spec.fileDestinations is not supported with model attestations: renaming staged files changes the directory layout Socair scanned")
+	}
+
+	entries := make([]string, 0, len(model.Spec.Files)+1)
+	seen := make(map[string]bool, len(model.Spec.Files)+1)
+	for _, f := range model.Spec.Files {
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
+		entries = append(entries, f)
+	}
+	if model.Spec.Mmproj != "" && !seen[model.Spec.Mmproj] {
+		entries = append(entries, model.Spec.Mmproj)
+	}
+
+	var unpinned []string
+	for _, entry := range entries {
+		if err := validateAttestedFilePath(entry); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(string(model.Spec.FileSHA256[entry])) == "" {
+			unpinned = append(unpinned, entry)
+		}
+	}
+	if len(unpinned) > 0 {
+		return nil, fmt.Errorf("the attestation policy requires every entry in spec.files (and spec.mmproj) to be pinned in spec.fileSha256; unpinned: %s", strings.Join(unpinned, ", "))
+	}
+	return entries, nil
+}
+
+// validateAttestedFilePath rejects globs, explicit URLs, and non-canonical
+// paths in spec.files / spec.mmproj: every staged file must name a concrete
+// repo-relative path matching Socair's directory manifest.
+func validateAttestedFilePath(entry string) error {
+	if entry == "" {
+		return fmt.Errorf("spec.files contains an empty entry")
+	}
+	if strings.Contains(entry, "://") {
+		return fmt.Errorf("explicit URL %q in spec.files is not supported with model attestations: use repo-relative paths against spec.source so each entry matches the attested directory", entry)
+	}
+	if strings.ContainsAny(entry, "*?[") {
+		return fmt.Errorf("glob pattern %q in spec.files is not supported with model attestations: list concrete file paths and pin each in spec.fileSha256", entry)
+	}
+	if strings.ContainsAny(entry, "\\\r\n\t ") || strings.HasPrefix(entry, "/") || path.Clean(entry) != entry || entry == "." || entry == ".." || strings.HasPrefix(entry, "../") {
+		return fmt.Errorf("staged file %q must be a clean repo-relative path to match an attested model directory", entry)
+	}
+	return nil
+}
+
+// attestedDirPredicate is the directory-file portion of a verified Socair
+// report predicate (socair.report/v1).
+type attestedDirPredicate struct {
+	Artifact struct {
+		Format string            `json:"format"`
+		Files  []attestedDirFile `json:"files"`
+	} `json:"artifact"`
+}
+
+// attestedDirFile mirrors Socair's report.ArtifactFile JSON schema.
+type attestedDirFile struct {
+	Path      string `json:"path"`
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// admitDirectoryAttestation verifies env as a Socair model-directory
+// attestation, confirms its artifact.files list hashes to the signed subject
+// digest (socair.modeldir/v1), applies policy (AllowConditions, MaxAge), and
+// checks that every staged file's pinned SHA-256 matches the attested file.
+func admitDirectoryAttestation(
+	policy verify.Policy,
+	env []byte,
+	staged []string,
+	fileSHA256 map[string]inferencev1alpha1.SHA256Digest,
+) (*verify.Attestation, error) {
+	// Verify the Ed25519 signature and statement schema before parsing
+	// untrusted predicate JSON.
+	verified, err := verify.Verify(env, policy.Keys)
+	if err != nil {
+		return nil, err
+	}
+	attestedFiles, dirDigest, err := parseAttestedDirFiles(verified.Predicate)
+	if err != nil {
+		return nil, err
+	}
+	// Policy.Admit checks that the signed subject digest equals dirDigest
+	// (binding artifact.files to the attested subject) alongside AllowConditions
+	// and MaxAge.
+	admitted, err := policy.Admit(env, dirDigest)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range staged {
+		attestedSHA, ok := attestedFiles[entry]
+		if !ok {
+			return nil, fmt.Errorf("staged file %q is not in the attested model directory", entry)
+		}
+		pinnedSHA := strings.ToLower(strings.TrimSpace(string(fileSHA256[entry])))
+		if pinnedSHA != attestedSHA {
+			return nil, fmt.Errorf("spec.fileSha256[%q] is %s, but the attestation is for %s", entry, pinnedSHA, attestedSHA)
+		}
+	}
+	return admitted, nil
+}
+
+// parseAttestedDirFiles extracts artifact.files from a verified Socair report
+// predicate, validates every entry, and returns both the path->sha256 map and
+// the canonical socair.modeldir/v1 manifest digest.
+func parseAttestedDirFiles(predicate []byte) (map[string]string, string, error) {
+	var pred attestedDirPredicate
+	if err := json.Unmarshal(predicate, &pred); err != nil {
+		return nil, "", fmt.Errorf("decode Socair report predicate: %w", err)
+	}
+	if len(pred.Artifact.Files) == 0 {
+		return nil, "", fmt.Errorf("attestation is for a single file, not a model directory (artifact.files is empty); scan the model directory with `socair scan <dir>`")
+	}
+
+	files := make([]attestedDirFile, len(pred.Artifact.Files))
+	copy(files, pred.Artifact.Files)
+	byPath := make(map[string]string, len(files))
+	for i := range files {
+		f := &files[i]
+		if f.Path == "" || strings.ContainsAny(f.Path, "\r\n") {
+			return nil, "", fmt.Errorf("attested directory contains an invalid file path %q", f.Path)
+		}
+		if f.SizeBytes < 0 {
+			return nil, "", fmt.Errorf("attested file %q has negative size %d", f.Path, f.SizeBytes)
+		}
+		sha := strings.ToLower(strings.TrimSpace(f.SHA256))
+		if !isLowerHex64(sha) {
+			return nil, "", fmt.Errorf("attested file %q has invalid sha256 %q", f.Path, f.SHA256)
+		}
+		f.SHA256 = sha
+		if _, dup := byPath[f.Path]; dup {
+			return nil, "", fmt.Errorf("attested directory lists duplicate path %q", f.Path)
+		}
+		byPath[f.Path] = sha
+	}
+
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return byPath, socairModelDirDigest(files), nil
+}
+
+// socairModelDirDigest computes Socair's canonical directory manifest digest
+// (github.com/defilantech/socair/internal/modeldir.Digest):
+//
+//	socair.modeldir/v1\n
+//	<sha256 hex> <size> <path>\n   (sorted by path bytes)
+func socairModelDirDigest(sortedFiles []attestedDirFile) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, "socair.modeldir/v1\n")
+	for _, f := range sortedFiles {
+		_, _ = fmt.Fprintf(h, "%s %d %s\n", f.SHA256, f.SizeBytes, f.Path)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // attestationReader reads the two ConfigMaps uncached when the manager's API

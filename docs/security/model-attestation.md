@@ -9,11 +9,14 @@ so it works in air-gapped clusters.
 
 The gate binds three things together:
 
-1. `spec.sha256` on the Model is the digest the attestation must be for.
+1. `spec.sha256` (single-file Model) or every entry of `spec.files` (and
+   `spec.mmproj`) pinned in `spec.fileSha256` (multi-file Model) names the
+   exact digest(s) the attestation must cover.
 2. The attestation's signature must come from a key in the cluster's trust
    policy, and its report must authorize promotion.
-3. The model download already verifies the fetched file against
-   `spec.sha256`, so the bytes served are the bytes that were attested.
+3. The model download already verifies the fetched file(s) against
+   `spec.sha256` or `spec.fileSha256`, so the bytes served are the bytes that
+   were attested.
 
 ## Modes
 
@@ -80,15 +83,71 @@ spec:
       key: attestation.dsse.json
 ```
 
+### Multi-file models (`spec.files`)
+
+For a sharded or multi-file model directory (such as a Hugging Face
+`safetensors` checkpoint), scan the whole model directory with Socair. Socair
+hashes every file in the directory into a canonical `socair.modeldir/v1`
+manifest digest and embeds the per-file hashes in the signed report:
+
+    socair scan ./embeddinggemma-2 > report.json
+    socair sign --key operator.key --report report.json
+    kubectl create configmap embeddinggemma-2-attestation \
+      --from-file=attestation.dsse.json=report.dsse.json
+
+On the `Model`, list concrete repo-relative paths in `spec.files` (no globs,
+explicit URLs, or `spec.fileDestinations` renames) and pin every entry in
+`spec.fileSha256` (including config, tokenizer, and chat template files, plus
+`spec.mmproj` if set). Files from the scanned repository that the `Model` does
+not stage (such as `README.md` or `LICENSE`) may be omitted from `spec.files`:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: embeddinggemma-2
+spec:
+  source: hf://google/embeddinggemma-2@f9972ac22e696a105c482202646979e33e4b5a1e
+  format: safetensors
+  files:
+    - config.json
+    - 1_Pooling/config.json
+    - model.safetensors
+    - tokenizer.json
+    - tokenizer_config.json
+  fileSha256:
+    config.json: 3a96af8b05e81ec556167cafc7a58db88ab06209f67df42138937b8cba224cd2
+    1_Pooling/config.json: 49adeada8f676435253f748a5a1ee21c3caffa71b2e92490a1e1357d1d37a728
+    model.safetensors: 8e4429d21a15eeb81dbec362b36a3d16d67c4f3c5eff0f078efaa0f9578702ac
+    tokenizer.json: eb2e57ceac240f8b46da07438af16f2912dbc2abf4a1a8404f35842c83407978
+    tokenizer_config.json: 8882b3c7b32088340d2a62257a4ac795e67e3a61f5d74a445ae6942b4ffa61df
+  attestation:
+    configMapKeyRef:
+      name: embeddinggemma-2-attestation
+      key: attestation.dsse.json
+```
+
+The controller verifies the signature, recomputes the `socair.modeldir/v1`
+manifest digest over `artifact.files` and checks it against the signed subject
+digest, and checks that every staged file in `spec.files` (and `spec.mmproj`)
+is present in the attested directory with the exact SHA-256 pinned in
+`spec.fileSha256`.
+
 ## What is refused
 
 Each refusal names its reason on the Model's `Degraded` and
 `AttestationVerified` conditions:
 
-- no `spec.attestation`, or no `spec.sha256`;
+- no `spec.attestation`, no `spec.sha256` (single-file), or any unpinned file
+  in `spec.files` / `spec.mmproj` (multi-file);
+- a glob, explicit URL, or `spec.fileDestinations` rename on a multi-file
+  Model;
 - the attestation ConfigMap or key is missing;
 - no valid signature by a trusted key (including one altered bit);
-- an attestation for a different digest than `spec.sha256`;
+- an attestation for a different digest than `spec.sha256`, a single-file
+  attestation supplied for a multi-file Model, a staged file absent from the
+  attested directory, or a `spec.fileSha256` digest that disagrees with the
+  attested file;
 - a report whose promotion state is withheld or escalated, or
   `authorized_with_conditions` when `allowConditions` is off;
 - an attestation older than `maxAge`.
