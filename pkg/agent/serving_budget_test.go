@@ -261,7 +261,11 @@ func TestServingBudget_RefitLoopReportsWithoutAReconcile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a.servingBudgetRefitInterval = 5 * time.Millisecond
-	go a.runServingBudgetRefitLoop(ctx)
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		a.runServingBudgetRefitLoop(ctx)
+	}()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -270,7 +274,11 @@ func TestServingBudget_RefitLoopReportsWithoutAReconcile(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	cancel() // the loop has reported; assert on a quiesced agent
+	// The status lands before the Warning event (reportServingChargeOverBudget
+	// writes the status, then emits), so wait for the loop to finish its pass
+	// before asserting on the events (#2682).
+	cancel()
+	<-loopDone
 	status, msg := schedulingStatus(t, a, "phi")
 	if status != EventReasonInsufficientMemory {
 		t.Fatalf("the refit loop never reported the lowered budget: SchedulingStatus = %q / %q", status, msg)
