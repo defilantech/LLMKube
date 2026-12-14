@@ -293,12 +293,117 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			wantReason:  ReasonRuntimeCacheUnsupported,
 		},
 		{
-			name:        "the cache prep is turned off",
+			// Under never kubelet creates the directory in the pod's fsGroup,
+			// which the operator's default supplies here.
+			name:        "the cache prep is turned off and the operator sets an fsGroup",
+			runtime:     RuntimeVLLM,
+			cache:       enabled(),
+			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever, DefaultFSGroup: 102},
+			wantApplied: true,
+		},
+		{
+			name:       "the cache prep is turned off and the service sets an fsGroup",
+			runtime:    RuntimeVLLM,
+			cache:      enabled(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				fsGroup := int64(1000)
+				s.Spec.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: &fsGroup}
+			},
+			wantApplied: true,
+		},
+		{
+			// A supplied context replaces the operator's default, so the pod
+			// gets no fsGroup even though --default-fsgroup is set.
+			name:       "the cache prep is turned off and the service's context sets no fsGroup",
+			runtime:    RuntimeVLLM,
+			cache:      enabled(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever, DefaultFSGroup: 102},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				runAsUser := int64(1000)
+				s.Spec.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: &runAsUser}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+			wantMessage: "spec.podSecurityContext sets none",
+		},
+		{
+			name:        "the cache prep is turned off and the operator sets no fsGroup",
 			runtime:     RuntimeVLLM,
 			cache:       enabled(),
 			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
 			wantApplied: false,
 			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+			wantMessage: "--default-fsgroup 0",
+		},
+		{
+			// A user mount at the cache root owns the feature, so it is not
+			// declined even though the pod gets no fsGroup.
+			name:       "the cache prep is turned off and the user mounts the operator path",
+			runtime:    RuntimeVLLM,
+			cache:      enabled(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.ExtraVolumeMounts = []corev1.VolumeMount{{Name: "user-cache", MountPath: "/runtime-cache"}}
+			},
+			wantApplied: false,
+			wantReason:  "",
+		},
+		{
+			// A service that mounts no cache claim gets that reason, not the
+			// fsGroup one.
+			name:       "the cache prep is turned off and skipModelInit mounts no cache claim",
+			runtime:    RuntimeVLLM,
+			cache:      enabled(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				skip := true
+				s.Spec.SkipModelInit = &skip
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+		},
+		{
+			// A prefetched claim with no operator fsGroup admits no service
+			// fsGroup, and never needs one: a single answer, not a loop
+			// between remove-the-fsGroup and set-an-fsGroup.
+			name:       "the cache prep is turned off on a prefetched cache with no operator fsGroup and a service fsGroup",
+			runtime:    RuntimeVLLM,
+			cache:      prefetching(),
+			model:      prefetched(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				fsGroup := int64(1000)
+				s.Spec.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: &fsGroup}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+			wantMessage: "needs the operator's own fsGroup",
+		},
+		{
+			name:        "the cache prep is turned off on a prefetched cache with no fsGroup at all",
+			runtime:     RuntimeVLLM,
+			cache:       prefetching(),
+			model:       prefetched(),
+			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+			wantMessage: "needs the operator's own fsGroup",
+		},
+		{
+			// A group of 0 is treated as no fsGroup, as it is for the
+			// operator's default and for the prep.
+			name:       "the cache prep is turned off and the service's fsGroup is 0",
+			runtime:    RuntimeVLLM,
+			cache:      enabled(),
+			reconciler: &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever, DefaultFSGroup: 102},
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				fsGroup := int64(0)
+				s.Spec.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: &fsGroup}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+			wantMessage: "spec.podSecurityContext.fsGroup is 0",
 		},
 		{
 			name:    "skipModelInit mounts no cache claim",
@@ -458,8 +563,16 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 				t.Errorf("message = %q, want it to mention %q", plan.message, tc.wantMessage)
 			}
 			render := r.deploymentFor(isvc, model, cache, nil, 1, "", "").Spec.Template.Spec
-			if plan.applied() != (prepInitContainer(render) != nil) {
-				t.Errorf("the plan applied = %v but the rendered pod has no prep container", plan.applied())
+			mounted := slices.ContainsFunc(render.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+				return m.SubPath == runtimeCacheClaimDir(isvc)
+			})
+			if plan.applied() != mounted {
+				t.Errorf("the plan applied = %v but the rendered pod mounts the per-service directory = %v", plan.applied(), mounted)
+			}
+			wantPrep := plan.applied() && cachePrepIncluded(r.ModelCachePrep)
+			if wantPrep != (prepInitContainer(render) != nil) {
+				t.Errorf("the rendered pod has a prep container = %v, want %v (applied %v, --model-cache-prep %q)",
+					!wantPrep, wantPrep, plan.applied(), r.ModelCachePrep)
 			}
 		})
 	}
@@ -654,6 +767,65 @@ func TestConstructDeployment_RuntimeCache(t *testing.T) {
 	t.Run("without the runtime cache the user context is unchanged", assertRuntimeCacheNoFSGroupPolicyWithoutFeature)
 	t.Run("only the service's own request is warned", assertRuntimeCacheWarningScope)
 	t.Run("multinode members each carry the mount, env and prep", assertRuntimeCacheMultiNodeMembers)
+	t.Run("with the cache prep turned off a pod with an fsGroup gets the mount and env without the prep", assertRuntimeCachePrepNever)
+}
+
+// assertRuntimeCachePrepNever pins --model-cache-prep=never: a pod that gets an
+// fsGroup keeps the mount and the env, kubelet creates the directory in that
+// group, and no root init container is added.
+func assertRuntimeCachePrepNever(t *testing.T) {
+	t.Helper()
+	fsGroup := int64(1000)
+	tests := []struct {
+		name         string
+		defaultGroup int64
+		prefetch     bool
+		mutate       func(*inferencev1alpha1.InferenceServiceSpec)
+	}{
+		{name: "the operator's default fsGroup", defaultGroup: 102},
+		{name: "the service's own fsGroup", defaultGroup: 0, mutate: func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: &fsGroup}
+		}},
+		{name: "the operator's default fsGroup on a prefetched cache", defaultGroup: 102, prefetch: true},
+	}
+	for _, tc := range tests {
+		isvc := runtimeCacheTestService(RuntimeVLLM, runtimeCacheTestEnabled(tc.prefetch), tc.mutate)
+		r := runtimeCacheTestReconciler()
+		r.DefaultFSGroup = tc.defaultGroup
+		r.ModelCachePrep = ModelCachePrepNever
+		model := runtimeCacheTestModel(nil)
+		if tc.prefetch {
+			model = runtimeCachePrefetchedModel()
+		}
+		pod := renderRuntimeCachePodWith(r, isvc, model)
+
+		mount := singleMountAt(t, pod.Containers[0].VolumeMounts, runtimeCacheMountPath)
+		if mount.Name != "model-cache" || mount.SubPath != "_runtime-cache/default/svc" || mount.ReadOnly {
+			t.Errorf("%s: mount = %+v, want the writable cache claim at the per-service subPath", tc.name, mount)
+		}
+		for name, want := range runtimeCacheVLLMEnv {
+			if got := lastEnvValue(pod.Containers[0].Env, name); got != want {
+				t.Errorf("%s: env %s = %q, want %q", tc.name, name, got, want)
+			}
+		}
+		if prepInitContainer(pod) != nil {
+			t.Errorf("%s: got a %s init container under --model-cache-prep=never", tc.name, runtimeCachePrepContainerName)
+		}
+		assertNoRootContainer(t, pod.InitContainers)
+		if got := singleMountAt(t, pod.Containers[0].VolumeMounts, DefaultModelCachePath); !got.ReadOnly {
+			t.Errorf("%s: /models mount is writable: %+v", tc.name, got)
+		}
+		if tc.prefetch {
+			if !slices.ContainsFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "model-verify" }) {
+				t.Errorf("%s: no model-verify init container, so the pod did not take the prefetch path", tc.name)
+			}
+			if !slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool {
+				return v.Name == mount.Name && v.PersistentVolumeClaim != nil && !v.PersistentVolumeClaim.ReadOnly
+			}) {
+				t.Errorf("%s: volumes = %+v, want a writable claim source for the runtime cache mount", tc.name, pod.Volumes)
+			}
+		}
+	}
 }
 
 func assertRuntimeCacheRendersEnabled(t *testing.T) {

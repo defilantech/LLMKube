@@ -638,11 +638,11 @@ modelSource:
   # operator image), so model staging and prefetch Jobs need no curlimages/curl
   # mirror, but the operator image must be pullable in every namespace that
   # serves or prefetches a Model. The containers that are not model staging
-  # (runtime-cache-prep, the tensor-fold and multi-node memory prep and guard,
-  # and the MetalNode verifier) still run the init image, so keep that mirror
-  # either way. A cache written by the shell downloader (uid 101) can need
-  # `chmod -R g+w /models`, or re-staging, before Go mode (uid 65532) can write
-  # into it. See docs/MODEL-CACHE.md.
+  # (runtime-cache-prep unless modelCache.prep is never, the tensor-fold and
+  # multi-node memory prep and guard, and the MetalNode verifier) still run the
+  # init image, so keep that mirror either way. A cache written by the shell
+  # downloader (uid 101) can need `chmod -R g+w /models`, or re-staging, before
+  # Go mode (uid 65532) can write into it. See docs/MODEL-CACHE.md.
   downloader: shell
 
 # Priority classes for GPU scheduling

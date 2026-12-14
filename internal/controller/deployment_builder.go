@@ -753,9 +753,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 			container.VolumeMounts = append(container.VolumeMounts, *runtimeCacheMount(isvc, volume, decision.root))
 			runtimeCacheEnv = runtimeCacheEnvVars(decision.root, decision.dirs)
 			runtimeCacheApplied = true
-			prep := runtimeCachePrepInitContainer(r.InitContainerImage, runtimeCacheClaimDir(isvc), volume,
-				decision.dirs, resolvedCacheFSGroup(isvc, r.DefaultFSGroup), downloaderUID(isvc, resolveInitContainerUser(r.InitContainerUser)))
-			runtimeCachePrep = &prep
+			runtimeCachePrep = r.runtimeCachePrepFor(isvc, volume, decision.dirs)
 		}
 	}
 	container.VolumeMounts = append(container.VolumeMounts, isvc.Spec.ExtraVolumeMounts...)
@@ -1229,8 +1227,9 @@ func withSupplementalGroup(psc *corev1.PodSecurityContext, group int64) *corev1.
 // the effective security context when the runtime cache is applied and that
 // context sets an fsGroup but no policy. The runtime cache mounts the claim
 // writable, so kubelet's default (Always) would re-own every entry on every
-// pod start; the prep keeps the volume root at the fsGroup, so OnRootMismatch
-// is enough (#2058). A policy the user set is kept as written, and the
+// pod start; the prep (under --model-cache-prep=never, kubelet's own fsGroup
+// pass) keeps the volume root at the fsGroup, so OnRootMismatch is enough
+// (#2058). A policy the user set is kept as written, and the
 // InferenceService's spec is never changed.
 func withRuntimeCacheFSGroupPolicy(psc *corev1.PodSecurityContext, runtimeCacheApplied bool) *corev1.PodSecurityContext {
 	if !runtimeCacheApplied || psc == nil || psc.FSGroup == nil || psc.FSGroupChangePolicy != nil {

@@ -123,8 +123,9 @@ var _ = Describe("runtimeCache warning wiring (#2117)", func() {
 		)))
 	})
 
-	It("reports --model-cache-prep=never declining the feature", func() {
+	It("reports --model-cache-prep=never declining the feature for a pod with no fsGroup", func() {
 		reconciler.ModelCachePrep = ModelCachePrepNever
+		reconciler.DefaultFSGroup = 0
 		createService(RuntimeVLLM, "vllm/vllm-openai:v0.32.0")
 
 		reconcileOnce()
@@ -133,6 +134,16 @@ var _ = Describe("runtimeCache warning wiring (#2117)", func() {
 			ContainSubstring("Warning"),
 			ContainSubstring(ReasonRuntimeCacheNeedsPrepare),
 			ContainSubstring("--model-cache-prep=never"),
+			ContainSubstring("--default-fsgroup 0"),
 		)))
+	})
+
+	It("does not decline the feature under --model-cache-prep=never for a pod with an fsGroup", func() {
+		reconciler.ModelCachePrep = ModelCachePrepNever
+		createService(RuntimeVLLM, "vllm/vllm-openai:v0.32.0")
+
+		reconcileOnce()
+
+		Expect(drainEvents(recorder)).NotTo(ContainElement(ContainSubstring(ReasonRuntimeCacheNeedsPrepare)))
 	})
 })

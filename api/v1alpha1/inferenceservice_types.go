@@ -189,9 +189,11 @@ type RuntimeCacheSpec struct {
 	// value other than the operator's group, or to any value when the operator
 	// sets no fsGroup (--default-fsgroup=0), with a
 	// RuntimeCacheFSGroupMismatch one; with
-	// --model-cache-prep=never it is declined with a RuntimeCacheNeedsPrepare
-	// event. It cannot carry enabled: true beside persistence Ephemeral, which
-	// leaves no claim to keep a cache on. The operator never deletes the
+	// --model-cache-prep=never a Pod that gets no fsGroup (a
+	// podSecurityContext without one, or none and --default-fsgroup=0) is
+	// declined with a RuntimeCacheNeedsPrepare event. It cannot carry
+	// enabled: true beside persistence Ephemeral, which leaves no claim to
+	// keep a cache on. The operator never deletes the
 	// directory, and it counts against the claim's size alongside the weights.
 	Enabled bool `json:"enabled"`
 
