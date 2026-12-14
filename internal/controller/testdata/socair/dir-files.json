@@ -1,0 +1,8 @@
+{
+  "1_Pooling/config.json": "49adeada8f676435253f748a5a1ee21c3caffa71b2e92490a1e1357d1d37a728",
+  "README.md": "cf1d2600195f04eecc0cf1288a239f066c0a0277b0535ab088ea2fca57994396",
+  "config.json": "3a96af8b05e81ec556167cafc7a58db88ab06209f67df42138937b8cba224cd2",
+  "model.safetensors": "8e4429d21a15eeb81dbec362b36a3d16d67c4f3c5eff0f078efaa0f9578702ac",
+  "tokenizer.json": "eb2e57ceac240f8b46da07438af16f2912dbc2abf4a1a8404f35842c83407978",
+  "tokenizer_config.json": "8882b3c7b32088340d2a62257a4ac795e67e3a61f5d74a445ae6942b4ffa61df"
+}

@@ -120,10 +120,15 @@ type ModelSpec struct {
 	SHA256 string `json:"sha256,omitempty"`
 
 	// Attestation references a Socair attestation for this Model's artifact:
-	// a DSSE-signed in-toto statement whose subject digest must equal
-	// spec.sha256. When the operator runs with --model-attestation=enforce, a
-	// Model without an attestation that a trusted key signed and the policy
-	// admits never becomes Ready, so no InferenceService serves it. With
+	// a DSSE-signed in-toto statement. For a single-file Model its subject
+	// digest must equal spec.sha256. For a multi-file Model (spec.files), it
+	// must be a Socair model-directory attestation whose canonical manifest
+	// digest matches the signed subject, every staged file in spec.files (and
+	// spec.mmproj) must be a concrete repo-relative path pinned in
+	// spec.fileSha256, and every pinned digest must match the attested file.
+	// When the operator runs with --model-attestation=enforce, a Model without
+	// an attestation that a trusted key signed and the policy admits never
+	// becomes Ready, so no InferenceService serves it. With
 	// --model-attestation=warn the result is reported on the
 	// AttestationVerified condition without blocking.
 	// +optional

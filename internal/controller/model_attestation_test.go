@@ -27,7 +27,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 
+	verify "github.com/defilantech/socair-verify"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -308,7 +310,302 @@ var _ = Describe("Model attestation gate", func() {
 		depErr := k8sClient.Get(ctx, types.NamespacedName{Name: "att-deploy-svc", Namespace: ns}, &appsv1.Deployment{})
 		Expect(apierrors.IsNotFound(depErr)).To(BeTrue(), fmt.Sprintf("a refused Model must not be deployed, got %v", depErr))
 	})
+
+	Context("multi-file Models (Socair model directory attestations)", func() {
+		var dirFiles map[string]string
+		var dirKeyPEM string
+
+		BeforeEach(func() {
+			dirFiles = map[string]string{}
+			Expect(json.Unmarshal(socairFixture("dir-files.json"), &dirFiles)).To(Succeed())
+			dirKeyPEM = string(socairFixture("dir-operator.pub"))
+			setTrustedKeys(dirKeyPEM)
+		})
+
+		stagedFiles := []string{
+			"config.json",
+			"1_Pooling/config.json",
+			"model.safetensors",
+			"tokenizer.json",
+			"tokenizer_config.json",
+		}
+
+		pinnedMap := func(paths ...string) map[string]inferencev1alpha1.SHA256Digest {
+			out := make(map[string]inferencev1alpha1.SHA256Digest, len(paths))
+			for _, p := range paths {
+				out[p] = inferencev1alpha1.SHA256Digest(dirFiles[p])
+			}
+			return out
+		}
+
+		newMultiFileModel := func(
+			name string,
+			files []string,
+			fileSHA map[string]inferencev1alpha1.SHA256Digest,
+			ref *string,
+			mutate func(*inferencev1alpha1.ModelSpec),
+		) *inferencev1alpha1.Model {
+			m := &inferencev1alpha1.Model{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				Spec: inferencev1alpha1.ModelSpec{
+					Source:     "acme/attested-dir-model",
+					Format:     "safetensors",
+					Files:      files,
+					FileSHA256: fileSHA,
+					Hardware:   &inferencev1alpha1.HardwareSpec{Accelerator: "cpu"},
+				},
+			}
+			if ref != nil {
+				m.Spec.Attestation = &inferencev1alpha1.ModelAttestation{
+					ConfigMapKeyRef: corev1.ConfigMapKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: *ref},
+						Key:                  "attestation.dsse.json",
+					},
+				}
+			}
+			if mutate != nil {
+				mutate(&m.Spec)
+			}
+			track(m)
+			return m
+		}
+
+		It("admits a multi-file Model whose staged subset matches a real Socair directory attestation", func() {
+			// README.md is in the attested directory (dir-files.json) but not in
+			// stagedFiles, mirroring real Models that omit docs when staging.
+			Expect(dirFiles).To(HaveKey("README.md"))
+			attestationCM("dir-good", string(socairFixture("dir-authorized.dsse.json")))
+			ref := "dir-good"
+			newMultiFileModel("dir-good", stagedFiles, pinnedMap(stagedFiles...), &ref, nil)
+
+			_, m := reconcileModel("dir-good", enforce)
+			Expect(m.Status.Phase).To(Equal(PhaseReady))
+			verified := condition(m, ConditionAttestationVerified)
+			Expect(verified).NotTo(BeNil())
+			Expect(verified.Status).To(Equal(metav1.ConditionTrue))
+			Expect(verified.Message).To(ContainSubstring("state authorized"))
+		})
+
+		It("admits a multi-file Model with uppercase fileSha256 and spec.mmproj pinned", func() {
+			attestationCM("dir-mmproj", string(socairFixture("dir-authorized.dsse.json")))
+			ref := "dir-mmproj"
+			files := []string{"config.json", "model.safetensors"}
+			digests := pinnedMap("config.json", "model.safetensors", "tokenizer.json")
+			digests["model.safetensors"] = inferencev1alpha1.SHA256Digest(strings.ToUpper(string(digests["model.safetensors"])))
+			newMultiFileModel("dir-mmproj", files, digests, &ref, func(s *inferencev1alpha1.ModelSpec) {
+				s.Mmproj = "tokenizer.json"
+			})
+
+			_, m := reconcileModel("dir-mmproj", enforce)
+			Expect(m.Status.Phase).To(Equal(PhaseReady))
+			verified := condition(m, ConditionAttestationVerified)
+			Expect(verified).NotTo(BeNil())
+			Expect(verified.Status).To(Equal(metav1.ConditionTrue))
+		})
+
+		It("admits a conditional directory attestation when allowConditions is set", func() {
+			attestationCM("dir-cond-ok", string(socairFixture("dir-conditional.dsse.json")))
+			ref := "dir-cond-ok"
+			newMultiFileModel("dir-cond-ok", stagedFiles, pinnedMap(stagedFiles...), &ref, nil)
+
+			_, m := reconcileModel("dir-cond-ok", AttestationPolicy{
+				Mode:            AttestationEnforce,
+				TrustedKeys:     trustedKeys,
+				AllowConditions: true,
+			})
+			Expect(m.Status.Phase).To(Equal(PhaseReady))
+			verified := condition(m, ConditionAttestationVerified)
+			Expect(verified).NotTo(BeNil())
+			Expect(verified.Status).To(Equal(metav1.ConditionTrue))
+			Expect(verified.Message).To(ContainSubstring("state authorized_with_conditions"))
+		})
+
+		DescribeTable("refuses a multi-file Model the policy does not admit",
+			func(setup func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)), policy AttestationPolicy, why string) {
+				name, files, digests, ref, mutate := setup()
+				newMultiFileModel(name, files, digests, ref, mutate)
+				result, m := reconcileModel(name, policy)
+				expectRefused(m, result, why)
+			},
+			Entry("unpinned file in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-unpinned", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-unpinned"
+				digests := pinnedMap("config.json", "model.safetensors")
+				return "dir-unpinned", stagedFiles, digests, &ref, nil
+			}, enforce, "unpinned: 1_Pooling/config.json, tokenizer.json, tokenizer_config.json"),
+			Entry("unpinned spec.mmproj", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-mmproj-unpinned", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-mmproj-unpinned"
+				files := []string{"config.json", "model.safetensors"}
+				return "dir-mmproj-unpinned", files, pinnedMap(files...), &ref, func(s *inferencev1alpha1.ModelSpec) {
+					s.Mmproj = "tokenizer.json"
+				}
+			}, enforce, "unpinned: tokenizer.json"),
+			Entry("spec.mmproj without spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-mmproj-only", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-mmproj-only"
+				return "dir-mmproj-only", nil, nil, &ref, func(s *inferencev1alpha1.ModelSpec) {
+					s.Mmproj = "tokenizer.json"
+				}
+			}, enforce, "requires spec.files and spec.fileSha256"),
+			Entry("mismatched fileSha256 digest", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-wrong-sha", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-wrong-sha"
+				digests := pinnedMap(stagedFiles...)
+				digests["model.safetensors"] = inferencev1alpha1.SHA256Digest(strings.Repeat("b", 64))
+				return "dir-wrong-sha", stagedFiles, digests, &ref, nil
+			}, enforce, `spec.fileSha256["model.safetensors"]`),
+			Entry("staged file absent from attested directory", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-extra-file", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-extra-file"
+				files := append(append([]string(nil), stagedFiles...), "unattested.py")
+				digests := pinnedMap(stagedFiles...)
+				digests["unattested.py"] = inferencev1alpha1.SHA256Digest(strings.Repeat("c", 64))
+				return "dir-extra-file", files, digests, &ref, nil
+			}, enforce, `staged file "unattested.py" is not in the attested model directory`),
+			Entry("single-file attestation given for a multi-file Model", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				setTrustedKeys(string(socairFixture("operator.pub")))
+				attestationCM("dir-single-att", string(socairFixture("authorized.dsse.json")))
+				ref := "dir-single-att"
+				return "dir-single-att", stagedFiles, pinnedMap(stagedFiles...), &ref, nil
+			}, enforce, "not a model directory"),
+			Entry("spec.fileDestinations renaming staged files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-rename", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-rename"
+				return "dir-rename", stagedFiles, pinnedMap(stagedFiles...), &ref, func(s *inferencev1alpha1.ModelSpec) {
+					s.FileDestinations = map[string]inferencev1alpha1.CacheDestPath{
+						"1_Pooling/config.json": "pooling.json",
+					}
+				}
+			}, enforce, "spec.fileDestinations is not supported"),
+			Entry("glob pattern in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-glob", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-glob"
+				return "dir-glob", []string{"*.safetensors"}, nil, &ref, nil
+			}, enforce, "glob pattern"),
+			Entry("explicit URL in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-url", string(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-url"
+				url := "https://models.example.com/tiny/model.safetensors"
+				digests := map[string]inferencev1alpha1.SHA256Digest{
+					url: inferencev1alpha1.SHA256Digest(dirFiles["model.safetensors"]),
+				}
+				return "dir-url", []string{url}, digests, &ref, nil
+			}, enforce, "explicit URL"),
+			Entry("tampered directory attestation payload", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-tamper", flipPayloadBit(socairFixture("dir-authorized.dsse.json")))
+				ref := "dir-tamper"
+				return "dir-tamper", stagedFiles, pinnedMap(stagedFiles...), &ref, nil
+			}, enforce, "no valid signature"),
+			Entry("withheld directory attestation", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-withheld", string(socairFixture("dir-withheld.dsse.json")))
+				ref := "dir-withheld"
+				return "dir-withheld", stagedFiles, pinnedMap(stagedFiles...), &ref, nil
+			}, enforce, "withheld"),
+			Entry("conditional directory attestation without allowConditions", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+				attestationCM("dir-cond", string(socairFixture("dir-conditional.dsse.json")))
+				ref := "dir-cond"
+				return "dir-cond", stagedFiles, pinnedMap(stagedFiles...), &ref, nil
+			}, enforce, "ciso@example.com"),
+		)
+
+		It("leaves no Deployment for an InferenceService over a refused multi-file Model", func() {
+			attestationCM("dir-deploy-refused", string(socairFixture("dir-authorized.dsse.json")))
+			ref := "dir-deploy-refused"
+			// Omit config.json from fileSha256 so the Model is refused.
+			newMultiFileModel("dir-deploy-refused", stagedFiles, pinnedMap("model.safetensors"), &ref, nil)
+			_, m := reconcileModel("dir-deploy-refused", enforce)
+			Expect(m.Status.Phase).To(Equal(PhaseFailed))
+
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "dir-deploy-refused-svc", Namespace: ns},
+				Spec:       inferencev1alpha1.InferenceServiceSpec{ModelRef: "dir-deploy-refused", Replicas: &replicas},
+			}
+			track(isvc)
+			isr := &InferenceServiceReconciler{
+				Client:             k8sClient,
+				Scheme:             k8sClient.Scheme(),
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+			_, err := isr.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "dir-deploy-refused-svc", Namespace: ns}})
+			Expect(err).NotTo(HaveOccurred())
+			depErr := k8sClient.Get(ctx, types.NamespacedName{Name: "dir-deploy-refused-svc", Namespace: ns}, &appsv1.Deployment{})
+			Expect(apierrors.IsNotFound(depErr)).To(BeTrue(), fmt.Sprintf("a refused multi-file Model must not be deployed, got %v", depErr))
+		})
+	})
 })
+
+func TestParseAttestedDirFiles_RejectsInvalidManifest(t *testing.T) {
+	t.Parallel()
+	validSHA := strings.Repeat("a", 64)
+	tests := []struct {
+		name      string
+		predicate string
+		wantErr   string
+	}{
+		{
+			name:      "empty files",
+			predicate: `{"artifact":{"format":"gguf"}}`,
+			wantErr:   "not a model directory",
+		},
+		{
+			name:      "duplicate path",
+			predicate: fmt.Sprintf(`{"artifact":{"files":[{"path":"a.json","sha256":%q,"size_bytes":1},{"path":"a.json","sha256":%q,"size_bytes":1}]}}`, validSHA, validSHA),
+			wantErr:   "duplicate path",
+		},
+		{
+			name:      "invalid sha256",
+			predicate: `{"artifact":{"files":[{"path":"a.json","sha256":"not-hex","size_bytes":1}]}}`,
+			wantErr:   "invalid sha256",
+		},
+		{
+			name:      "negative size",
+			predicate: fmt.Sprintf(`{"artifact":{"files":[{"path":"a.json","sha256":%q,"size_bytes":-1}]}}`, validSHA),
+			wantErr:   "negative size",
+		},
+		{
+			name:      "newline in path",
+			predicate: fmt.Sprintf(`{"artifact":{"files":[{"path":"a\nb.json","sha256":%q,"size_bytes":1}]}}`, validSHA),
+			wantErr:   "invalid file path",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseAttestedDirFiles([]byte(tc.predicate))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parseAttestedDirFiles() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAdmitDirectoryAttestation_RealFixtureMatchesSubjectDigest(t *testing.T) {
+	t.Parallel()
+	pubPEM, err := os.ReadFile(filepath.Join("testdata", "socair", "dir-operator.pub"))
+	if err != nil {
+		t.Fatalf("read dir-operator.pub: %v", err)
+	}
+	env, err := os.ReadFile(filepath.Join("testdata", "socair", "dir-authorized.dsse.json"))
+	if err != nil {
+		t.Fatalf("read dir-authorized.dsse.json: %v", err)
+	}
+	ring, err := verify.ParseKeyring(pubPEM)
+	if err != nil {
+		t.Fatalf("ParseKeyring: %v", err)
+	}
+	verified, err := verify.Verify(env, ring)
+	if err != nil {
+		t.Fatalf("verify.Verify: %v", err)
+	}
+	_, dirDigest, err := parseAttestedDirFiles(verified.Predicate)
+	if err != nil {
+		t.Fatalf("parseAttestedDirFiles: %v", err)
+	}
+	if dirDigest != verified.SHA256 {
+		t.Fatalf("recomputed socair.modeldir/v1 digest = %s, want signed subject %s", dirDigest, verified.SHA256)
+	}
+}
 
 var _ = Describe("ParseAttestationMode", func() {
 	DescribeTable("parses the flag",

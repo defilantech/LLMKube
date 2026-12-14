@@ -252,7 +252,7 @@ Model cache configuration
 
 ## modelAttestation
 
-Socair model attestation policy. A Model references a Socair attestation (a DSSE envelope from `socair sign`) in spec.attestation; the controller verifies it against the trusted keys and checks its digest is spec.sha256. mode: off (default) | warn (report on the AttestationVerified condition, never block) | enforce (a Model without an admitted attestation is Failed and never served) trustedKeysConfigMap: namespace/name of a ConfigMap whose \*.pub values are the trusted Ed25519 public keys (PEM); required for warn and enforce allowConditions: also admit authorized_with_conditions attestations maxAge: refuse attestations issued longer ago, e.g. 2160h; empty disables
+Socair model attestation policy. A Model references a Socair attestation (a DSSE envelope from `socair sign`) in spec.attestation; the controller verifies it against the trusted keys and checks its digest against spec.sha256 (single file) or every pinned spec.fileSha256 entry (multi-file model directory). mode: off (default) | warn (report on the AttestationVerified condition, never block) | enforce (a Model without an admitted attestation is Failed and never served) trustedKeysConfigMap: namespace/name of a ConfigMap whose \*.pub values are the trusted Ed25519 public keys (PEM); required for warn and enforce allowConditions: also admit authorized_with_conditions attestations maxAge: refuse attestations issued longer ago, e.g. 2160h; empty disables
 
 | Key | Default | Description |
 | --- | --- | --- |
