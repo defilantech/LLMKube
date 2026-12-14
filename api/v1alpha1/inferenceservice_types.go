@@ -158,12 +158,13 @@ const (
 )
 
 // RuntimeCacheSpec keeps a runtime's compile and autotune caches on the model
-// cache claim (#2117). It is a struct rather than a bool so it can grow without
-// an API break.
+// cache claim (#2117), or on a claim of their own (#2635). It is a struct
+// rather than a bool so it can grow without an API break.
 type RuntimeCacheSpec struct {
 	// Enabled keeps the runtime's compile and autotune caches on the model
-	// cache claim, so a restarted or rescheduled Pod skips the kernel builds
-	// and autotuning it would otherwise repeat.
+	// cache claim, or on a claim of their own with storage, so a restarted or
+	// rescheduled Pod skips the kernel builds and autotuning it would
+	// otherwise repeat.
 	//
 	// The serving Pod mounts the claim's
 	// _runtime-cache/<namespace>/<name> directory, read-write, at
@@ -180,21 +181,22 @@ type RuntimeCacheSpec struct {
 	// paths takes that cache over; a volume at the mount root itself means the
 	// operator adds nothing.
 	//
-	// Emitted only where the serving Pod mounts a writable cache claim and the
-	// runtime implements a cache (vLLM and SGLang) or mountPath opts a runtime
-	// without a built-in list in. Everywhere else the field
-	// is reported as ignored with a RuntimeCacheUnsupported warning event, a
-	// claim with no writable access mode with a RuntimeCacheClaimReadOnly one,
-	// and a prefetched service whose own podSecurityContext.fsGroup is set to a
-	// value other than the operator's group, or to any value when the operator
-	// sets no fsGroup (--default-fsgroup=0), with a
-	// RuntimeCacheFSGroupMismatch one; with
+	// Without storage it is emitted only where the serving Pod mounts a
+	// writable cache claim and the runtime implements a cache (vLLM and
+	// SGLang) or mountPath opts a runtime without a built-in list in.
+	// Everywhere else the field is reported as ignored with a
+	// RuntimeCacheUnsupported warning event, a claim with no writable access
+	// mode with a RuntimeCacheClaimReadOnly one, and a prefetched service
+	// whose own podSecurityContext.fsGroup is set to a value other than the
+	// operator's group, or to any value when the operator sets no fsGroup
+	// (--default-fsgroup=0), with a RuntimeCacheFSGroupMismatch one; with
 	// --model-cache-prep=never a Pod that gets no fsGroup (a
 	// podSecurityContext without one, or none and --default-fsgroup=0) is
 	// declined with a RuntimeCacheNeedsPrepare event. It cannot carry
 	// enabled: true beside persistence Ephemeral, which leaves no claim to
-	// keep a cache on. The operator never deletes the
-	// directory, and it counts against the claim's size alongside the weights.
+	// keep a cache on, unless storage gives the cache a claim of its own. On
+	// the model cache claim the operator never deletes the directory, and it
+	// counts against the claim's size alongside the weights.
 	Enabled bool `json:"enabled"`
 
 	// MountPath is where the serving Pod mounts the per-service cache
@@ -230,6 +232,48 @@ type RuntimeCacheSpec struct {
 	// +kubebuilder:validation:MaxLength=4096
 	// +kubebuilder:validation:XValidation:rule="self.matches('^/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*)(/([^./[:cntrl:]][^/[:cntrl:]]*|[.][^./[:cntrl:]][^/[:cntrl:]]*|[.][.][^./[:cntrl:]][^/[:cntrl:]]*))*$') && self != '/' && self != '/dev/shm' && self != '/models' && !self.startsWith('/models/')",message="mountPath must be a clean absolute path without empty, . or .. segments, control characters, or a trailing slash, and it cannot be /, /dev/shm, /models or anything under /models: a dirty path would mount somewhere other than what admission checked, and those paths hide the Pod filesystem, the operator's shared-memory mount, or the read-only weights mount"
 	MountPath string `json:"mountPath,omitempty"`
+
+	// Storage keeps the per-service directory on a claim of its own instead
+	// of the model cache claim (#2635), so a full runtime cache cannot block
+	// the weights and the weights cannot block the cache. The operator
+	// creates the ReadWriteOnce PersistentVolumeClaim <name>-runtime-cache,
+	// owned by the InferenceService and deleted with it. The claim does not
+	// depend on how the weights are stored, so the declines that come from
+	// the model cache claim do not apply (see docs/MODEL-CACHE.md).
+	//
+	// A ReadWriteOnce claim serves one Pod, so a service that can run more
+	// than one (replicas above 1, autoscaling.maxReplicas above 1, or
+	// multiNode) is declined with a RuntimeCacheUnsupported warning event.
+	// Supported on the InferenceService only; a Model rejects it.
+	// +optional
+	Storage *RuntimeCacheStorageSpec `json:"storage,omitempty"`
+}
+
+// RuntimeCacheStorageSpec sizes the claim the operator creates for the
+// runtime cache. size is required; it is optional in the schema so a later
+// claimName can take its place.
+// +kubebuilder:validation:XValidation:rule="has(self.size)",message="size is required"
+type RuntimeCacheStorageSpec struct {
+	// Size is the storage request of the <name>-runtime-cache claim. When the
+	// claim already exists with a smaller request, the operator raises it
+	// once the claim is Bound and the StorageClass expands the volume if its
+	// allowVolumeExpansion is true; a rejected request surfaces as a
+	// RuntimeCacheResizeRejected warning while the service keeps the claim
+	// as it is. A smaller size never shrinks the claim.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))",message="size must be a positive Kubernetes quantity"
+	// +optional
+	Size string `json:"size,omitempty"`
+
+	// StorageClassName is the class of the claim the operator creates. An
+	// empty value uses the cluster default; the operator's
+	// --model-cache-storage-class does not apply. The class of an existing
+	// claim is never changed.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.persistence == 'Ephemeral' && has(self.claimName))",message="claimName cannot be set when persistence is Ephemeral: one names a cache volume to use, the other declines to use any"
@@ -238,7 +282,7 @@ type RuntimeCacheSpec struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.size) && has(self.claimName))",message="size cannot be set together with claimName: the named claim is user-owned and its size was chosen when the claim itself was created"
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.persistence == 'Ephemeral' && has(self.size))",message="size cannot be set when persistence is Ephemeral: the weights land in an emptyDir and no PVC is created to size; bound the emptyDir with resources.ephemeralStorage instead"
 // +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.persistence == 'Ephemeral' && has(self.prefetch) && self.prefetch)",message="prefetch cannot be set when persistence is Ephemeral: there is no cache volume to stage into"
-// +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.persistence == 'Ephemeral' && has(self.runtimeCache) && self.runtimeCache.enabled)",message="runtimeCache cannot be enabled when persistence is Ephemeral: the weights land in an emptyDir and no claim survives to keep the runtime's compiled kernels on"
+// +kubebuilder:validation:XValidation:rule="!(has(self.persistence) && self.persistence == 'Ephemeral' && has(self.runtimeCache) && self.runtimeCache.enabled && !has(self.runtimeCache.storage))",message="runtimeCache cannot be enabled when persistence is Ephemeral without runtimeCache.storage: the weights land in an emptyDir and no claim survives to keep the runtime's compiled kernels on"
 type ModelCacheSpec struct {
 	// Persistence selects whether weights survive a Pod restart.
 	//
@@ -374,9 +418,10 @@ type ModelCacheSpec struct {
 	Prefetch bool `json:"prefetch,omitempty"`
 
 	// RuntimeCache keeps the runtime's compile and autotune caches on the
-	// cache claim this service mounts, under a per-service directory that no
-	// other service can reach. See RuntimeCacheSpec for the paths it covers,
-	// the variables that relocate them, and the cases where it is ignored.
+	// cache claim this service mounts, or on a claim of its own with storage,
+	// under a per-service directory that no other service can reach. See
+	// RuntimeCacheSpec for the paths it covers, the variables that relocate
+	// them, and the cases where it is ignored.
 	// +optional
 	RuntimeCache *RuntimeCacheSpec `json:"runtimeCache,omitempty"`
 }

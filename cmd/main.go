@@ -809,6 +809,7 @@ func main() {
 	}
 	isvcReconciler := &controller.InferenceServiceReconciler{
 		Client:                mgr.GetClient(),
+		APIReader:             mgr.GetAPIReader(),
 		Scheme:                mgr.GetScheme(),
 		Recorder:              mgr.GetEventRecorder("inferenceservice-controller"),
 		ModelCachePath:        modelCachePath,

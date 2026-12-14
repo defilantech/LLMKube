@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,10 +26,15 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -104,6 +110,15 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 	}
 	prefetching := func() *inferencev1alpha1.ModelCacheSpec {
 		return runtimeCacheTestEnabled(true)
+	}
+	// withStorage gives the runtime cache a claim of its own (#2635).
+	withStorage := func(c *inferencev1alpha1.ModelCacheSpec) *inferencev1alpha1.ModelCacheSpec {
+		c.RuntimeCache.Storage = runtimeCacheTestStorage()
+		return c
+	}
+	stored := func() *inferencev1alpha1.ModelCacheSpec { return withStorage(enabled()) }
+	replicas := func(n int32) func(*inferencev1alpha1.InferenceService) {
+		return func(s *inferencev1alpha1.InferenceService) { s.Spec.Replicas = &n }
 	}
 	tests := []struct {
 		name          string
@@ -527,6 +542,220 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			},
 			wantApplied: true,
 		},
+		// With a claim of its own (#2635) the declines that come from the
+		// model cache claim no longer apply.
+		{
+			name:          "storage: skipModelInit keeps the cache",
+			runtime:       RuntimeVLLM,
+			cache:         stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) { skip := true; s.Spec.SkipModelInit = &skip },
+			wantApplied:   true,
+		},
+		{
+			name:    "storage: generic with a mountPath and no stageModel keeps the cache",
+			runtime: "generic",
+			cache: withStorage(&inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "/state"},
+			}),
+			wantApplied: true,
+		},
+		{
+			name:        "storage: a pvc:// source keeps the cache",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			model:       newModel(func(m *inferencev1alpha1.Model) { m.Spec.Source = "pvc://weights/llama.gguf" }),
+			wantApplied: true,
+		},
+		{
+			name:        "storage: an oci:// source keeps the cache",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			model:       newModel(func(m *inferencev1alpha1.Model) { m.Spec.Source = "oci://registry.example.com/weights:1" }),
+			wantApplied: true,
+		},
+		{
+			name:        "storage: model caching disabled on the operator keeps the cache",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			reconciler:  &InferenceServiceReconciler{DefaultFSGroup: 102},
+			wantApplied: true,
+		},
+		{
+			name:    "storage: persistence Ephemeral keeps the cache",
+			runtime: RuntimeVLLM,
+			cache: withStorage(&inferencev1alpha1.ModelCacheSpec{
+				Persistence:  inferencev1alpha1.ModelCachePersistenceEphemeral,
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true},
+			}),
+			wantApplied: true,
+		},
+		{
+			name:    "storage: a ready model with no cache key keeps the cache",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			model: newModel(func(m *inferencev1alpha1.Model) {
+				m.Spec.Source = "Qwen/Qwen3-8B"
+				m.Status.CacheKey = ""
+				m.Status.Phase = PhaseReady
+			}),
+			wantApplied: true,
+		},
+		{
+			name:    "storage: a prefetched service with another fsGroup keeps the cache",
+			runtime: RuntimeVLLM,
+			cache:   withStorage(prefetching()),
+			model:   prefetched(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				fsGroup := int64(3000)
+				s.Spec.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: &fsGroup}
+			},
+			wantApplied: true,
+		},
+		// Declines unrelated to the model cache claim stay.
+		{
+			name:    "storage: a metal model is still declined",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			model: newModel(func(m *inferencev1alpha1.Model) {
+				m.Spec.Hardware = &inferencev1alpha1.HardwareSpec{Accelerator: "metal"}
+			}),
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+		},
+		{
+			name:    "storage: a relative mountPath is still declined",
+			runtime: RuntimeVLLM,
+			cache: withStorage(&inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, MountPath: "state"},
+			}),
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "absolute path",
+		},
+		{
+			name:        "storage: llamacpp without a mountPath is still declined",
+			runtime:     "llamacpp",
+			cache:       stored(),
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+		},
+		{
+			name:        "storage: the cache prep turned off with no fsGroup is still declined",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheNeedsPrepare,
+		},
+		{
+			name:        "storage: the cache prep turned off with an fsGroup keeps the cache",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, ModelCachePrep: ModelCachePrepNever, DefaultFSGroup: 102},
+			wantApplied: true,
+		},
+		{
+			name:    "storage: a user mount at the operator path takes the feature over",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.ExtraVolumeMounts = []corev1.VolumeMount{{Name: "user-cache", MountPath: "/runtime-cache"}}
+			},
+			wantApplied: false,
+			wantReason:  "",
+		},
+		// A ReadWriteOnce claim serves one Pod.
+		{
+			name:          "storage: one replica keeps the cache",
+			runtime:       RuntimeVLLM,
+			cache:         stored(),
+			mutateService: replicas(1),
+			wantApplied:   true,
+		},
+		{
+			name:          "storage: two replicas are declined",
+			runtime:       RuntimeVLLM,
+			cache:         stored(),
+			mutateService: replicas(2),
+			wantApplied:   false,
+			wantReason:    ReasonRuntimeCacheUnsupported,
+			wantMessage:   "with no fallback to the model cache claim: spec.replicas is 2",
+		},
+		{
+			name:    "storage: a suspended service with two replicas is declined",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				replicas(2)(s)
+				s.Spec.Suspend = true
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "spec.replicas is 2",
+		},
+		{
+			name:    "storage: autoscaling above one replica is declined",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MaxReplicas: 3}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "spec.autoscaling.maxReplicas is 3",
+		},
+		{
+			name:    "storage: autoscaling capped at one replica keeps the cache",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MaxReplicas: 1}
+			},
+			wantApplied: true,
+		},
+		{
+			name:    "storage: a multi-node group is declined",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.MultiNode = &inferencev1alpha1.MultiNodeSpec{}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "spec.multiNode",
+		},
+		{
+			// The operator's volume beside a user volume of the same name
+			// would make the API server reject the Deployment.
+			name:    "storage: an extraVolume named runtime-cache is declined",
+			runtime: RuntimeVLLM,
+			cache:   stored(),
+			mutateService: func(s *inferencev1alpha1.InferenceService) {
+				s.Spec.ExtraVolumes = []corev1.Volume{{Name: "runtime-cache", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: `spec.extraVolumes already has a volume named "runtime-cache"`,
+		},
+		{
+			// The claim is the service's own whatever the cache mode.
+			name:        "storage: shared cache mode keeps the cache on its own claim",
+			runtime:     RuntimeVLLM,
+			cache:       stored(),
+			reconciler:  &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModeShared, DefaultFSGroup: 102},
+			wantApplied: true,
+		},
+		{
+			// The CRD requires a positive size; the plan is the backstop.
+			name:    "storage: no size is declined",
+			runtime: RuntimeVLLM,
+			cache: &inferencev1alpha1.ModelCacheSpec{
+				RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: &inferencev1alpha1.RuntimeCacheStorageSpec{}},
+			},
+			wantApplied: false,
+			wantReason:  ReasonRuntimeCacheUnsupported,
+			wantMessage: "storage.size",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -573,6 +802,9 @@ func TestRuntimeCacheWhyNot(t *testing.T) {
 			if wantPrep != (prepInitContainer(render) != nil) {
 				t.Errorf("the rendered pod has a prep container = %v, want %v (applied %v, --model-cache-prep %q)",
 					!wantPrep, wantPrep, plan.applied(), r.ModelCachePrep)
+			}
+			if plan.applied() && cache.runtimeCacheStorage() != nil {
+				assertRuntimeCacheOnOwnClaim(t, render, plan.root)
 			}
 		})
 	}
@@ -703,6 +935,31 @@ func runtimeCacheTestEnabled(prefetch bool) *inferencev1alpha1.ModelCacheSpec {
 	}
 }
 
+// runtimeCacheTestStorage is a runtimeCache.storage block (#2635).
+func runtimeCacheTestStorage() *inferencev1alpha1.RuntimeCacheStorageSpec {
+	return &inferencev1alpha1.RuntimeCacheStorageSpec{Size: "1Gi"}
+}
+
+// assertRuntimeCacheOnOwnClaim checks the pod mounts the per-service directory
+// from the runtime cache's own claim, svc-runtime-cache, and that the prep, when
+// there is one, writes that claim.
+func assertRuntimeCacheOnOwnClaim(t *testing.T, pod corev1.PodSpec, root string) {
+	t.Helper()
+	mount := singleMountAt(t, pod.Containers[0].VolumeMounts, root)
+	if mount.Name != runtimeCacheVolumeName || mount.SubPath != "_runtime-cache/default/svc" || mount.ReadOnly {
+		t.Errorf("mount = %+v, want the writable per-service subPath of volume %q", mount, runtimeCacheVolumeName)
+	}
+	vol := volumeNamed(pod, runtimeCacheVolumeName)
+	if vol == nil || vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != "svc-runtime-cache" || vol.PersistentVolumeClaim.ReadOnly {
+		t.Errorf("volume %q = %+v, want the writable claim svc-runtime-cache", runtimeCacheVolumeName, vol)
+	}
+	if prep := prepInitContainer(pod); prep != nil {
+		if len(prep.VolumeMounts) != 1 || prep.VolumeMounts[0].Name != runtimeCacheVolumeName {
+			t.Errorf("prep mounts = %+v, want the runtime cache's own claim", prep.VolumeMounts)
+		}
+	}
+}
+
 func runtimeCacheTestService(runtime string, cache *inferencev1alpha1.ModelCacheSpec, mutate func(*inferencev1alpha1.InferenceServiceSpec)) *inferencev1alpha1.InferenceService {
 	isvc := &inferencev1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
@@ -768,6 +1025,173 @@ func TestConstructDeployment_RuntimeCache(t *testing.T) {
 	t.Run("only the service's own request is warned", assertRuntimeCacheWarningScope)
 	t.Run("multinode members each carry the mount, env and prep", assertRuntimeCacheMultiNodeMembers)
 	t.Run("with the cache prep turned off a pod with an fsGroup gets the mount and env without the prep", assertRuntimeCachePrepNever)
+	t.Run("storage mounts the runtime cache's own claim", assertRuntimeCacheStorageRenders)
+	t.Run("storage keeps a prefetched claim read-only", assertRuntimeCacheStoragePrefetchedReadOnly)
+	t.Run("storage ignores a read-only model cache claim", assertRuntimeCacheStorageIgnoresReadOnlyClaim)
+	t.Run("a create conflict is settled by an uncached read", assertRuntimeCacheStorageCreateConflict)
+}
+
+// assertRuntimeCacheStorageRenders pins the render of runtimeCache.storage
+// (#2635): the same per-service subPath, env and prep as on the model cache
+// claim, on a volume of the runtime cache's own claim, with /models untouched.
+func assertRuntimeCacheStorageRenders(t *testing.T) {
+	t.Helper()
+	cache := runtimeCacheTestEnabled(false)
+	cache.RuntimeCache.Storage = runtimeCacheTestStorage()
+	pod := renderRuntimeCachePod(runtimeCacheTestService(RuntimeVLLM, cache, nil), runtimeCacheTestModel(nil))
+	assertRuntimeCacheOnOwnClaim(t, pod, runtimeCacheMountPath)
+	for name, want := range runtimeCacheVLLMEnv {
+		if got := lastEnvValue(pod.Containers[0].Env, name); got != want {
+			t.Errorf("env %s = %q, want %q", name, got, want)
+		}
+	}
+	prep := prepInitContainer(pod)
+	if prep == nil {
+		t.Fatal("no runtime-cache-prep init container")
+	}
+	if cmd := prep.Command[len(prep.Command)-1]; !strings.Contains(cmd, "/runtime-cache/_runtime-cache/default/svc") {
+		t.Errorf("prep command %q does not create the per-service directory", cmd)
+	}
+	weights := singleMountAt(t, pod.Containers[0].VolumeMounts, DefaultModelCachePath)
+	if weights.Name != "model-cache" || !weights.ReadOnly {
+		t.Errorf("/models mount = %+v, want the read-only model cache", weights)
+	}
+}
+
+// assertRuntimeCacheStoragePrefetchedReadOnly: the prefetched weights volume
+// needs a writable source only when the runtime cache shares it.
+func assertRuntimeCacheStoragePrefetchedReadOnly(t *testing.T) {
+	t.Helper()
+	cache := runtimeCacheTestEnabled(true)
+	cache.RuntimeCache.Storage = runtimeCacheTestStorage()
+	pod := renderRuntimeCachePod(runtimeCacheTestService(RuntimeVLLM, cache, nil), runtimeCachePrefetchedModel())
+	if !slices.ContainsFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "model-verify" }) {
+		t.Fatal("no model-verify init container, so the pod did not take the prefetch path")
+	}
+	assertRuntimeCacheOnOwnClaim(t, pod, runtimeCacheMountPath)
+	vol := volumeNamed(pod, "model-cache")
+	if vol == nil || vol.PersistentVolumeClaim == nil || !vol.PersistentVolumeClaim.ReadOnly {
+		t.Errorf("model-cache volume = %+v, want the prefetched claim read-only beside the runtime cache's own claim", vol)
+	}
+}
+
+// assertRuntimeCacheStorageCreateConflict: the cached reads miss a claim that
+// exists (the cache is behind), so the create conflicts, and the uncached
+// re-read decides. The service's own claim stays applied; another writer's is
+// declined with a requeue, and one deleted before the re-read is retried soon.
+func assertRuntimeCacheStorageCreateConflict(t *testing.T) {
+	t.Helper()
+	cache := runtimeCacheTestEnabled(false)
+	cache.RuntimeCache.Storage = runtimeCacheTestStorage()
+	isvc := runtimeCacheTestService(RuntimeVLLM, cache, nil)
+	isvc.UID = "svc-uid"
+	m := runtimeCacheTestModel(nil)
+	effective := resolveEffectiveModelCache(isvc, m)
+	tests := []struct {
+		name        string
+		owners      []metav1.OwnerReference
+		wantApplied bool
+	}{
+		{
+			name: "own claim from a previous pass",
+			owners: []metav1.OwnerReference{{
+				APIVersion: inferencev1alpha1.GroupVersion.String(), Kind: "InferenceService",
+				Name: isvc.Name, UID: isvc.UID, Controller: ptr.To(true),
+			}},
+			wantApplied: true,
+		},
+		{name: "another writer's claim", wantApplied: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := builderTestScheme(t)
+			existing := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "svc-runtime-cache", Namespace: "default", OwnerReferences: tc.owners},
+				Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				}},
+			}
+			apiServer := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+			r := runtimeCacheTestReconciler()
+			r.Scheme = scheme
+			r.APIReader = apiServer
+			r.Client = interceptor.NewClient(apiServer, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+						return apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			plan, err := r.ensureRuntimeCachePVC(t.Context(), isvc, r.runtimeCachePlan(isvc, m, effective, resolveBackend(isvc)))
+			if err != nil {
+				t.Fatalf("ensureRuntimeCachePVC: %v", err)
+			}
+			if plan.applied() != tc.wantApplied {
+				t.Fatalf("plan applied = %v (reason %q: %s), want %v", plan.applied(), plan.reason, plan.message, tc.wantApplied)
+			}
+			if !tc.wantApplied {
+				if plan.reason != ReasonRuntimeCacheUnsupported || plan.requeueAfter <= 0 {
+					t.Errorf("reason %q, requeue %v; want the foreign claim declined with a requeue", plan.reason, plan.requeueAfter)
+				}
+				return
+			}
+			dep, _, err := r.constructDeploymentForCache(isvc, m, effective, nil, nil, 1, "", "", plan)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			assertRuntimeCacheOnOwnClaim(t, dep.Spec.Template.Spec, runtimeCacheMountPath)
+		})
+	}
+	// Deleted between the create conflict and the uncached re-read: the
+	// service renders without the cache, unblamed and not failed, and comes
+	// back soon.
+	t.Run("claim gone before the re-read", func(t *testing.T) {
+		scheme := builderTestScheme(t)
+		r := runtimeCacheTestReconciler()
+		r.Scheme = scheme
+		r.APIReader = fake.NewClientBuilder().WithScheme(scheme).Build()
+		r.Client = interceptor.NewClient(fake.NewClientBuilder().WithScheme(scheme).Build(), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				return apierrors.NewAlreadyExists(corev1.Resource("persistentvolumeclaims"), obj.GetName())
+			},
+		})
+		plan, err := r.ensureRuntimeCachePVC(t.Context(), isvc, r.runtimeCachePlan(isvc, m, effective, resolveBackend(isvc)))
+		if err != nil {
+			t.Fatalf("ensureRuntimeCachePVC: %v, want no error so the service is not failed", err)
+		}
+		if plan.applied() || plan.reason != "" || plan.requeueAfter != runtimeCacheClaimGoneRequeueAfter {
+			t.Errorf("plan applied = %v, reason %q, requeue %v; want an undecided plan with a %v requeue",
+				plan.applied(), plan.reason, plan.requeueAfter, runtimeCacheClaimGoneRequeueAfter)
+		}
+	})
+}
+
+// assertRuntimeCacheStorageIgnoresReadOnlyClaim: the read-only decline comes
+// from the model cache claim, which a claim of its own does not write.
+func assertRuntimeCacheStorageIgnoresReadOnlyClaim(t *testing.T) {
+	t.Helper()
+	r := runtimeCacheTestReconciler()
+	r.Client = fake.NewClientBuilder().WithScheme(builderTestScheme(t)).WithObjects(&corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "weights-rox", Namespace: "default"},
+		Spec:       corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}},
+	}).Build()
+	isvc := runtimeCacheTestService(RuntimeVLLM, &inferencev1alpha1.ModelCacheSpec{
+		ClaimName:    "weights-rox",
+		RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: runtimeCacheTestStorage()},
+	}, nil)
+	m := runtimeCacheTestModel(nil)
+	cache := resolveEffectiveModelCache(isvc, m)
+	plan := r.runtimeCachePlanFor(t.Context(), isvc, m, cache, resolveBackend(isvc))
+	if !plan.applied() {
+		t.Fatalf("plan declined (reason %q: %s), want it applied on the runtime cache's own claim", plan.reason, plan.message)
+	}
+	dep, _, err := r.constructDeploymentForCache(isvc, m, cache, nil, nil, 1, "", "", plan)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	assertRuntimeCacheOnOwnClaim(t, dep.Spec.Template.Spec, runtimeCacheMountPath)
 }
 
 // assertRuntimeCachePrepNever pins --model-cache-prep=never: a pod that gets an

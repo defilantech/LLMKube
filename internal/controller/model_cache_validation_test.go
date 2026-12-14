@@ -239,6 +239,66 @@ var _ = Describe("InferenceService modelCache CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, ok)).To(Succeed())
 	})
 
+	It("admits runtimeCache storage with a positive size and a class", func() {
+		isvc := newISvc("mc-valid-runtime-cache-storage", &inferencev1alpha1.ModelCacheSpec{
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: &inferencev1alpha1.RuntimeCacheStorageSpec{
+				Size: "1Gi", StorageClassName: "fast",
+			}},
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	// A claim of its own survives an emptyDir for the weights (#2635).
+	It("admits runtimeCache enabled together with Ephemeral when storage is set", func() {
+		isvc := newISvc("mc-valid-runtime-cache-storage-ephemeral", &inferencev1alpha1.ModelCacheSpec{
+			Persistence:  inferencev1alpha1.ModelCachePersistenceEphemeral,
+			RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: &inferencev1alpha1.RuntimeCacheStorageSpec{Size: "1Gi"}},
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	DescribeTable("rejects runtimeCache storage without a positive size",
+		func(storage map[string]interface{}, want string) {
+			// Unstructured, so the size can be absent or written as the API
+			// client never would.
+			u := &unstructured.Unstructured{}
+			u.SetGroupVersionKind(inferencev1alpha1.GroupVersion.WithKind("InferenceService"))
+			u.SetName("mc-invalid-runtime-cache-storage")
+			u.SetNamespace("default")
+			u.Object["spec"] = map[string]interface{}{
+				"modelRef": "modelcache-cel-model",
+				"modelCache": map[string]interface{}{"runtimeCache": map[string]interface{}{
+					"enabled": true, "storage": storage,
+				}},
+			}
+			err := k8sClient.Create(ctx, u)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(want))
+		},
+		Entry("an empty block", map[string]interface{}{}, "size is required"),
+		Entry("a class without a size", map[string]interface{}{"storageClassName": "fast"}, "size is required"),
+		Entry("a size that is not a quantity", map[string]interface{}{"size": "lots"}, "size must be a positive Kubernetes quantity"),
+		Entry("a zero size", map[string]interface{}{"size": "0"}, "size must be a positive Kubernetes quantity"),
+		Entry("a negative size", map[string]interface{}{"size": "-1Gi"}, "size must be a positive Kubernetes quantity"),
+	)
+
+	It("rejects runtimeCache storage on a Model", func() {
+		model := &inferencev1alpha1.Model{
+			ObjectMeta: metav1.ObjectMeta{Name: "mc-invalid-runtime-cache-storage-model", Namespace: "default"},
+			Spec: inferencev1alpha1.ModelSpec{
+				Source: "https://example.com/model.gguf",
+				ModelCache: &inferencev1alpha1.ModelCacheSpec{
+					RuntimeCache: &inferencev1alpha1.RuntimeCacheSpec{Enabled: true, Storage: &inferencev1alpha1.RuntimeCacheStorageSpec{Size: "1Gi"}},
+				},
+			},
+		}
+		err := k8sClient.Create(ctx, model)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("modelCache.runtimeCache.storage is supported on the InferenceService only"))
+	})
+
 	It("rejects an empty runtimeCache block", func() {
 		// The field is required inside the struct, so a block that asks for
 		// nothing is refused at admission instead of silently doing nothing.

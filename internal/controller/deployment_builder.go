@@ -435,8 +435,9 @@ func servedModelPath(isvc *inferencev1alpha1.InferenceService, model *inferencev
 // a runtime that does not into the same staging (#1961); skipModelInit always opts out.
 // optIn reports the second case, whose container learns the paths from LLMKUBE_MODEL_*.
 // runtimeCacheApplied makes a prefetched claim's volume source writable, which
-// the runtime cache's second mount needs: a second mount of a read-only volume
-// source could not be written. The /models mount stays read-only either way.
+// the runtime cache's second mount needs when it lives on that claim: a second
+// mount of a read-only volume source could not be written. The /models mount
+// stays read-only either way.
 func (r *InferenceServiceReconciler) servingStorage(
 	isvc *inferencev1alpha1.InferenceService,
 	cache effectiveModelCache,
@@ -684,7 +685,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 		port = isvc.Spec.Endpoint.Port
 	}
 
-	storageConfig, modelPath, draftPath, optInStaging := r.servingStorage(isvc, cache, model, draftModel, backend, hfEndpoint, draftHFEndpoint, decision.applied())
+	storageConfig, modelPath, draftPath, optInStaging := r.servingStorage(isvc, cache, model, draftModel, backend, hfEndpoint, draftHFEndpoint, decision.sharesWeightsVolume())
 	storageConfig, radianceConfig, err := r.radianceStorage(isvc, cache, storageConfig, model, additional, backend, port)
 	if err != nil {
 		return nil, nil, err
@@ -741,20 +742,14 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	}
 
 	// spec.modelCache.runtimeCache (#2117): one extra mount of the cache
-	// volume at the plan's root (the operator's own path, or the user's
-	// mountPath, #2636), plus the env that points the runtime's caches
-	// there. Nothing is added when the decision declines the
-	// request or the pod mounts no cache claim.
-	var runtimeCacheEnv []corev1.EnvVar
-	var runtimeCachePrep *corev1.Container
-	runtimeCacheApplied := false
-	if decision.applied() {
-		if volume := modelCacheVolumeFor(storageConfig, cache, r.ModelCacheMode); volume != "" {
-			container.VolumeMounts = append(container.VolumeMounts, *runtimeCacheMount(isvc, volume, decision.root))
-			runtimeCacheEnv = runtimeCacheEnvVars(decision.root, decision.dirs)
-			runtimeCacheApplied = true
-			runtimeCachePrep = r.runtimeCachePrepFor(isvc, volume, decision.dirs)
-		}
+	// volume, or of the runtime cache's own claim (#2635), at the plan's root
+	// (the operator's own path, or the user's mountPath, #2636), plus the env
+	// that points the runtime's caches there. Nothing is added when the
+	// decision declines the request or the pod mounts no cache claim.
+	runtimeCacheVolumeMount, runtimeCacheEnv, runtimeCachePrep, runtimeCacheVolumes := r.runtimeCacheRender(isvc, decision, storageConfig, cache)
+	runtimeCacheApplied := runtimeCacheVolumeMount != nil
+	if runtimeCacheApplied {
+		container.VolumeMounts = append(container.VolumeMounts, *runtimeCacheVolumeMount)
 	}
 	container.VolumeMounts = append(container.VolumeMounts, isvc.Spec.ExtraVolumeMounts...)
 
@@ -852,6 +847,7 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 			},
 		},
 	}
+	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, runtimeCacheVolumes...)
 	deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes, isvc.Spec.ExtraVolumes...)
 	configureSGLangAPIKey(deployment, isvc)
 	if shmVolume != nil {
