@@ -5,6 +5,23 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.3](https://github.com/defilantech/LLMKube/compare/v0.11.2...v0.11.3) (2026-12-15)
+
+
+### Features
+
+* add controller-managed NetworkPolicy isolation for InferenceService ([#2696](https://github.com/defilantech/LLMKube/issues/2696)) ([1d93cb0](https://github.com/defilantech/LLMKube/commit/1d93cb033bcbc570e54eae5f1a197bf9cf795caa))
+* **api:** keep the runtime cache on a claim of its own ([#2681](https://github.com/defilantech/LLMKube/issues/2681)) ([058a7c8](https://github.com/defilantech/LLMKube/commit/058a7c88d09404dfaaf6189a21b4d97d5f036fc8))
+* **cli:** write through LaunchAgent plist and systemd unit symlinks in metal join ([#2700](https://github.com/defilantech/LLMKube/issues/2700)) ([f226704](https://github.com/defilantech/LLMKube/commit/f22670403b08f16511635ac635a2a2e8d6279a9f))
+* **modelpool:** let a group of members own the slot together ([#2668](https://github.com/defilantech/LLMKube/issues/2668)) ([15157e4](https://github.com/defilantech/LLMKube/commit/15157e4383b1758f048841965e4a73124c152359))
+* **model:** verify Socair directory attestations for multi-file Models ([#2686](https://github.com/defilantech/LLMKube/issues/2686)) ([a4f4832](https://github.com/defilantech/LLMKube/commit/a4f483227fb576d810d63d8978087bb264fac764))
+
+
+### Bug Fixes
+
+* **controller:** allow the runtime cache under --model-cache-prep=never ([#2680](https://github.com/defilantech/LLMKube/issues/2680)) ([c2cd0b7](https://github.com/defilantech/LLMKube/commit/c2cd0b741f3ee6a0b9110465ceae5c8ec5573b24))
+* **modelpool:** pin DRA members' image pullers to nodes publishing their devices ([#2679](https://github.com/defilantech/LLMKube/issues/2679)) ([740557c](https://github.com/defilantech/LLMKube/commit/740557cf074931547b7534c4b27ac5aa5f2a687e))
+
 ## [0.11.2](https://github.com/defilantech/LLMKube/compare/v0.11.1...v0.11.2) (2026-12-12)
 
 
