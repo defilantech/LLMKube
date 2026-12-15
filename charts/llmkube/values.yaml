@@ -862,6 +862,31 @@ networkPolicies:
   metricsScrapeNamespaces:
     - monitoring
 
+# Controller-managed NetworkPolicy isolation for InferenceService pods (#2694).
+# Off by default (defaultMode: Disabled) so quickstart installs without a
+# gateway or NetworkPolicy-enforcing CNI continue to work unchanged.
+networkIsolation:
+  # Fleet-wide default mode for InferenceServices that leave
+  # spec.networkIsolation.mode unset: Disabled | IngressOnly | Strict.
+  defaultMode: Disabled
+  # Minimum isolation floor enforced across all InferenceServices:
+  # Disabled | IngressOnly | Strict. Tenant specs cannot weaken below this floor.
+  minMode: Disabled
+  # Allow InferenceService.spec.networkIsolation to append additionalIngress or
+  # additionalEgress peers. Set false to lock peer selection to operator config.
+  allowServiceOverrides: true
+  # External gateway / data-plane NetworkPolicyPeers allowed to reach
+  # InferenceService serving ports (e.g. Envoy AI Gateway, AgentGateway + EPP,
+  # APISIX, cross-namespace ModelRouter proxies). Same-namespace router-proxy
+  # pods and controller-manager are allowed automatically.
+  allowedIngress: []
+  # Prometheus / metrics scraper NetworkPolicyPeers. When empty, falls back to
+  # networkPolicies.metricsScrapeNamespaces.
+  metricsScrapePeers: []
+  # Cluster DNS NetworkPolicyPeer allowed on UDP/TCP 53 and 5353 in Strict mode.
+  # Null/empty defaults to kube-system / k8s-app=kube-dns.
+  dns: null
+
 # GPU sharing configuration for the operator's gpuSharing feature (#1196).
 # These values are rendered as operator flags; they do not change any CRD.
 gpuSharing:

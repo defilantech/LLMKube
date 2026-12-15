@@ -29,6 +29,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -168,6 +169,10 @@ type InferenceServiceReconciler struct {
 	// outside the supported skew window of it gets an AgentVersionSkew
 	// Warning Event (#2408). "dev" or empty checks nothing.
 	ControllerVersion string
+
+	// NetworkIsolation configures controller-managed NetworkPolicies for
+	// InferenceServices (#2694). Immutable after startup.
+	NetworkIsolation NetworkIsolationConfig
 }
 
 func sanitizeDNSName(name string) string {
@@ -228,6 +233,7 @@ func initContainerSecurityContext(isvc *inferencev1alpha1.InferenceService) *cor
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch
@@ -352,11 +358,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	// A name-taken refusal is soft on purpose: the HPA is optional, the
-	// AutoscalingReady condition is persisted by the status write below, and
-	// the refusal's requeue is merged into the final result at the end. A
-	// real error still aborts the reconcile.
-	hpaRequeue, err := r.reconcileHPA(ctx, inferenceService, inferenceService.Name, isMetal)
+	auxRequeue, err := r.reconcileAuxiliaryResources(ctx, inferenceService, isMetal)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -410,7 +412,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return finalResult, err
 	}
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, lifetimeRequeue)
-	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, hpaRequeue)
+	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, auxRequeue)
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, runtimeCache.requeueAfter)
 	// A Ready multiNode group with a failure count comes back once it has
 	// stayed Ready long enough for the count to be forgotten (#1856).
@@ -434,6 +436,25 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return finalResult, nil
+}
+
+// reconcileAuxiliaryResources reconciles optional sibling objects (HPA and
+// isolation NetworkPolicy) whose name-taken refusals are soft and returned as
+// requeue intervals merged into the final result.
+func (r *InferenceServiceReconciler) reconcileAuxiliaryResources(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	isMetal bool,
+) (time.Duration, error) {
+	hpaRequeue, err := r.reconcileHPA(ctx, isvc, isvc.Name, isMetal)
+	if err != nil {
+		return 0, err
+	}
+	netIsoRequeue, err := r.reconcileNetworkIsolation(ctx, isvc, isMetal)
+	if err != nil {
+		return 0, err
+	}
+	return earliestPositive(hpaRequeue, netIsoRequeue), nil
 }
 
 // earliestPositive merges the requeue timers Reconcile collects without
@@ -2139,6 +2160,7 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Service{}).
 		Owns(&autoscalingv2.HorizontalPodAutoscaler{}).
+		Owns(&networkingv1.NetworkPolicy{}).
 		Watches(
 			&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.findInferenceServiceForPod),

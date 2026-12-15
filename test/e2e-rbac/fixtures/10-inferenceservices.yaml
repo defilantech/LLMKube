@@ -10,6 +10,8 @@ spec:
   modelRef: rbac-tiny
   replicas: 1
   image: registry.k8s.io/pause:3.10
+  networkIsolation:
+    mode: Strict
   resources:
     gpu: 0
     cpu: 50m

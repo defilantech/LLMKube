@@ -612,6 +612,32 @@
         }
       }
     },
+    "networkIsolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultMode": {
+          "type": "string",
+          "enum": ["Disabled", "IngressOnly", "Strict"]
+        },
+        "minMode": {
+          "type": "string",
+          "enum": ["Disabled", "IngressOnly", "Strict"]
+        },
+        "allowServiceOverrides": { "type": "boolean" },
+        "allowedIngress": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "metricsScrapePeers": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "dns": {
+          "type": ["object", "null"]
+        }
+      }
+    },
     "webhook": {
       "type": "object",
       "additionalProperties": false,

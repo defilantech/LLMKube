@@ -1,0 +1,11 @@
+{{- if include "llmkube.networkIsolation.hasConfig" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "llmkube.fullname" . }}-network-isolation
+  namespace: {{ include "llmkube.namespace" . }}
+  labels:
+    {{- include "llmkube.labels" . | nindent 4 }}
+data:
+  config.json: {{ include "llmkube.networkIsolation.configJSON" . | quote }}
+{{- end }}

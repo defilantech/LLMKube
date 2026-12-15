@@ -316,3 +316,54 @@ cmd/check-metal-agent-rbac, which fails CI when the two drift.
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+Whether any networkIsolation setting differs from the inert default. Nil-safe
+for helm upgrade --reuse-values.
+*/}}
+{{- define "llmkube.networkIsolation.hasConfig" -}}
+{{- $ni := .Values.networkIsolation | default dict -}}
+{{- $defaultMode := default "Disabled" $ni.defaultMode -}}
+{{- $minMode := default "Disabled" $ni.minMode -}}
+{{- $allowOverrides := true -}}
+{{- if hasKey $ni "allowServiceOverrides" -}}
+  {{- $allowOverrides = $ni.allowServiceOverrides -}}
+{{- end -}}
+{{- if or (ne $defaultMode "Disabled") (ne $minMode "Disabled") (not $allowOverrides) ($ni.allowedIngress) ($ni.metricsScrapePeers) ($ni.dns) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+JSON payload for --network-isolation-config. Falls back to
+networkPolicies.metricsScrapeNamespaces when networkIsolation.metricsScrapePeers
+is empty.
+*/}}
+{{- define "llmkube.networkIsolation.configJSON" -}}
+{{- $ni := .Values.networkIsolation | default dict -}}
+{{- $np := .Values.networkPolicies | default dict -}}
+{{- $allowOverrides := true -}}
+{{- if hasKey $ni "allowServiceOverrides" -}}
+  {{- $allowOverrides = $ni.allowServiceOverrides -}}
+{{- end -}}
+{{- $metricsPeers := $ni.metricsScrapePeers | default list -}}
+{{- if and (empty $metricsPeers) ($np.metricsScrapeNamespaces) -}}
+  {{- $metricsPeers = list (dict "namespaceSelector" (dict "matchExpressions" (list (dict "key" "kubernetes.io/metadata.name" "operator" "In" "values" $np.metricsScrapeNamespaces)))) -}}
+{{- end -}}
+{{- $cfg := dict
+    "defaultMode" (default "Disabled" $ni.defaultMode)
+    "minMode" (default "Disabled" $ni.minMode)
+    "allowServiceOverrides" $allowOverrides
+    "controllerNamespace" (include "llmkube.namespace" .)
+-}}
+{{- if $ni.allowedIngress -}}
+  {{- $_ := set $cfg "allowedIngress" $ni.allowedIngress -}}
+{{- end -}}
+{{- if $metricsPeers -}}
+  {{- $_ := set $cfg "metricsScrapePeers" $metricsPeers -}}
+{{- end -}}
+{{- if $ni.dns -}}
+  {{- $_ := set $cfg "dns" $ni.dns -}}
+{{- end -}}
+{{- $cfg | toJson -}}
+{{- end }}

@@ -382,6 +382,22 @@ func main() {
 		"ConfigMap of candidate GrafanaDashboard manifests as <namespace>/<name>, written by the Helm "+
 			"chart. Runtime-specific dashboards in it are published only while an InferenceService on "+
 			"that runtime exists, so a dashboard never renders blank. Empty disables the reconciler.")
+	var networkIsolationConfigPath string
+	var networkIsolationDefaultMode string
+	var networkIsolationMinMode string
+	var networkIsolationAllowOverrides bool
+	flag.StringVar(&networkIsolationConfigPath, "network-isolation-config", "",
+		"Path to a JSON NetworkIsolationConfig file specifying fleet defaults, floor, gateway peers, "+
+			"metrics scrape peers, and DNS peer for controller-managed InferenceService NetworkPolicies (#2694).")
+	flag.StringVar(&networkIsolationDefaultMode, "network-isolation-default-mode", "",
+		"Fleet-wide default InferenceService network isolation mode: Disabled, IngressOnly, or Strict. "+
+			"Overrides defaultMode from --network-isolation-config when set.")
+	flag.StringVar(&networkIsolationMinMode, "network-isolation-min-mode", "",
+		"Minimum InferenceService network isolation mode floor: Disabled, IngressOnly, or Strict. "+
+			"Overrides minMode from --network-isolation-config when set.")
+	flag.BoolVar(&networkIsolationAllowOverrides, "network-isolation-allow-service-overrides", true,
+		"Allow InferenceService.spec.networkIsolation to append additionalIngress or additionalEgress peers. "+
+			"Overrides allowServiceOverrides from --network-isolation-config when explicitly set.")
 	var federationRole string
 	var federationDatacenterKubeconfig string
 	var federationClusterName string
@@ -464,6 +480,34 @@ func main() {
 	runtimeImageOverrides, err := controller.ParseRuntimeImageOverrides(runtimeImages)
 	if err != nil {
 		setupLog.Error(err, "invalid --runtime-images")
+		os.Exit(1)
+	}
+
+	var networkIsolationCfg controller.NetworkIsolationConfig
+	if networkIsolationConfigPath != "" {
+		networkIsolationCfg, err = controller.LoadNetworkIsolationConfig(networkIsolationConfigPath)
+		if err != nil {
+			setupLog.Error(err, "invalid --network-isolation-config")
+			os.Exit(1)
+		}
+	}
+	if networkIsolationDefaultMode != "" {
+		networkIsolationCfg.DefaultMode = inferencev1alpha1.NetworkIsolationMode(networkIsolationDefaultMode)
+	}
+	if networkIsolationMinMode != "" {
+		networkIsolationCfg.MinMode = inferencev1alpha1.NetworkIsolationMode(networkIsolationMinMode)
+	}
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "network-isolation-allow-service-overrides" {
+			v := networkIsolationAllowOverrides
+			networkIsolationCfg.AllowServiceOverrides = &v
+		}
+	})
+	if networkIsolationCfg.ControllerNamespace == "" {
+		networkIsolationCfg.ControllerNamespace = watchcanary.ResolveNamespace(watchCanaryNamespace, leaderElectionNamespace)
+	}
+	if err := controller.ValidateNetworkIsolationConfig(networkIsolationCfg); err != nil {
+		setupLog.Error(err, "invalid network isolation configuration")
 		os.Exit(1)
 	}
 
@@ -832,6 +876,7 @@ func main() {
 		PodLogReader:          podLogReader,
 		RelayImage:            routerProxyImage,
 		ControllerVersion:     controllerVersion,
+		NetworkIsolation:      networkIsolationCfg,
 	}
 	if reconcileTimeout > 0 {
 		isvcReconciler.ReconcileDecorator = controller.WithReconcileDeadline(

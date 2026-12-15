@@ -308,6 +308,21 @@ func inferContainerSecurityContext(isvc *inferencev1alpha1.InferenceService) *co
 	}
 }
 
+// resolveAutomountServiceAccountToken sets automountServiceAccountToken=false
+// automatically when network isolation is active (IngressOnly or Strict) and
+// leaves it nil under Disabled isolation unless the spec explicitly sets it,
+// so upgrading the operator with default settings does not roll running pods.
+func resolveAutomountServiceAccountToken(isvc *inferencev1alpha1.InferenceService, cfg NetworkIsolationConfig) *bool {
+	if isvc != nil && isvc.Spec.AutomountServiceAccountToken != nil {
+		v := *isvc.Spec.AutomountServiceAccountToken
+		return &v
+	}
+	if isvc != nil && resolveNetworkIsolationDecision(isvc, cfg).mode != inferencev1alpha1.NetworkIsolationDisabled {
+		return boolPtr(false)
+	}
+	return nil
+}
+
 // deploymentSelectorLabels returns the immutable subset of operator-managed
 // labels used for Deployment.Spec.Selector.MatchLabels. Kubernetes treats
 // the selector as immutable after creation, so any label that can change
@@ -834,15 +849,16 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 							withPrefetchGroup(inferPodSecurityContext(isvc, r.DefaultFSGroup, r.DRIRenderGID, vulkan), r.DefaultFSGroup, storageConfig.readsPrefetchedCache),
 							runtimeCacheApplied),
 						resolvedCacheFSGroup(isvc, r.DefaultFSGroup), runtimeCacheApplied),
-					InitContainers:     storageConfig.initContainers,
-					Containers:         []corev1.Container{container},
-					Volumes:            storageConfig.volumes,
-					PriorityClassName:  r.resolvePriorityClassName(isvc),
-					RuntimeClassName:   isvc.Spec.RuntimeClassName,
-					SchedulerName:      isvc.Spec.SchedulerName,
-					ImagePullSecrets:   isvc.Spec.ImagePullSecrets,
-					EnableServiceLinks: resolveEnableServiceLinks(backend),
-					ResourceClaims:     modelResourceClaims(model),
+					AutomountServiceAccountToken: resolveAutomountServiceAccountToken(isvc, r.NetworkIsolation),
+					InitContainers:               storageConfig.initContainers,
+					Containers:                   []corev1.Container{container},
+					Volumes:                      storageConfig.volumes,
+					PriorityClassName:            r.resolvePriorityClassName(isvc),
+					RuntimeClassName:             isvc.Spec.RuntimeClassName,
+					SchedulerName:                isvc.Spec.SchedulerName,
+					ImagePullSecrets:             isvc.Spec.ImagePullSecrets,
+					EnableServiceLinks:           resolveEnableServiceLinks(backend),
+					ResourceClaims:               modelResourceClaims(model),
 				},
 			},
 		},

@@ -1,0 +1,121 @@
+suite: inference network isolation configuration and RBAC
+templates:
+  - network-isolation-configmap.yaml
+  - deployment.yaml
+  - clusterrole.yaml
+  - manager-namespaced-rbac.yaml
+
+tests:
+  - it: renders no ConfigMap or flag under default Disabled settings
+    templates:
+      - network-isolation-configmap.yaml
+      - deployment.yaml
+    asserts:
+      - template: network-isolation-configmap.yaml
+        hasDocuments:
+          count: 0
+      - template: deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].args
+          content: --network-isolation-config=/etc/llmkube/network-isolation/config.json
+
+  - it: renders ConfigMap, flag, volume, and checksum when defaultMode is Strict
+    templates:
+      - network-isolation-configmap.yaml
+      - deployment.yaml
+    set:
+      networkIsolation.defaultMode: Strict
+      networkIsolation.minMode: IngressOnly
+      networkIsolation.allowServiceOverrides: false
+      networkIsolation.allowedIngress:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+    asserts:
+      - template: network-isolation-configmap.yaml
+        hasDocuments:
+          count: 1
+      - template: network-isolation-configmap.yaml
+        isKind:
+          of: ConfigMap
+      - template: network-isolation-configmap.yaml
+        matchRegex:
+          path: data["config.json"]
+          pattern: '"defaultMode":"Strict"'
+      - template: network-isolation-configmap.yaml
+        matchRegex:
+          path: data["config.json"]
+          pattern: '"minMode":"IngressOnly"'
+      - template: network-isolation-configmap.yaml
+        matchRegex:
+          path: data["config.json"]
+          pattern: '"allowServiceOverrides":false'
+      - template: network-isolation-configmap.yaml
+        matchRegex:
+          path: data["config.json"]
+          pattern: '"envoy-gateway-system"'
+      - template: network-isolation-configmap.yaml
+        matchRegex:
+          path: data["config.json"]
+          pattern: '"monitoring"'
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: --network-isolation-config=/etc/llmkube/network-isolation/config.json
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: network-isolation-config
+            mountPath: /etc/llmkube/network-isolation
+            readOnly: true
+      - template: deployment.yaml
+        isNotEmpty:
+          path: spec.template.metadata.annotations["checksum/network-isolation-config"]
+
+  - it: grants networking.k8s.io/networkpolicies in ClusterRole by default
+    templates:
+      - clusterrole.yaml
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups:
+              - networking.k8s.io
+            resources:
+              - networkpolicies
+            verbs:
+              - create
+              - delete
+              - get
+              - list
+              - patch
+              - update
+              - watch
+
+  - it: grants networking.k8s.io/networkpolicies in per-namespace Role when watchNamespaces is set
+    templates:
+      - manager-namespaced-rbac.yaml
+    set:
+      controllerManager.watchNamespaces:
+        - team-alpha
+    asserts:
+      - documentIndex: 0
+        isKind:
+          of: Role
+      - documentIndex: 0
+        contains:
+          path: rules
+          content:
+            apiGroups:
+              - networking.k8s.io
+            resources:
+              - networkpolicies
+            verbs:
+              - create
+              - delete
+              - get
+              - list
+              - patch
+              - update
+              - watch

@@ -460,3 +460,23 @@ func TestPublishInferenceServiceConfig(t *testing.T) {
 	}
 	DeleteInferenceServiceSeries("config-test", "default")
 }
+
+func TestPublishInferenceServiceNetworkIsolated(t *testing.T) {
+	DeleteInferenceServiceSeries("netiso-test", "default")
+	t.Cleanup(func() { DeleteInferenceServiceSeries("netiso-test", "default") })
+
+	PublishInferenceServiceNetworkIsolated("netiso-test", "default", "strict", true)
+	if got := testutil.ToFloat64(InferenceServiceNetworkIsolated.WithLabelValues("netiso-test", "default", "strict")); got != 1 {
+		t.Errorf("strict gauge = %v, want 1", got)
+	}
+
+	// Mode transition must replace the previous series rather than leave stale labels.
+	PublishInferenceServiceNetworkIsolated("netiso-test", "default", "disabled", false)
+	if got := testutil.ToFloat64(InferenceServiceNetworkIsolated.WithLabelValues("netiso-test", "default", "disabled")); got != 0 {
+		t.Errorf("disabled gauge = %v, want 0", got)
+	}
+	if got := InferenceServiceNetworkIsolated.DeletePartialMatch(inferenceServiceLabels("netiso-test", "default")); got != 1 {
+		t.Errorf("expected exactly 1 network_isolated series after mode change, got %d", got)
+	}
+	DeleteInferenceServiceSeries("netiso-test", "default")
+}

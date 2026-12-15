@@ -370,6 +370,19 @@ Network policies for the controller manager pod
 | `networkPolicies.additionalEgressCIDRs` | `[]` |  |
 | `networkPolicies.metricsScrapeNamespaces` | `[monitoring]` | Namespaces allowed through the router-proxy ingress policy on the metrics listener (9090): the Prometheus scrape source. The PodMonitor is scraped by whatever Prometheus runs here, which is not the controller-manager, so without an entry the router metrics scrape is denied. Matches the default prometheus.prometheusRule.namespace. |
 
+## networkIsolation
+
+Controller-managed NetworkPolicy isolation for InferenceService pods (#2694). Off by default (defaultMode: Disabled) so quickstart installs without a gateway or NetworkPolicy-enforcing CNI continue to work unchanged.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `networkIsolation.defaultMode` | `Disabled` | Fleet-wide default mode for InferenceServices that leave spec.networkIsolation.mode unset: Disabled \| IngressOnly \| Strict. |
+| `networkIsolation.minMode` | `Disabled` | Minimum isolation floor enforced across all InferenceServices: Disabled \| IngressOnly \| Strict. Tenant specs cannot weaken below this floor. |
+| `networkIsolation.allowServiceOverrides` | `true` | Allow InferenceService.spec.networkIsolation to append additionalIngress or additionalEgress peers. Set false to lock peer selection to operator config. |
+| `networkIsolation.allowedIngress` | `[]` | External gateway / data-plane NetworkPolicyPeers allowed to reach InferenceService serving ports (e.g. Envoy AI Gateway, AgentGateway + EPP, APISIX, cross-namespace ModelRouter proxies). Same-namespace router-proxy pods and controller-manager are allowed automatically. |
+| `networkIsolation.metricsScrapePeers` | `[]` | Prometheus / metrics scraper NetworkPolicyPeers. When empty, falls back to networkPolicies.metricsScrapeNamespaces. |
+| `networkIsolation.dns` | `null` | Cluster DNS NetworkPolicyPeer allowed on UDP/TCP 53 and 5353 in Strict mode. Null/empty defaults to kube-system / k8s-app=kube-dns. |
+
 ## gpuSharing
 
 GPU sharing configuration for the operator's gpuSharing feature (#1196). These values are rendered as operator flags; they do not change any CRD.
