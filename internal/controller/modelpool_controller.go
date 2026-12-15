@@ -71,10 +71,11 @@ const defaultReclaimAfter = 300 * time.Second
 const eventReasonForcedSwap = "ForcedSwap"
 
 // ModelPoolReconciler enforces the exclusive-slot invariant for a ModelPool:
-// at most one member InferenceService is resident (Ready) at a time, and the
-// incumbent is fully drained and unloaded (VRAM freed) before the next member
-// loads. The router-proxy commits a swap decision by scaling a member's
-// spec.replicas to 1; this reconciler makes that member the sole slot owner.
+// at most one member InferenceService, or one group of members, is resident
+// (Ready) at a time, and the incumbent is fully drained and unloaded (VRAM
+// freed) before the next member loads. The router-proxy commits a swap
+// decision by scaling a member's spec.replicas to 1; this reconciler makes
+// that member (or its group) the sole slot owner.
 //
 // Drain-before-unload reuses the same /slots idleness contract as the
 // InferenceService rollout drain (#1088): a busy incumbent is never scaled down,
@@ -201,7 +202,7 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	unreclaimedOwner := owner
 	owner, reclaimRequeue := r.applyReclaimOwner(ctx, pool, members, owner)
 
-	// Drain every non-owner. A non-owner that reports Ready could still be
+	// Drain every non-owner unit. A non-owner that reports Ready could still be
 	// serving, so it is the incumbent being displaced: idle-gate it through
 	// memberIdleVerdict, which asks the shared /slots probe first and reads the
 	// member's Pods only when the probe is refused, so an in-flight request
@@ -210,7 +211,7 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// and a terminated one has no listener), so probing it could only establish
 	// nothing and would hold the incumbent. A busy incumbent, or one whose
 	// idleness cannot be established, is NEVER scaled down (fail-closed, no
-	// force-unload); the swap simply defers.
+	// force-unload); the swap simply defers. See drainUnit for a group.
 	//
 	// othersClear tracks whether every non-owner has fully released the GPU. It
 	// gates on the incumbent's Pods being *gone*, not merely on the Stopped
@@ -223,46 +224,19 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	deferReason := ""
 	var deferred []string
 	othersClear := true
-	for _, name := range memberNames(pool) {
-		if name == owner {
+	for _, unit := range slotUnits(pool) {
+		if unit == owner {
 			continue
 		}
-		isvc, ok := members[name]
-		if !ok {
-			continue
-		}
-		// One Pod list answers both questions below: a Terminating Pod counts as
-		// present for othersClear (its allocation is not released yet) and is
-		// not serving for the verdict.
-		pods, perr := r.memberPods(ctx, isvc)
-		if perr != nil {
-			return ctrl.Result{}, perr
-		}
-		if memberReady(isvc) {
-			switch r.memberIdleVerdict(ctx, isvc, pods) {
-			case idleVerdictIdle:
-			case idleVerdictBusy:
-				// Busy: let the in-flight request finish; do not unload.
-				deferReason = inferencev1alpha1.ReasonPodsBusy
-				deferred = append(deferred, name)
-				othersClear = false
-				continue
-			default:
-				// Fail closed: keep the incumbent resident.
-				log.Info("member idleness unestablished; deferring swap", "member", name)
-				deferReason = inferencev1alpha1.ReasonIdleCheckFailed
-				deferred = append(deferred, name)
-				othersClear = false
-				continue
-			}
-		}
-		if err := r.drainMember(ctx, isvc); err != nil {
+		reason, podsLeft, err := r.drainUnit(ctx, pool, members, unit)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if len(pods) > 0 {
-			// Incumbent scaled to zero but its Pods (and the GPU/unified-memory
-			// allocation) are not yet released; the owner must wait so the two
-			// never co-reside.
+		if reason != "" {
+			deferReason = reason
+			deferred = append(deferred, unit)
+		}
+		if podsLeft {
 			othersClear = false
 		}
 	}
@@ -285,13 +259,13 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{}, err
 		}
 		ownerHeld = held
-		if held || !memberReady(members[owner]) {
+		if held || !unitReady(pool, members, owner) {
 			swapping = true
 		}
 	}
 
 	result := ctrl.Result{}
-	if swapping || (owner != "" && !memberReady(members[owner])) {
+	if swapping || (owner != "" && !unitReady(pool, members, owner)) {
 		result.RequeueAfter = modelPoolSwapRequeue
 	}
 	// The reclaim poll is a low-frequency heartbeat; the swap requeue (when a
@@ -316,26 +290,37 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 }
 
 // reportForcedSwap raises the one Normal ForcedSwap event for the pass in
-// which the member pinned by spec.activeMember became the reported resident
-// (#2533), so the audit trail names why the slot moved. A deferred or
-// still-loading swap raises nothing (the SwapDeferred condition and
+// which the unit of the member pinned by spec.activeMember became the reported
+// resident (#2533), so the audit trail names why the slot moved. A pinned
+// member in a group makes its group resident, which status records in
+// residentGroup, so the comparison is by unit, not by residentMember. A
+// deferred or still-loading swap raises nothing (the SwapDeferred condition and
 // pendingMember report those); the pass after the flip is silent because the
 // baseline already names the resident.
 func (r *ModelPoolReconciler) reportForcedSwap(
 	pool, before *inferencev1alpha1.ModelPool,
 	members map[string]*inferencev1alpha1.InferenceService,
 ) {
-	if r.Recorder == nil || pool.Spec.ActiveMember == "" ||
-		pool.Status.ResidentMember != pool.Spec.ActiveMember ||
-		before.Status.ResidentMember == pool.Status.ResidentMember {
+	active := pool.Spec.ActiveMember
+	if r.Recorder == nil || active == "" {
 		return
 	}
-	note := fmt.Sprintf("Member %q owns the shared GPU slot: spec.activeMember names it", pool.Status.ResidentMember)
-	if before.Status.ResidentMember != "" {
-		note = fmt.Sprintf("Member %q replaces %q as the resident named by spec.activeMember",
-			pool.Status.ResidentMember, before.Status.ResidentMember)
+	resident, previous := residentUnit(pool), residentUnit(before)
+	if resident != unitOf(pool, active) || previous == resident {
+		return
 	}
-	r.Recorder.Eventf(pool, members[pool.Status.ResidentMember], corev1.EventTypeNormal,
+	note := fmt.Sprintf("Member %q owns the shared GPU slot: spec.activeMember names it", resident)
+	if previous != "" {
+		note = fmt.Sprintf("Member %q replaces %q as the resident named by spec.activeMember", resident, previous)
+	}
+	if isGroup(pool, resident) {
+		note = fmt.Sprintf("Group %q owns the shared GPU slot: spec.activeMember names its member %q", resident, active)
+		if previous != "" {
+			note = fmt.Sprintf("Group %q replaces %q as the resident: spec.activeMember names its member %q",
+				resident, previous, active)
+		}
+	}
+	r.Recorder.Eventf(pool, members[active], corev1.EventTypeNormal,
 		eventReasonForcedSwap, "Reconcile", "%s", note)
 }
 
@@ -387,10 +372,15 @@ func validateMembers(
 	if autoscaled := autoscaledMembers(pool, members); len(autoscaled) > 0 {
 		return autoscaled, "MemberAutoscaling", "ModelPool members must not set spec.autoscaling: %v"
 	}
+	if conflicts := groupNameConflicts(pool); len(conflicts) > 0 {
+		return conflicts, "GroupNameConflict", "ModelPool member groups must not share a name with a member: %v"
+	}
 	return nil, "", ""
 }
 
-// resolveSlotOwner decides which member should own the shared GPU slot. The
+// resolveSlotOwner decides which unit (a member, or a member group; see
+// modelpool_groups.go) should own the shared GPU slot. A scale-up of any
+// member of a group asks for the whole group. The
 // anti-thrash policy (coalesce until the incumbent is idle) lives in the
 // router-proxy, which commits a flip by scaling its chosen member's
 // spec.replicas to 1. This reconciler treats a scaled-up member that is not the
@@ -410,46 +400,48 @@ func validateMembers(
 // out spec.swapBudget for a member that never loads (#2533). routerTarget picks
 // that member first.
 func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService) string {
-	resident := pool.Status.ResidentMember
-	pending := pool.Status.PendingMember
+	resident := residentUnit(pool)
+	pending := pendingUnit(pool)
 
 	// A resident that left spec.members takes its residency with it: the pool
 	// no longer resolves it, so members[resident] would be nil downstream, and
 	// the slot resolves the way a cold pool resolves it (#2309).
-	if _, ok := members[resident]; !ok && resident != "" {
+	if resident != "" && !unitResolves(pool, members, resident) {
 		resident = ""
 	}
 
 	// #2533: spec.activeMember pins the slot. While it names a member the pool
-	// resolves, that member owns the slot and every other member drains, giving
-	// operators a deterministic way to force a model resident for experimentation
-	// or troubleshooting. The pin outranks fresh activations, pending swaps,
-	// spec.default, and declaration order; activations of other members are
-	// reverted on the next pass. An unresolvable name (the member was removed
-	// from spec.members after admission) falls through to the rules below.
+	// resolves, that member's unit owns the slot and every other unit drains,
+	// giving operators a deterministic way to force a model resident for
+	// experimentation or troubleshooting. Pinning one member of a group pins the
+	// whole group, since its members are only ever resident together. The pin
+	// outranks fresh activations, pending swaps, spec.default, and declaration
+	// order; activations of other units are reverted on the next pass. An
+	// unresolvable name (the member was removed from spec.members after
+	// admission) falls through to the rules below.
 	if active := pool.Spec.ActiveMember; active != "" {
 		if _, ok := members[active]; ok {
-			return active
+			return unitOf(pool, active)
 		}
 	}
 
-	// requested = members currently scaled up, in declaration order.
+	// requested = units with a member currently scaled up, in declaration
+	// order.
 	var requested []string
-	for _, m := range pool.Spec.Members {
-		name := m.InferenceServiceRef.Name
-		if isvc, ok := members[name]; ok && replicasOf(isvc) >= 1 {
-			requested = append(requested, name)
+	for _, unit := range slotUnits(pool) {
+		if unitScaledUp(pool, members, unit) {
+			requested = append(requested, unit)
 		}
 	}
-	// newly = scaled-up members other than the current resident: a fresh proxy
+	// newly = scaled-up units other than the current resident: a fresh proxy
 	// activation that wants the slot. The resident counts too once this
 	// reconciler has drained it and something scaled it back up: at replicas 1
 	// it otherwise looks like steady state, and a pending swap away from it
 	// (a reclaim) would strand the request that re-activated it (#1942).
 	var newly []string
-	for _, name := range requested {
-		if name != resident || drainedByPool(members[name]) {
-			newly = append(newly, name)
+	for _, unit := range requested {
+		if unit != resident || unitReactivated(pool, members, unit) {
+			newly = append(newly, unit)
 		}
 	}
 
@@ -458,23 +450,19 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 		// A member the router is holding a request for first, then continue an
 		// in-progress swap, then honor a fresh activation, then spec.default,
 		// then declaration order, else stay cold.
-		if target := routerTarget(pending, requested, members); target != "" {
+		if target := routerTarget(pool, pending, requested, members); target != "" {
 			return target
 		}
-		if pending != "" {
-			if _, ok := members[pending]; ok {
-				return pending
-			}
+		if unitResolves(pool, members, pending) {
+			return pending
 		}
 		if len(requested) == 0 {
-			if def := pool.Spec.Default; def != "" {
-				if _, ok := members[def]; ok {
-					return def
-				}
+			if def := defaultUnit(pool); unitResolves(pool, members, def) {
+				return def
 			}
 			return ""
 		}
-		if def := pool.Spec.Default; def != "" {
+		if def := defaultUnit(pool); def != "" {
 			for _, name := range requested {
 				if name == def {
 					return def
@@ -490,7 +478,7 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 		// request for comes first; otherwise prefer the in-progress pending swap
 		// when it is still among the scaled-up members, else the first newly
 		// activated member.
-		if target := routerTarget(pending, newly, members); target != "" {
+		if target := routerTarget(pool, pending, newly, members); target != "" {
 			return target
 		}
 		if pending != "" {
@@ -504,10 +492,8 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 	}
 	// No fresh activation. Continue an in-progress swap (the pending owner is
 	// held at zero during the incumbent drain), else keep the resident.
-	if pending != "" {
-		if _, ok := members[pending]; ok {
-			return pending
-		}
+	if unitResolves(pool, members, pending) {
+		return pending
 	}
 	return resident
 }
@@ -541,11 +527,11 @@ func routerWrite(isvc *inferencev1alpha1.InferenceService) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// routerTarget returns the candidate the router last scaled up, or "" when the
-// router owns none of their replica counts. A member the pool loaded without a
-// hold keeps the router's write, since the pool had no reason to write its
-// replicas, so a member the router asked for earlier can still read as its
-// request. A pooled ModelRouter runs one router-proxy replica (the deployment
+// routerTarget returns the candidate unit the router last scaled a member of
+// up, or "" when the router owns none of their replica counts. A member the
+// pool loaded without a hold keeps the router's write, since the pool had no
+// reason to write its replicas, so a member the router asked for earlier can
+// still read as its request. A pooled ModelRouter runs one router-proxy replica (the deployment
 // builder pins it), and its Activator drives one swap per pool at a time, so
 // the latest write is the request that router holds now. Writes the API server
 // timed to the same second cannot be ordered; the pending one keeps the slot
@@ -555,11 +541,16 @@ func routerWrite(isvc *inferencev1alpha1.InferenceService) (time.Time, bool) {
 // or the old and new proxy Pod overlapping in a rollout. Then the latest write
 // wins and the other process's request waits out its swapBudget: with no
 // coordination between them, one of the two requests waits either way.
-func routerTarget(pending string, candidates []string, members map[string]*inferencev1alpha1.InferenceService) string {
+func routerTarget(
+	pool *inferencev1alpha1.ModelPool,
+	pending string,
+	candidates []string,
+	members map[string]*inferencev1alpha1.InferenceService,
+) string {
 	best := ""
 	var bestAt time.Time
 	for _, name := range candidates {
-		at, ok := routerWrite(members[name])
+		at, ok := unitRouterWrite(pool, members, name)
 		switch {
 		case !ok:
 		case best == "", at.After(bestAt):
@@ -577,11 +568,8 @@ func routerTarget(pending string, candidates []string, members map[string]*infer
 // already have captured its patch baseline: a baseline taken after this call
 // diffs the clear away.
 func clearDepartedResident(pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService) {
-	if pool.Status.ResidentMember == "" {
-		return
-	}
-	if _, ok := members[pool.Status.ResidentMember]; !ok {
-		pool.Status.ResidentMember = ""
+	if resident := residentUnit(pool); resident != "" && !unitResolves(pool, members, resident) {
+		setResidentUnit(pool, "")
 	}
 }
 
@@ -617,7 +605,7 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 		}
 	}
 
-	def := pool.Spec.Default
+	def := defaultUnit(pool)
 	// Releasing to zero is an explicit opt-in (#1896): reclaim with no default
 	// keeps the resident, as it always has. Admission rejects reclaim-down with a
 	// default; one admitted without the rule reclaims to it rather than
@@ -642,13 +630,12 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 	// spec.default is still a member to reclaim to. Under reclaim-down there is
 	// no default, so any settled resident qualifies. Any other shape means a real
 	// swap is already in motion or there is nothing to reclaim.
-	resident := pool.Status.ResidentMember
+	resident := residentUnit(pool)
 	if owner == "" || owner != resident || (!toZero && resident == def) {
 		pool.Status.ResidentIdleSince = nil
 		return owner, 0
 	}
-	residentISVC, ok := members[resident]
-	if toZero && ok && drainedByPool(residentISVC) && replicasOf(residentISVC) == 0 {
+	if toZero && unitReleased(pool, members, resident) {
 		// The pool already drained the resident to release the slot, but status
 		// still names it: the release pass's status write was lost, or this pass
 		// read a stale member. No one has scaled it back up (that would read
@@ -656,28 +643,39 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 		// it straight back up once it stops reporting Ready.
 		return "", 0
 	}
-	if !ok || !memberReady(residentISVC) {
+	if !unitReady(pool, members, resident) {
 		pool.Status.ResidentIdleSince = nil
 		return owner, 0
 	}
-	if _, ok := members[def]; !ok && !toZero {
+	if !toZero && !unitResolves(pool, members, def) {
 		pool.Status.ResidentIdleSince = nil
 		return owner, 0
 	}
 
-	idle, err := r.memberIdle(ctx, residentISVC)
-	if err != nil {
+	// A group is idle only while every member of it is: one busy member resets
+	// the clock, and one whose probe fails holds it.
+	busy, probeFailed := false, false
+	for _, name := range unitMembers(pool, resident) {
+		idle, err := r.memberIdle(ctx, members[name])
+		switch {
+		case err != nil:
+			log.Info("reclaim idle check failed; holding idle clock", "member", name, "error", err)
+			probeFailed = true
+		case !idle:
+			busy = true
+		}
+	}
+	if busy {
+		// Busy: a request is in flight. Reset the clock and keep polling so the
+		// next busy->idle transition is noticed (no watch fires for it).
+		pool.Status.ResidentIdleSince = nil
+		return owner, modelPoolReclaimPoll
+	}
+	if probeFailed {
 		// Fail closed: an unestablished idle state never reclaims. The clock is
 		// held rather than reset because this returns before the elapsed check,
 		// so a reclaim still only fires on a reconcile whose probe answered
 		// idle, and the drain that follows probes again before unloading.
-		log.Info("reclaim idle check failed; holding idle clock", "member", resident, "error", err)
-		return owner, modelPoolReclaimPoll
-	}
-	if !idle {
-		// Busy: a request is in flight. Reset the clock and keep polling so the
-		// next busy->idle transition is noticed (no watch fires for it).
-		pool.Status.ResidentIdleSince = nil
 		return owner, modelPoolReclaimPoll
 	}
 
@@ -728,8 +726,7 @@ func countRelease(
 	}
 	// members holds the state read at the start of the pass; drainMember
 	// patches a copy.
-	resident, ok := members[unreclaimedOwner]
-	if !ok || (drainedByPool(resident) && replicasOf(resident) == 0) {
+	if !unitResolves(pool, members, unreclaimedOwner) || unitReleased(pool, members, unreclaimedOwner) {
 		return
 	}
 	llmkubemetrics.ModelPoolReclaimsTotal.WithLabelValues(pool.Namespace, pool.Name, unreclaimedOwner, "").Inc()
@@ -783,11 +780,11 @@ func (r *ModelPoolReconciler) poolReader() client.Reader {
 // this write failed (#2240). It patches a copy: pool carries status changes
 // (the reclaim idle clock) that updateStatus diffs against its own baseline.
 func (r *ModelPoolReconciler) recordPendingOwner(ctx context.Context, pool *inferencev1alpha1.ModelPool, owner string) error {
-	if pool.Status.PendingMember == owner {
+	if pendingUnit(pool) == owner {
 		return nil
 	}
 	recorded := pool.DeepCopy()
-	recorded.Status.PendingMember = owner
+	setPendingUnit(recorded, owner)
 	if err := r.Status().Patch(ctx, recorded, client.MergeFrom(pool)); err != nil {
 		return fmt.Errorf("record pending owner %q: %w", owner, err)
 	}
@@ -820,7 +817,7 @@ func drainedByPool(isvc *inferencev1alpha1.InferenceService) bool {
 // request, so the idle time that led to the drain no longer counts; left
 // running, the clock would reclaim the slot again on the same pass (#1942).
 func restartIdleClockOnReactivation(pool *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, owner string) {
-	if res := pool.Status.ResidentMember; owner != "" && owner == res && drainedByPool(members[res]) {
+	if res := residentUnit(pool); owner != "" && owner == res && unitDrained(pool, members, res) {
 		pool.Status.ResidentIdleSince = nil
 	}
 }
@@ -839,10 +836,7 @@ func (r *ModelPoolReconciler) drainMember(ctx context.Context, isvc *inferencev1
 	return r.Patch(ctx, patched, client.MergeFrom(isvc), client.FieldOwner(inferencev1alpha1.ModelPoolFieldManager))
 }
 
-// scaleOwner sets the slot owner's replicas. Scaling it up also clears its
-// drained mark, in the same patch, so the activation it answers is not read
-// as a fresh one again. Holding it at zero during a swap leaves the mark: the
-// hold is not a drain.
+// scaleOwner sets the replicas of every member of the slot owner unit.
 func (r *ModelPoolReconciler) scaleOwner(
 	ctx context.Context,
 	base *inferencev1alpha1.ModelPool,
@@ -850,7 +844,29 @@ func (r *ModelPoolReconciler) scaleOwner(
 	owner string,
 	desired int32,
 ) error {
-	isvc := members[owner]
+	for _, name := range unitMembers(base, owner) {
+		isvc, ok := members[name]
+		if !ok {
+			continue
+		}
+		if err := r.scaleOwnerMember(ctx, base, isvc, owner, desired); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scaleOwnerMember sets one owner member's replicas. Scaling it up also clears
+// its drained mark, in the same patch, so the activation it answers is not
+// read as a fresh one again. Holding it at zero during a swap leaves the mark:
+// the hold is not a drain.
+func (r *ModelPoolReconciler) scaleOwnerMember(
+	ctx context.Context,
+	base *inferencev1alpha1.ModelPool,
+	isvc *inferencev1alpha1.InferenceService,
+	owner string,
+	desired int32,
+) error {
 	if desired == 0 {
 		return r.ensureReplicas(ctx, isvc, 0)
 	}
@@ -875,14 +891,14 @@ func (r *ModelPoolReconciler) scaleOwner(
 func (r *ModelPoolReconciler) persistReactivation(
 	ctx context.Context, base *inferencev1alpha1.ModelPool, isvc *inferencev1alpha1.InferenceService, owner string,
 ) error {
-	if owner != base.Status.ResidentMember || !drainedByPool(isvc) {
+	if owner != residentUnit(base) || !drainedByPool(isvc) {
 		return nil
 	}
-	if base.Status.PendingMember == "" && base.Status.ResidentIdleSince == nil {
+	if pendingUnit(base) == "" && base.Status.ResidentIdleSince == nil {
 		return nil
 	}
 	recorded := base.DeepCopy()
-	recorded.Status.PendingMember = ""
+	setPendingUnit(recorded, "")
 	recorded.Status.ResidentIdleSince = nil
 	if err := r.Status().Patch(ctx, recorded, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("record re-activation of %q: %w", owner, err)
@@ -1028,29 +1044,29 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		ms := inferencev1alpha1.ModelPoolMemberStatus{Name: name}
 		if isvc, ok := members[name]; ok {
 			ms.Phase = isvc.Status.Phase
-			ms.Resident = name == owner && !ownerHeld && memberReady(isvc)
+			ms.Resident = owner != "" && unitOf(pool, name) == owner && !ownerHeld && memberReady(isvc)
 		}
 		memberStatuses = append(memberStatuses, ms)
 	}
 	pool.Status.Members = memberStatuses
 
-	ownerReady := owner != "" && !ownerHeld && memberReady(members[owner])
+	ownerReady := !ownerHeld && unitReady(pool, members, owner)
 	switch {
 	case ownerReady:
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseReady
-		pool.Status.ResidentMember = owner
-		pool.Status.PendingMember = ""
+		setResidentUnit(pool, owner)
+		setPendingUnit(pool, "")
 	case owner != "":
 		if swapping {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhaseSwapping
 		} else {
 			pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
 		}
-		pool.Status.PendingMember = owner
+		setPendingUnit(pool, owner)
 	default:
 		pool.Status.Phase = inferencev1alpha1.ModelPoolPhasePending
-		pool.Status.ResidentMember = ""
-		pool.Status.PendingMember = ""
+		setResidentUnit(pool, "")
+		setPendingUnit(pool, "")
 	}
 
 	slotStatus := metav1.ConditionFalse
@@ -1060,6 +1076,9 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		slotStatus = metav1.ConditionTrue
 		slotReason = "Resident"
 		slotMsg = fmt.Sprintf("Member %q owns the shared GPU slot", owner)
+		if isGroup(pool, owner) {
+			slotMsg = fmt.Sprintf("Group %q owns the shared GPU slot", owner)
+		}
 	}
 	apimeta.SetStatusCondition(&pool.Status.Conditions, metav1.Condition{
 		Type:               inferencev1alpha1.ConditionModelPoolSlotAllocated,
@@ -1173,14 +1192,21 @@ func (r *ModelPoolReconciler) holdOwnerUntilOthersClear(
 	members map[string]*inferencev1alpha1.InferenceService,
 ) error {
 	owner := resolveSlotOwner(pool, members)
-	isvc, ok := members[owner]
-	if !ok || isvc.Spec.Autoscaling != nil {
+	if !unitResolves(pool, members, owner) {
 		return nil
 	}
+	for _, name := range unitMembers(pool, owner) {
+		if isvc, ok := members[name]; ok && isvc.Spec.Autoscaling != nil {
+			return nil
+		}
+	}
 
+	// Skip exactly the owner's members. This path also runs for a pool whose
+	// group is named like a member, where unitOf cannot tell the two apart.
+	ownerMembers := unitMembers(pool, owner)
 	desired := int32(1)
 	for _, name := range memberNames(pool) {
-		if name == owner {
+		if slices.Contains(ownerMembers, name) {
 			continue
 		}
 		member, ok := members[name]
@@ -1210,7 +1236,7 @@ func (r *ModelPoolReconciler) holdOwnerUntilOthersClear(
 	}
 
 	if desired == 1 {
-		ownClear, err := r.drainedPodsGone(ctx, isvc)
+		ownClear, err := r.unitDrainedPodsGone(ctx, pool, members, owner)
 		if err != nil {
 			return err
 		}
@@ -1219,7 +1245,7 @@ func (r *ModelPoolReconciler) holdOwnerUntilOthersClear(
 		}
 	}
 
-	if desired == 0 && replicasOf(isvc) > 0 {
+	if desired == 0 && unitScaledUp(pool, members, owner) {
 		if err := r.recordPendingOwner(ctx, pool, owner); err != nil {
 			return err
 		}
@@ -1239,25 +1265,106 @@ func (r *ModelPoolReconciler) settleOwner(
 	owner string,
 	othersClear bool,
 ) (bool, error) {
-	ownClear, err := r.drainedPodsGone(ctx, members[owner])
+	ownClear, err := r.unitDrainedPodsGone(ctx, pool, members, owner)
 	if err != nil {
 		return false, err
 	}
 	// The co-residence gate exists for an owner that is starting: it waits for
 	// the incumbent's Pods to clear before scaling up. An owner already serving
 	// as the recorded resident is not starting, so it keeps the slot even while
-	// another member's Pods are still present (#2533).
-	runningOwner := pool.Status.ResidentMember == owner &&
-		memberReady(members[owner]) && !drainedByPool(members[owner])
+	// another member's Pods are still present (#2533). The owner is a unit, so
+	// a resident group counts once all of it serves and none of it is drained.
+	runningOwner := residentUnit(pool) == owner &&
+		unitReady(pool, members, owner) && !unitDrained(pool, members, owner)
 	if (othersClear || runningOwner) && ownClear {
 		return false, r.scaleOwner(ctx, statusBefore, members, owner, 1)
 	}
-	if replicasOf(members[owner]) >= 1 {
+	if unitScaledUp(pool, members, owner) {
 		if err := r.recordPendingOwner(ctx, pool, owner); err != nil {
 			return false, err
 		}
 	}
 	return true, r.scaleOwner(ctx, statusBefore, members, owner, 0)
+}
+
+// drainUnit drains every member of a unit that does not own the slot, and
+// returns the reason it deferred instead ("" when it did not) and whether any
+// of the unit's Pods are still present. One Pod list per member answers both:
+// a Terminating Pod counts as present (its allocation is not released yet)
+// and is not serving for the idle verdict.
+//
+// A unit is drained all at once or not at all. When any member of a group is
+// busy or its idleness cannot be established, none of the group is drained:
+// unloading the idle members would break the group for its clients while the
+// busy one still holds the GPU, and the swap would wait all the same.
+func (r *ModelPoolReconciler) drainUnit(
+	ctx context.Context,
+	pool *inferencev1alpha1.ModelPool,
+	members map[string]*inferencev1alpha1.InferenceService,
+	unit string,
+) (string, bool, error) {
+	log := logf.FromContext(ctx)
+	deferReason := ""
+	podsLeft := false
+	var targets []*inferencev1alpha1.InferenceService
+	for _, name := range unitMembers(pool, unit) {
+		isvc, ok := members[name]
+		if !ok {
+			continue
+		}
+		pods, err := r.memberPods(ctx, isvc)
+		if err != nil {
+			return "", false, err
+		}
+		if len(pods) > 0 {
+			// Scaled to zero but its Pods (and the GPU/unified-memory
+			// allocation) are not yet released; the owner must wait so the two
+			// never co-reside.
+			podsLeft = true
+		}
+		if memberReady(isvc) {
+			switch r.memberIdleVerdict(ctx, isvc, pods) {
+			case idleVerdictIdle:
+			case idleVerdictBusy:
+				// Busy: let the in-flight request finish; do not unload.
+				deferReason = inferencev1alpha1.ReasonPodsBusy
+			default:
+				// Fail closed: keep the incumbent resident.
+				log.Info("member idleness unestablished; deferring swap", "member", name)
+				deferReason = inferencev1alpha1.ReasonIdleCheckFailed
+			}
+		}
+		targets = append(targets, isvc)
+	}
+	if deferReason != "" {
+		return deferReason, true, nil
+	}
+	for _, isvc := range targets {
+		if err := r.drainMember(ctx, isvc); err != nil {
+			return "", false, err
+		}
+	}
+	return "", podsLeft, nil
+}
+
+// unitDrainedPodsGone is drainedPodsGone for every member of unit.
+func (r *ModelPoolReconciler) unitDrainedPodsGone(
+	ctx context.Context,
+	pool *inferencev1alpha1.ModelPool,
+	members map[string]*inferencev1alpha1.InferenceService,
+	unit string,
+) (bool, error) {
+	for _, name := range unitMembers(pool, unit) {
+		isvc, ok := members[name]
+		if !ok {
+			continue
+		}
+		gone, err := r.drainedPodsGone(ctx, isvc)
+		if err != nil || !gone {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // drainedPodsGone reports whether a member the pool drained has no Pod left
@@ -1287,7 +1394,7 @@ func (r *ModelPoolReconciler) observeResidency(pool *inferencev1alpha1.ModelPool
 	for _, m := range pool.Spec.Members {
 		name := m.InferenceServiceRef.Name
 		val := 0.0
-		if name == owner && pool.Status.Phase == inferencev1alpha1.ModelPoolPhaseReady {
+		if owner != "" && unitOf(pool, name) == owner && pool.Status.Phase == inferencev1alpha1.ModelPoolPhaseReady {
 			val = 1.0
 		}
 		llmkubemetrics.ModelPoolResident.WithLabelValues(pool.Namespace, pool.Name, name).Set(val)

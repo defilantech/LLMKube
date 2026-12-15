@@ -111,6 +111,10 @@ type poolRuntime struct {
 	pool      string
 	members   []string
 
+	// groups is the pool's member groups (BackendPool.Groups), refreshed from
+	// the config on every Acquire.
+	groups map[string][]string
+
 	// resident is the unit (see unitOf) the activator believes owns the slot,
 	// or "" when the pool is cold. residentCheckedAt is when reconcileResident
 	// last verified that belief against whether the unit's members are
@@ -198,18 +202,29 @@ func (a *Activator) runtime(p *BackendPool) *poolRuntime {
 	return pr
 }
 
-// unitOf returns the slot unit member belongs to: the members that are made
-// resident together and swapped out together. Swap state (resident,
-// swapTarget, swapErr, waitingSince) is kept per unit; request counts
-// (inflight, waiting) stay per member. Every member is its own unit until
-// ModelPool member groups (#2661) map several members to one.
+// unitOf returns the slot unit member belongs to: its ModelPool member group
+// (#2661), whose members are made resident together and swapped out together,
+// or the member itself. Swap state (resident, swapTarget, swapErr,
+// waitingSince) is kept per unit; request counts (inflight, waiting) stay per
+// member. The controller rejects a group named like a member, so one string
+// names a unit.
 func (pr *poolRuntime) unitOf(member string) string {
+	for group, names := range pr.groups {
+		for _, n := range names {
+			if n == member {
+				return group
+			}
+		}
+	}
 	return member
 }
 
 // unitMembers returns the members of unit: the ones a swap to it activates and
 // waits on, and the ones a swap away from it waits to go idle.
 func (pr *poolRuntime) unitMembers(unit string) []string {
+	if names, ok := pr.groups[unit]; ok && len(names) > 0 {
+		return names
+	}
 	return []string{unit}
 }
 
@@ -269,6 +284,7 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 
 	a.mu.Lock()
 	pr := a.runtime(p)
+	pr.groups = p.Groups
 	unit := pr.unitOf(member)
 	if err := a.reconcileResident(ctx, pr, p); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep

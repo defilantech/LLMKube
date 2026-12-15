@@ -135,20 +135,20 @@ func observeExternalScale(
 // externallyScaledMember returns the first member, in declaration order, that
 // asks for the slot and whose spec.replicas is owned by a field manager outside
 // LLMKube. "Asks for the slot" is resolveSlotOwner's fresh activation: scaled
-// up and not the resident, or the resident scaled back up after the pool
-// drained it. A cold pool is skipped: members created at replicas 1 before any
+// up and not in the resident unit, or a resident member scaled back up after
+// the pool drained it. A cold pool is skipped: members created at replicas 1 before any
 // member became resident are how a pool is set up, not a tool fighting it.
 func externallyScaledMember(
 	pool *inferencev1alpha1.ModelPool,
 	members map[string]*inferencev1alpha1.InferenceService,
 ) (*inferencev1alpha1.ModelPoolExternalScale, *inferencev1alpha1.InferenceService) {
-	resident := pool.Status.ResidentMember
+	resident := residentUnit(pool)
 	if resident == "" {
 		return nil, nil
 	}
 	for _, name := range memberNames(pool) {
 		isvc, ok := members[name]
-		if !ok || replicasOf(isvc) < 1 || (name == resident && !drainedByPool(isvc)) {
+		if !ok || replicasOf(isvc) < 1 || (unitOf(pool, name) == resident && !drainedByPool(isvc)) {
 			continue
 		}
 		if manager := externalReplicasManager(isvc); manager != "" {

@@ -126,8 +126,9 @@ MIG partition is enforced by the hardware.
 `exclusive`, `partitioned` and `shared` all divide a device between workloads
 that run *at the same time*. A ModelPool solves the opposite problem: several
 models that each want the whole slot, but are not needed simultaneously. At most
-one member is resident; the rest are held at `Stopped` with `replicas: 0`, and
-the slot changes hands on demand.
+one member, or one [group](#members-that-load-together-groups) of members, is
+resident; the rest are held at `Stopped` with `replicas: 0`, and the slot changes
+hands on demand.
 
 ```yaml
 apiVersion: inference.llmkube.dev/v1alpha1
@@ -173,8 +174,8 @@ These conditions report the pool's health:
 
 | Condition | Meaning |
 | --- | --- |
-| `MembersValid` | every `inferenceServiceRef` resolves and no member sets `spec.autoscaling`. `False` / `MissingMembers` lists the names that do not exist, `False` / `MemberAutoscaling` the autoscaled members, and the pool sits `Degraded`. While invalid the pool drains nothing and holds an activated member at zero while any other member is autoscaled or still has Pods |
-| `SlotAllocated` | `True` / `Resident` names the owner. `False` / `Swapping` means no member is resident yet |
+| `MembersValid` | every `inferenceServiceRef` resolves, no member sets `spec.autoscaling`, and no member group is named like a member. `False` / `MissingMembers` lists the names that do not exist, `False` / `MemberAutoscaling` the autoscaled members, `False` / `GroupNameConflict` the clashing group names, and the pool sits `Degraded`. While invalid the pool drains nothing and holds an activated member at zero while any other member is autoscaled or still has Pods |
+| `SlotAllocated` | `True` / `Resident` names the owner, a member or a group. `False` / `Swapping` means no member is resident yet |
 | `SwapDeferred` | a swap is being held off rather than performed |
 | `MetalSupported` | whether the members are Kubernetes GPU-gated or Apple-metal backed |
 | `ExternallyScaled` | set only once something other than LLMKube scales up a held member. `True` / `ExternalFieldManager` names the member and the tool; see [GitOps](#gitops-leave-replicas-to-the-pool) |
@@ -558,6 +559,63 @@ resident is actually drained: a release the drain defers because the resident
 turned busy is not counted until a later pass carries it out. The price of a
 release is a cold load on the next request, so the router holds that request for
 up to `swapBudget` while the member starts.
+
+### Members that load together: groups
+
+Some models are small, fit on the device together, and are only useful
+together, for example speech-to-text and text-to-speech for a voice assistant.
+Give them the same `group` and they own the slot as one: the group is loaded as
+a whole, stays resident as a whole, and gives the slot to another member as a
+whole.
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+spec:
+  swapPolicy: reclaim
+  default: speech            # a group can be the default
+  members:
+    - inferenceServiceRef: { name: d3-flash }
+    - inferenceServiceRef: { name: speech-to-text }
+      group: speech
+    - inferenceServiceRef: { name: text-to-speech }
+      group: speech
+```
+
+- **Activation.** A request for any member of a group, from the router or any
+  other scale-up, asks for the whole group: the pool scales every member of it
+  to one replica. The router serves a request for one member of a resident group
+  without a swap.
+- **Residency.** The group is resident, and the pool `Ready`, once every member
+  of it is `Ready`. `status.residentGroup` (and `pendingGroup` while it loads)
+  names it, `status.residentMember` stays empty, and `status.members[].resident`
+  marks the members that are serving. `kubectl get modelpool` shows it in the
+  `GROUP` column.
+- **Swapping away.** A swap away from a group waits until every member of it is
+  idle, and then unloads all of them. While any member is busy, or its idleness
+  cannot be established, none is unloaded and `SwapDeferred` is `True`: the pool
+  never leaves half a group loaded.
+- **Reclaim.** Under `reclaim` and `reclaim-down` the idle clock runs only while
+  every member of the resident group is idle.
+- **Forcing.** `spec.activeMember` (and `llmkube pool swap`) names a member,
+  and pinning a member of a group pins the whole group: every member of it is
+  loaded and kept resident, and the `ForcedSwap` event names the group.
+- **Metrics.** A swap to or from a group is counted under the group's name: in
+  the `from` and `to` labels, and in the `member` label of
+  `llmkube_modelpool_swap_failures_total` and
+  `llmkube_modelpool_hold_duration_seconds`.
+
+The pool decides when the members of a group run; it does not make them fit
+together. They run at the same time, so their GPU requests must allow that:
+`gpuSharing` mode `shared` or `partitioned`, one DRA `ResourceClaim` shared by
+their Models (`spec.hardware.gpu.resourceClaims`), or enough devices on the
+node. With `exclusive` and one GPU each on a one-GPU node, the second member
+stays `Pending` and the pool waits in `Swapping` until the router's
+`swapBudget` runs out.
+
+A group name must not equal a member's name: `spec.default` and the status
+fields name an owner by one string. A pool with such a group is `Degraded` with
+`MembersValid=False` / `GroupNameConflict`.
 
 ### Serving on the warm member instead of waiting: `poolActivation: IfIdle`
 
