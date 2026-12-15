@@ -45,6 +45,15 @@ spec:
     ports:
     - protocol: TCP
       port: 9090
+  # InferenceService serving pods across watched namespaces: the controller
+  # polls /slots or /metrics for ModelPool idle checks and drain-before-rollout,
+  # and posts /load_lora_adapter and /unload_lora_adapter for LoRAAdapter.
+  - to:
+    - namespaceSelector: {}
+      podSelector:
+        matchExpressions:
+        - key: inference.llmkube.dev/service
+          operator: Exists
   {{- with .Values.networkPolicies.additionalEgressCIDRs }}
   - to:
     {{- range . }}

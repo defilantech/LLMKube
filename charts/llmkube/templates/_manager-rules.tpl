@@ -235,6 +235,18 @@ every namespace, in a Role per watched namespace otherwise.
   - update
   - watch
 - apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - inference.llmkube.dev
   resources:
   - gpuquotas

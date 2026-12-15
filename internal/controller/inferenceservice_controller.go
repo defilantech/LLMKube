@@ -29,6 +29,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -168,6 +169,10 @@ type InferenceServiceReconciler struct {
 	// outside the supported skew window of it gets an AgentVersionSkew
 	// Warning Event (#2408). "dev" or empty checks nothing.
 	ControllerVersion string
+
+	// NetworkIsolation configures controller-managed NetworkPolicies for
+	// InferenceServices (#2694). Immutable after startup.
+	NetworkIsolation NetworkIsolationConfig
 }
 
 func sanitizeDNSName(name string) string {
@@ -228,6 +233,7 @@ func initContainerSecurityContext(isvc *inferencev1alpha1.InferenceService) *cor
 // +kubebuilder:rbac:groups=core,resources=persistentvolumes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch
@@ -280,17 +286,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return *result, err
 	}
 
-	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r): a local model source
-	// outside the operator-configured roots must never produce a
-	// HostPathVolumeSource in a generated pod. Block the InferenceService
-	// before any Deployment is built. This guards independently of the Model
-	// controller's own gate because a Model may carry a sticky Ready status
-	// from before the allowlist was introduced (or tightened).
-	if valErr := validateLocalSourceAllowed(model.Spec.Source, r.AllowedHostPathRoots); valErr != nil {
-		log.Error(valErr, "rejected local model source by host-path allowlist", "model", model.Name, "source", model.Spec.Source)
-		blockResult, updateErr := r.updateStatusWithSchedulingInfo(ctx, inferenceService, PhaseFailed, modelReady, 0, inferenceService.Status.Replicas, 0, "",
-			valErr.Error(), nil)
-		return blockResult, updateErr
+	if blocked, blockResult, blockErr := r.checkPreWorkloadGates(ctx, inferenceService, model, cache, modelReady); blocked {
+		return blockResult, blockErr
 	}
 
 	desiredReplicas := int32(1)
@@ -352,11 +349,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	// A name-taken refusal is soft on purpose: the HPA is optional, the
-	// AutoscalingReady condition is persisted by the status write below, and
-	// the refusal's requeue is merged into the final result at the end. A
-	// real error still aborts the reconcile.
-	hpaRequeue, err := r.reconcileHPA(ctx, inferenceService, inferenceService.Name, isMetal)
+	auxRequeue, err := r.reconcileAuxiliaryResources(ctx, inferenceService, isMetal)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -410,7 +403,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return finalResult, err
 	}
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, lifetimeRequeue)
-	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, hpaRequeue)
+	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, auxRequeue)
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, runtimeCache.requeueAfter)
 	// A Ready multiNode group with a failure count comes back once it has
 	// stayed Ready long enough for the count to be forgotten (#1856).
@@ -434,6 +427,55 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return finalResult, nil
+}
+
+// checkPreWorkloadGates enforces fail-fast safety gates before any Deployment
+// or Pod is created: the host-path allowlist (GHSA-jw3m-8q7m-f35r) and the
+// Strict network isolation prefetch check (#2694).
+func (r *InferenceServiceReconciler) checkPreWorkloadGates(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model,
+	cache effectiveModelCache,
+	modelReady bool,
+) (bool, ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if valErr := validateLocalSourceAllowed(model.Spec.Source, r.AllowedHostPathRoots); valErr != nil {
+		log.Error(valErr, "rejected local model source by host-path allowlist", "model", model.Name, "source", model.Spec.Source)
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "",
+			valErr.Error(), nil)
+		return true, res, err
+	}
+	if msg := r.strictPrefetchRequiredMessage(isvc, model, cache, isMetalModel(model)); msg != "" {
+		log.Info("holding InferenceService in Strict mode until weights are prefetched or pre-staged", "model", model.Name)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, EventNetworkIsolationPrefetchRequired, "Reconcile", "%s", msg)
+		}
+		setNetworkIsolatedCondition(isvc, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationPrefetchRequired, msg)
+		llmkubemetrics.PublishInferenceServiceNetworkIsolated(isvc.Name, isvc.Namespace, metricModePrefetchRequired, false)
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "", msg, nil)
+		return true, res, err
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// reconcileAuxiliaryResources reconciles optional sibling objects (HPA and
+// isolation NetworkPolicy) whose name-taken refusals are soft and returned as
+// requeue intervals merged into the final result.
+func (r *InferenceServiceReconciler) reconcileAuxiliaryResources(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	isMetal bool,
+) (time.Duration, error) {
+	hpaRequeue, err := r.reconcileHPA(ctx, isvc, isvc.Name, isMetal)
+	if err != nil {
+		return 0, err
+	}
+	netIsoRequeue, err := r.reconcileNetworkIsolation(ctx, isvc, isMetal)
+	if err != nil {
+		return 0, err
+	}
+	return earliestPositive(hpaRequeue, netIsoRequeue), nil
 }
 
 // earliestPositive merges the requeue timers Reconcile collects without
@@ -2139,6 +2181,7 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.Service{}).
 		Owns(&autoscalingv2.HorizontalPodAutoscaler{}).
+		Owns(&networkingv1.NetworkPolicy{}).
 		Watches(
 			&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.findInferenceServiceForPod),

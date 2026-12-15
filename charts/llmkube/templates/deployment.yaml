@@ -15,6 +15,9 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
+        {{- if include "llmkube.networkIsolation.hasConfig" . }}
+        checksum/network-isolation-config: {{ include "llmkube.networkIsolation.configJSON" . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -214,6 +217,9 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         - --webhook-port={{ .Values.webhook.port }}
         {{- end }}
+        {{- if include "llmkube.networkIsolation.hasConfig" . }}
+        - --network-isolation-config=/etc/llmkube/network-isolation/config.json
+        {{- end }}
         ports:
         - name: health
           containerPort: 8081
@@ -255,6 +261,11 @@ spec:
           mountPath: /tmp/k8s-webhook-server/serving-certs
           readOnly: true
         {{- end }}
+        {{- if include "llmkube.networkIsolation.hasConfig" . }}
+        - name: network-isolation-config
+          mountPath: /etc/llmkube/network-isolation
+          readOnly: true
+        {{- end }}
       volumes:
       - name: tmp
         emptyDir: {}
@@ -274,6 +285,11 @@ spec:
       - name: webhook-certs
         secret:
           secretName: {{ include "llmkube.webhook.secretName" . }}
+      {{- end }}
+      {{- if include "llmkube.networkIsolation.hasConfig" . }}
+      - name: network-isolation-config
+        configMap:
+          name: {{ include "llmkube.fullname" . }}-network-isolation
       {{- end }}
       {{- with .Values.controllerManager.nodeSelector }}
       nodeSelector:

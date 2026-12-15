@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -1273,6 +1274,28 @@ type InferenceServiceSpec struct {
 	// SecurityContext defines container-level security attributes for the inference container.
 	// +optional
 	SecurityContext *corev1.SecurityContext `json:"securityContext,omitempty"`
+
+	// AutomountServiceAccountToken controls whether the Kubernetes API
+	// service account token is mounted into rendered inference pods. When
+	// unset, it defaults to false whenever network isolation is active
+	// (IngressOnly or Strict) so a sandboxed serving process cannot reach the
+	// Kubernetes API with the namespace's default ServiceAccount, and leaves
+	// the PodSpec field unset when isolation is Disabled so operator upgrades
+	// do not unexpectedly roll existing GPU pods. Set explicitly to false to
+	// disable token mounting independently of network isolation, or true for
+	// custom runtime images that require in-cluster Kubernetes API access.
+	// +optional
+	AutomountServiceAccountToken *bool `json:"automountServiceAccountToken,omitempty"`
+
+	// NetworkIsolation controls the controller-managed NetworkPolicy for this
+	// InferenceService (and its Metal relay pod when in relay mode). When
+	// omitted, the operator's fleet default (--network-isolation-default-mode,
+	// default Disabled) applies. A cluster operator can also set a minimum
+	// mode floor (--network-isolation-min-mode) or disallow per-service peer
+	// overrides (--network-isolation-allow-service-overrides=false) so tenant
+	// specs cannot weaken cluster-wide sandboxing.
+	// +optional
+	NetworkIsolation *NetworkIsolationSpec `json:"networkIsolation,omitempty"`
 
 	// Disruption controls how the operator manages node-disruption annotations
 	// on inference pods during the vulnerable startup window (model download +
@@ -2716,6 +2739,69 @@ type SGLangSpeculativeConfig struct {
 	// +kubebuilder:validation:Maximum=1.0
 	// +optional
 	AcceptThresholdAcc *float64 `json:"acceptThresholdAcc,omitempty"`
+}
+
+// NetworkIsolationMode selects the NetworkPolicy posture reconciled for an
+// InferenceService.
+// +kubebuilder:validation:Enum=Strict;IngressOnly;Disabled
+type NetworkIsolationMode string
+
+const (
+	// NetworkIsolationStrict reconciles a default-deny Ingress and Egress
+	// NetworkPolicy. Ingress is permitted only from configured gateways, the
+	// controller-manager, same-namespace ModelRouter router-proxy pods,
+	// metrics scrapers, and (when allowed) spec.networkIsolation.additionalIngress.
+	// Egress is permitted only to cluster DNS (UDP/TCP 53 and 5353), plus
+	// spec.networkIsolation.additionalEgress when allowed (and, for Metal
+	// relay pods, the Metal agent's EndpointSlice IP and port).
+	NetworkIsolationStrict NetworkIsolationMode = "Strict"
+
+	// NetworkIsolationIngressOnly reconciles a default-deny Ingress
+	// NetworkPolicy using the same allowlist as Strict while leaving Egress
+	// unrestricted. Intended as a migration step for services whose pods still
+	// download model weights directly instead of using Model prefetch.
+	NetworkIsolationIngressOnly NetworkIsolationMode = "IngressOnly"
+
+	// NetworkIsolationDisabled removes any controller-owned isolation
+	// NetworkPolicy for this InferenceService unless prevented by the
+	// operator's minimum-mode floor.
+	NetworkIsolationDisabled NetworkIsolationMode = "Disabled"
+
+	// ConditionNetworkIsolated is reported on InferenceService.status.conditions
+	// to surface whether strict network isolation is reconciled for this
+	// service.
+	ConditionNetworkIsolated = "NetworkIsolated"
+
+	// Reasons for ConditionNetworkIsolated.
+	ReasonNetworkIsolationEnforced         = "Enforced"
+	ReasonNetworkIsolationIngressOnly      = "IngressOnly"
+	ReasonNetworkIsolationDisabled         = "Disabled"
+	ReasonNetworkIsolationHostNetwork      = "HostNetworkUnsupported"
+	ReasonNetworkIsolationMetalLegacy      = "MetalLegacyUnsupported"
+	ReasonNetworkIsolationNameTaken        = "PolicyNameTaken"
+	ReasonNetworkIsolationPrefetchRequired = "PrefetchRequired"
+)
+
+// NetworkIsolationSpec configures per-InferenceService NetworkPolicy isolation.
+type NetworkIsolationSpec struct {
+	// Mode overrides the operator's default network isolation mode, subject to
+	// the operator's minimum-mode floor.
+	// +optional
+	Mode NetworkIsolationMode `json:"mode,omitempty"`
+
+	// AdditionalIngress appends extra allowed ingress peers on the serving
+	// port. Ignored when the operator disables per-service overrides
+	// (--network-isolation-allow-service-overrides=false) or when the resolved
+	// mode is Disabled.
+	// +optional
+	AdditionalIngress []networkingv1.NetworkPolicyPeer `json:"additionalIngress,omitempty"`
+
+	// AdditionalEgress appends extra egress rules in Strict mode (for example
+	// telemetry collectors or internal tool endpoints). Ignored when the
+	// operator disables per-service overrides or when the resolved mode is not
+	// Strict.
+	// +optional
+	AdditionalEgress []networkingv1.NetworkPolicyEgressRule `json:"additionalEgress,omitempty"`
 }
 
 func init() {

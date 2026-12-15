@@ -28,3 +28,14 @@ tests:
             ports:
               - protocol: TCP
                 port: 9090
+      # The controller also polls /slots or /metrics on inference pods for
+      # ModelPool idle checks / drain-before-rollout and posts LoRA updates.
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector: {}
+                podSelector:
+                  matchExpressions:
+                    - key: inference.llmkube.dev/service
+                      operator: Exists

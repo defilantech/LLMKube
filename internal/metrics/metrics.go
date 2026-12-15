@@ -126,6 +126,14 @@ var (
 		[]string{"inferenceservice", labelNamespace, "generation", "runtime", "image"},
 	)
 
+	InferenceServiceNetworkIsolated = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "llmkube_inferenceservice_network_isolated",
+			Help: "Whether strict network isolation is reconciled for an InferenceService (1 when Strict NetworkPolicy is enforced, 0 otherwise). Use the mode label (strict, ingress_only, disabled, unsupported, conflict) for posture breakdown.",
+		},
+		[]string{"inferenceservice", labelNamespace, "mode"},
+	)
+
 	GPUQueueDepth = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "llmkube_gpu_queue_depth",
@@ -709,6 +717,7 @@ var ControllerCollectors = []prometheus.Collector{
 	InferenceServiceContextLength,
 	InferenceServiceGPUsPerReplica,
 	InferenceServiceConfigInfo,
+	InferenceServiceNetworkIsolated,
 	GPUQueueDepth,
 	ReconcileTotal,
 	ReconcileDuration,
@@ -840,6 +849,18 @@ func PublishInferenceServiceConfig(name, namespace string, gpusPerReplica int32,
 	InferenceServiceConfigInfo.WithLabelValues(name, namespace, strconv.FormatInt(generation, 10), runtime, image).Set(1)
 }
 
+// PublishInferenceServiceNetworkIsolated sets the network isolation gauge so
+// mode is the only active series for one InferenceService (1 when isolated,
+// 0 otherwise).
+func PublishInferenceServiceNetworkIsolated(name, namespace, mode string, isolated bool) {
+	InferenceServiceNetworkIsolated.DeletePartialMatch(inferenceServiceLabels(name, namespace))
+	v := 0.0
+	if isolated {
+		v = 1.0
+	}
+	InferenceServiceNetworkIsolated.WithLabelValues(name, namespace, mode).Set(v)
+}
+
 // PublishGPUQueueDepth makes depths the whole of llmkube_gpu_queue_depth: a
 // namespace absent from the map stops being reported.
 func PublishGPUQueueDepth(depths map[string]int32) {
@@ -861,6 +882,7 @@ func DeleteInferenceServiceSeries(name, namespace string) {
 	InferenceServiceContextLength.DeletePartialMatch(labels)
 	InferenceServiceGPUsPerReplica.DeletePartialMatch(labels)
 	InferenceServiceConfigInfo.DeletePartialMatch(labels)
+	InferenceServiceNetworkIsolated.DeletePartialMatch(labels)
 }
 
 const nsLabel = "namespace"

@@ -15,7 +15,9 @@ spec:
     cpu: 50m
     memory: 64Mi
 ---
-# Two members for the ModelPool in 30-modelpool.yaml.
+# Two members for the ModelPool in 30-modelpool.yaml. rbac-pool-a uses the
+# pre-staged pvc:// model and enables Strict networkIsolation so e2e-rbac
+# exercises networking.k8s.io/networkpolicies CRUD under the generated ClusterRole.
 apiVersion: inference.llmkube.dev/v1alpha1
 kind: InferenceService
 metadata:
@@ -24,6 +26,8 @@ spec:
   modelRef: rbac-pvc
   replicas: 1
   image: registry.k8s.io/pause:3.10
+  networkIsolation:
+    mode: Strict
   resources:
     gpu: 0
     cpu: 50m
