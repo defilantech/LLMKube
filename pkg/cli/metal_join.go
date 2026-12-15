@@ -883,9 +883,13 @@ func readMetalAgentPlist(path string) (exists, joined bool, err error) {
 
 func isJoinPlist(raw []byte) bool { return bytes.Contains(raw, []byte(metalJoinPlistMarker)) }
 
-// checkMetalAgentPlist refuses, before join changes anything, to replace a
-// LaunchAgent join did not write, unless force.
+// checkMetalAgentPlist refuses, before join changes anything, to write through
+// a broken or unwritable symlink or to replace a LaunchAgent join did not
+// write, unless force.
 func checkMetalAgentPlist(paths metalAgentPaths, force bool) error {
+	if err := checkServiceWriteTarget(paths.Plist); err != nil {
+		return err
+	}
 	exists, joined, err := readMetalAgentPlist(paths.Plist)
 	if err != nil || !exists || joined || force {
 		return err
@@ -920,8 +924,12 @@ func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPath
 	if err != nil {
 		return time.Time{}, err
 	}
-	if err := writeFileAtomic(paths.Plist, plist, 0o644); err != nil {
-		return time.Time{}, fmt.Errorf("write %s: %w", paths.Plist, err)
+	writeTarget, viaSymlink, err := resolveServiceWriteTarget(paths.Plist)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := writeFileAtomic(writeTarget, plist, 0o644); err != nil {
+		return time.Time{}, fmt.Errorf("write %s: %w", writeTarget, err)
 	}
 	domain := "gui/" + strconv.Itoa(host.uid)
 	// Not loaded yet is the usual case for bootout; anything else surfaces
@@ -936,7 +944,11 @@ func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPath
 			"credentials are in place, so once that is fixed start it with: launchctl bootstrap %s %q",
 			err, domain, paths.Plist)
 	}
-	_, _ = fmt.Fprintf(log, "started the %s LaunchAgent (%s)\n", metalAgentLabel, paths.Plist)
+	if viaSymlink {
+		_, _ = fmt.Fprintf(log, "started the %s LaunchAgent (%s -> %s)\n", metalAgentLabel, paths.Plist, writeTarget)
+	} else {
+		_, _ = fmt.Fprintf(log, "started the %s LaunchAgent (%s)\n", metalAgentLabel, paths.Plist)
+	}
 	return started, nil
 }
 
@@ -1374,6 +1386,72 @@ func metalAgentPlistArgs(raw []byte) ([]string, error) {
 			}
 		}
 	}
+}
+
+// resolveServiceWriteTarget returns the path join should write a LaunchAgent
+// plist or systemd unit to. When path is a symlink to a regular file (for
+// example a file managed in a dotfiles repository, #2698), it follows the
+// symlink chain so writeFileAtomic writes atomically in the target's directory
+// and preserves the symlink itself.
+//
+// Credential and backup writes call writeFileAtomic directly and never follow
+// symlinks.
+func resolveServiceWriteTarget(path string) (target string, viaSymlink bool, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("%s is not a regular file", path)
+		}
+		return path, false, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if dest, readErr := os.Readlink(path); readErr == nil {
+				return "", true, fmt.Errorf(
+					"%s is a dangling symlink pointing to %s; create the target file or remove the symlink",
+					path, dest,
+				)
+			}
+			return "", true, fmt.Errorf("%s is a dangling symlink; create the target file or remove the symlink", path)
+		}
+		return "", true, fmt.Errorf("resolve symlink %s: %w", path, err)
+	}
+	targetInfo, err := os.Stat(resolved)
+	if err != nil {
+		return "", true, fmt.Errorf("stat symlink target %s (from %s): %w", resolved, path, err)
+	}
+	if !targetInfo.Mode().IsRegular() {
+		return "", true, fmt.Errorf("%s is a symlink to %s, which is not a regular file", path, resolved)
+	}
+	return resolved, true, nil
+}
+
+// checkServiceWriteTarget validates during preflight (before the single-use
+// join string is consumed) that path can be written, and when path is a
+// symlink, that its target directory is writable for an atomic replacement.
+func checkServiceWriteTarget(path string) error {
+	target, viaSymlink, err := resolveServiceWriteTarget(path)
+	if err != nil || !viaSymlink {
+		return err
+	}
+	probe, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".probe-*")
+	if err != nil {
+		return fmt.Errorf(
+			"%s points to %s, whose directory is not writable (%w); make it writable or replace the symlink",
+			path, target, err,
+		)
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return nil
 }
 
 // writeFileAtomic replaces path with data through a temporary file in the
