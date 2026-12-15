@@ -613,7 +613,9 @@ Run `token create` and `join` again when:
 A rejoin rewrites the plist with `join`'s own arguments and keeps every other
 argument the previous `join`'s plist had, hand edits included
 (`--host-ip`, `--inference-service-allowlist`, `--memory-fraction` and the
-rest), and prints what it keeps. A flag you give `join` again replaces the
+rest), and prints what it keeps. When the plist path is a symlink to a regular
+file (for example in a dotfiles repository), `join` writes atomically to the
+symlink's target and keeps the link intact. A flag you give `join` again replaces the
 kept value, and an empty `--host-ip=` or `--allowlist=` drops it. A plist
 `join` did not write, replaced with `--force`, passes none of its arguments
 on. Joining a different cluster

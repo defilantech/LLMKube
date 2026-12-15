@@ -123,6 +123,9 @@ func runSystemdJoin(ctx context.Context, host metalHost, p metaljoin.Payload, op
 		return err
 	}
 	paths := newSystemdAgentPaths(host, unitDir)
+	if err := checkServiceWriteTarget(paths.Unit); err != nil {
+		return err
+	}
 	unit, err := readSystemdAgentUnit(ctx, host, paths.Unit)
 	if err != nil {
 		return err
@@ -474,8 +477,12 @@ func installSystemdAgent(ctx context.Context, host metalHost, paths metalAgentPa
 		_, _ = fmt.Fprintf(log, "kept the previous unit as %s\n", paths.UnitBackup)
 	}
 	unit := renderSystemdAgentUnit(args, systemdDataHome(host, paths.Dir))
-	if err := writeFileAtomic(paths.Unit, unit, 0o644); err != nil {
-		return time.Time{}, fmt.Errorf("write %s: %w", paths.Unit, err)
+	writeTarget, viaSymlink, err := resolveServiceWriteTarget(paths.Unit)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := writeFileAtomic(writeTarget, unit, 0o644); err != nil {
+		return time.Time{}, fmt.Errorf("write %s: %w", writeTarget, err)
 	}
 	startErrWith := func(err error, hint string) error {
 		return fmt.Errorf("start the agent: %w; the join string is used up but the agent's credentials are in "+
@@ -498,7 +505,11 @@ func installSystemdAgent(ctx context.Context, host metalHost, paths metalAgentPa
 	if _, err := host.systemctl(ctx, "enable", "--now", systemdAgentUnit); err != nil {
 		return time.Time{}, startErr(err)
 	}
-	_, _ = fmt.Fprintf(log, "started the %s systemd user unit (%s)\n", systemdAgentUnit, paths.Unit)
+	if viaSymlink {
+		_, _ = fmt.Fprintf(log, "started the %s systemd user unit (%s -> %s)\n", systemdAgentUnit, paths.Unit, writeTarget)
+	} else {
+		_, _ = fmt.Fprintf(log, "started the %s systemd user unit (%s)\n", systemdAgentUnit, paths.Unit)
+	}
 	return started, nil
 }
 
