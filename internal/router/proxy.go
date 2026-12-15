@@ -1089,11 +1089,14 @@ func (p *Proxy) attemptBackend(
 		return nil, aerr, nil, nil
 	}
 
+	// A pooled member under the default activation may retry a dispatch that
+	// failed before any request byte was written. Hand off its connection
+	// failures until the retry or redials end, so requests arriving while this
+	// one is held are not skipped as unhealthy (#2647, #2695).
+	canRetry := pooled && dec.PoolActivation != PoolActivationIfIdle
 	for attempt := 0; ; attempt++ {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		// A redial's connection failure is quarantined only once the redials
-		// end (#2647).
-		attemptCtx, applyQuarantine := handOffQuarantine(attemptCtx, ctx, attempt > 0)
+		attemptCtx, applyQuarantine := handOffQuarantine(attemptCtx, ctx, canRetry)
 		var headerTimedOut atomic.Bool
 		headerTimer := time.AfterFunc(resolveDispatchTimeout(dec, b, p.disp.ResponseHeaderTimeout()), func() {
 			headerTimedOut.Store(true)
@@ -1123,8 +1126,7 @@ func (p *Proxy) attemptBackend(
 			return resp, nil, release, attemptCancel
 		}
 		attemptCancel()
-		retry := pooled && dec.PoolActivation != PoolActivationIfIdle &&
-			errors.Is(derr, ErrRequestNotSent) && ctx.Err() == nil
+		retry := canRetry && errors.Is(derr, ErrRequestNotSent) && ctx.Err() == nil
 		if retry && attempt > 0 {
 			// The hold just found the member Serving, yet its Service refused
 			// the connection: the EndpointSlice lists the pod before this
@@ -1146,10 +1148,13 @@ func (p *Proxy) attemptBackend(
 			}
 			retry = false
 		}
-		// Out of grace, or failed otherwise, the last redial is quarantined as
-		// any dead backend. A client that left during the wait leaves the
-		// backend unquarantined.
-		applyQuarantine()
+		// Out of grace, or failed otherwise, the last failure is quarantined
+		// as any dead backend. A retry still underway leaves it unquarantined
+		// for the requests that join it, and a client that left during the
+		// wait leaves the backend unquarantined too.
+		if !retry {
+			applyQuarantine()
+		}
 		// On the retry path the slot is released only once the hold below has
 		// taken a new one, so it is kept on every path (#2533).
 		held := release
@@ -1174,10 +1179,6 @@ func (p *Proxy) attemptBackend(
 		// rather than failing it through.
 		p.logger.Info("model pool member refused a dispatch before any request byte; holding the request for it again",
 			"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member)
-		// The refused dial quarantined the backend; clear it so a request
-		// arriving while this one is held reaches the hold too instead of
-		// being skipped as unhealthy.
-		p.disp.clearQuarantine(b.Name)
 		aerr := hold(true)
 		if held != nil {
 			held()

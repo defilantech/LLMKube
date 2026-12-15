@@ -427,6 +427,82 @@ func TestIssue2647RedialsWhileServiceLagsSlice(t *testing.T) {
 	r.assertServed(r.serve("work", 3), "coder", rb)
 }
 
+// issue2695LogBlocker pauses the first log record with prefix until proceed is
+// closed; later records pass through so a sibling request can run while the
+// first one is paused.
+type issue2695LogBlocker struct {
+	slog.Handler
+	prefix  string
+	reached chan struct{}
+	proceed chan struct{}
+	mu      sync.Mutex
+	paused  bool
+}
+
+func (h *issue2695LogBlocker) Handle(ctx context.Context, rec slog.Record) error {
+	if strings.HasPrefix(rec.Message, h.prefix) {
+		h.mu.Lock()
+		pause := !h.paused
+		h.paused = true
+		h.mu.Unlock()
+		if pause {
+			close(h.reached)
+			<-h.proceed
+		}
+	}
+	return h.Handler.Handle(ctx, rec)
+}
+
+// TestIssue2695SiblingNotSkippedWhileFirstRetries: a pooled member's first
+// refused dial is handed off to the retry instead of quarantining the backend
+// for everyone, so a sibling request arriving before the first one re-holds
+// the member reaches the hold too rather than failing as unhealthy.
+func TestIssue2695SiblingNotSkippedWhileFirstRetries(t *testing.T) {
+	rb := newReviveBackend(t)
+	fmc := newFakeMemberController()
+	fmc.setPhase("coder", modelReadyPhase)
+	siblingRedialing := make(chan struct{})
+	r := issue2647SlotRouter(t, fmc, rb, func(tag string, n, _ int) {
+		switch {
+		case tag == "sibling" && n == 2:
+			close(siblingRedialing)
+		case tag == "sibling" && n == 3:
+			if err := rb.start(); err != nil {
+				t.Errorf("start member: %v", err)
+			}
+		}
+	})
+
+	reached, proceed := make(chan struct{}), make(chan struct{})
+	open := sync.OnceFunc(func() { close(proceed) })
+	t.Cleanup(open)
+	r.p.logger = slog.New(&issue2695LogBlocker{
+		Handler: slog.Default().Handler(),
+		prefix:  "model pool member refused a dispatch before any request byte",
+		reached: reached,
+		proceed: proceed,
+	})
+
+	first := r.send(t.Context(), "work", "first")
+	select {
+	case <-reached:
+	case res := <-first:
+		t.Fatalf("first request answered %d (%s) without reaching its retry", res.code, res.body)
+	}
+	if !r.p.Dispatcher().IsHealthy("coder") {
+		t.Fatal("coder quarantined while the first request is about to retry; a sibling would be skipped as unhealthy")
+	}
+	sibling := r.send(t.Context(), "work", "sibling")
+	select {
+	case <-siblingRedialing:
+	case res := <-sibling:
+		t.Fatalf("sibling request answered %d (%s) before redialing; want it held and retried too", res.code, res.body)
+	}
+
+	open()
+	r.assertServed([]issue2647Result{<-first, <-sibling}, "coder", rb)
+}
+
 // TestIssue2647NewcomerDuringLagServed: a request that arrives while another
 // one is redialing a member whose Service does not route yet goes through the
 // same steps and is served too, rather than skipped as unhealthy.
@@ -462,8 +538,8 @@ func TestIssue2647NewcomerDuringLagServed(t *testing.T) {
 // TestIssue2647RedialGraceExpires: a member whose Service keeps refusing is
 // redialed only until memberRouteGrace or the swap budget, whichever ends
 // first. The request then gets the dial error and the member stays
-// quarantined, as any dead backend does. Only the refusal before the re-hold
-// and the last redial log the quarantine.
+// quarantined, as any dead backend does. The refusals before the grace ends
+// are handed off, so only the last one logs the quarantine.
 func TestIssue2647RedialGraceExpires(t *testing.T) {
 	const interval = 10 * time.Millisecond
 	for _, tc := range []struct {
@@ -493,8 +569,8 @@ func TestIssue2647RedialGraceExpires(t *testing.T) {
 			if r.p.Dispatcher().IsHealthy("coder") {
 				t.Error("coder is healthy after its redials ran out; want it quarantined")
 			}
-			if got := quarantines.Load(); got != 2 {
-				t.Errorf("logged %d quarantines, want 2 (the refusal before the re-hold and the last redial)", got)
+			if got := quarantines.Load(); got != 1 {
+				t.Errorf("logged %d quarantines, want 1 (the last redial, once the grace ran out)", got)
 			}
 			// Two refusals before the redials, then at most one per interval.
 			if got, most := r.dials.count(), 2+int(bound/interval); got < 3 || got > most {
