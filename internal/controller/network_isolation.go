@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -528,6 +529,44 @@ func (r *InferenceServiceReconciler) strictPrefetchRequiredMessage(
 	return fmt.Sprintf("Strict network isolation blocks pod egress, and Model %q (%q) cannot be prefetched with the current cache configuration; use a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name, model.Spec.Source)
 }
 
+// agentSliceForEgressPin picks the agent EndpointSlice whose address the relay
+// egress rule pins. It prefers a fresh heartbeat (freshestAgentSlice) but falls
+// back to the last slice that ever reported one: a heartbeat that briefly goes
+// stale must not strip the relay's only egress route, or the policy itself turns
+// a slow agent into an outage that lasts until the next slice event. The pin
+// stays a single /32 or /128 on the agent port either way.
+func (r *InferenceServiceReconciler) agentSliceForEgressPin(ctx context.Context, namespace, serviceName string) (*discoveryv1.EndpointSlice, error) {
+	fresh, err := r.freshestAgentSlice(ctx, namespace, serviceName)
+	if err != nil || fresh != nil {
+		return fresh, err
+	}
+	slices := &discoveryv1.EndpointSliceList{}
+	if err := r.List(ctx, slices,
+		client.InNamespace(namespace),
+		client.MatchingLabels{
+			"kubernetes.io/service-name":     serviceName,
+			inferencev1alpha1.LabelManagedBy: inferencev1alpha1.ManagedByMetalAgent,
+		},
+	); err != nil {
+		return nil, fmt.Errorf("list EndpointSlices for %s/%s: %w", namespace, serviceName, err)
+	}
+	var (
+		latest   *discoveryv1.EndpointSlice
+		latestTS time.Time
+	)
+	for i := range slices.Items {
+		ts, err := time.Parse(time.RFC3339, slices.Items[i].Annotations[inferencev1alpha1.AnnotationAgentHeartbeat])
+		if err != nil {
+			continue
+		}
+		if latest == nil || ts.After(latestTS) {
+			latest = &slices.Items[i]
+			latestTS = ts
+		}
+	}
+	return latest, nil
+}
+
 func setNetworkIsolatedCondition(
 	isvc *inferencev1alpha1.InferenceService,
 	status metav1.ConditionStatus,
@@ -611,7 +650,7 @@ func (r *InferenceServiceReconciler) reconcileNetworkIsolation(
 			return 0, nil
 		}
 		if decision.mode == inferencev1alpha1.NetworkIsolationStrict {
-			agentSlice, err = r.freshestAgentSlice(ctx, isvc.Namespace, agentServiceName(isvc.Name))
+			agentSlice, err = r.agentSliceForEgressPin(ctx, isvc.Namespace, agentServiceName(isvc.Name))
 			if err != nil {
 				return 0, err
 			}

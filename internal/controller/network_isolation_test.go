@@ -818,3 +818,68 @@ func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
 		t.Errorf("expected prefetched remote service to pass Strict gate, got %q", msg)
 	}
 }
+
+// TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat: a briefly stale
+// agent heartbeat must not strip the relay's only egress route.
+func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
+	c, _, _ := sharedTestEnv(t, baseCRDPath)
+	ctx := context.Background()
+	ns := testNS
+
+	model := createReadyModelForNetIso(t, ctx, c, ns, "netiso-stale-model", true)
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "netiso-stale", Namespace: ns},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			ModelRef: model.Name,
+			NetworkIsolation: &inferencev1alpha1.NetworkIsolationSpec{
+				Mode: inferencev1alpha1.NetworkIsolationStrict,
+			},
+		},
+	}
+	if err := c.Create(ctx, isvc); err != nil {
+		t.Fatalf("create Metal InferenceService: %v", err)
+	}
+	t.Cleanup(func() { llmkubemetrics.DeleteInferenceServiceSeries(isvc.Name, ns) })
+
+	sliceName := agentServiceName(isvc.Name)
+	stale := time.Now().Add(-2 * inferencev1alpha1.DefaultAgentHeartbeatTimeout).UTC().Format(time.RFC3339)
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      sliceName,
+			Namespace: ns,
+			Labels: map[string]string{
+				"kubernetes.io/service-name":     sliceName,
+				inferencev1alpha1.LabelManagedBy: inferencev1alpha1.ManagedByMetalAgent,
+			},
+			Annotations: map[string]string{
+				inferencev1alpha1.AnnotationAgentHeartbeat:   stale,
+				inferencev1alpha1.AnnotationAgentIngressSPKI: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"192.0.2.77"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+		Ports: []discoveryv1.EndpointPort{{
+			Name:     ptr.To("https"),
+			Port:     ptr.To(int32(8443)),
+			Protocol: ptr.To(corev1.ProtocolTCP),
+		}},
+	}
+	if err := c.Create(ctx, slice); err != nil {
+		t.Fatalf("create agent EndpointSlice: %v", err)
+	}
+
+	got, err := (&InferenceServiceReconciler{Client: c}).agentSliceForEgressPin(ctx, ns, sliceName)
+	if err != nil {
+		t.Fatalf("agentSliceForEgressPin: %v", err)
+	}
+	if got == nil {
+		t.Fatal("agentSliceForEgressPin returned nil for a stale-but-known agent")
+	}
+	rule := metalAgentEgressRule(got)
+	if rule == nil || len(rule.To) != 1 || rule.To[0].IPBlock.CIDR != "192.0.2.77/32" {
+		t.Fatalf("egress pin = %+v, want 192.0.2.77/32", rule)
+	}
+}
