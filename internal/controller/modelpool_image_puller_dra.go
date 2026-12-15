@@ -183,9 +183,10 @@ func selectorsDrivers(selectors []resourcev1.DeviceSelector) driverSet {
 }
 
 // draNodeReach is where a member's DRA claims can be allocated. When bounded
-// is false some claim can be satisfied by a device not tied to a node (or by a
-// driver the selectors do not name), and the copied placement stays the only
-// limit. problem names a claim that cannot be allocated at all.
+// is false no request is tied to a node (each can be satisfied by a device
+// not tied to one, or by a driver the selectors do not name), and the copied
+// placement stays the only limit. problem names a claim, claim template or
+// device class that does not exist yet, so the claims cannot be allocated.
 type draNodeReach struct {
 	nodes   []string
 	bounded bool
@@ -194,7 +195,9 @@ type draNodeReach struct {
 
 // draNodes resolves the nodes on which every pod-level resource claim in the
 // member's template can be allocated: each request of each claim needs a
-// device there, so the per-request node sets are intersected.
+// device there, so the per-request node sets are intersected. A request that
+// no node list bounds constrains nothing, but the Pod still needs every other
+// request, so it is skipped rather than dropping the bound the others give.
 func (r *ModelPoolReconciler) draNodes(ctx context.Context, namespace string, claims []corev1.PodResourceClaim) (draNodeReach, error) {
 	slices := &resourcev1.ResourceSliceList{}
 	if err := r.List(ctx, slices); err != nil {
@@ -213,11 +216,11 @@ func (r *ModelPoolReconciler) draNodes(ctx context.Context, namespace string, cl
 				return draNodeReach{problem: problem}, err
 			}
 			if drivers == nil {
-				return draNodeReach{}, nil
+				continue
 			}
 			reach, bounded := nodesPublishing(slices.Items, drivers)
 			if !bounded {
-				return draNodeReach{}, nil
+				continue
 			}
 			if nodes == nil {
 				nodes = reach
@@ -231,7 +234,7 @@ func (r *ModelPoolReconciler) draNodes(ctx context.Context, namespace string, cl
 		}
 	}
 	if nodes == nil {
-		// Claims with no device request constrain nothing.
+		// No request is tied to a node, or the claims request no device.
 		return draNodeReach{}, nil
 	}
 	out := make([]string, 0, len(nodes))

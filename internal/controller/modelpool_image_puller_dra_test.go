@@ -196,3 +196,86 @@ func TestRequestDriversFirstAvailable(t *testing.T) {
 		t.Fatalf("requestDrivers with no usable alternative = problem %q, err %v; want the first missing class", problem, err)
 	}
 }
+
+// #2679 review: every request of every claim must be satisfied on the Pod's
+// node, so a request no node list bounds (a network device reachable from all
+// nodes, or a class that names no driver) must not drop the bound another
+// request gives. Only when no request is bounded does the puller fall back to
+// the copied placement.
+func TestDRANodesKeepsBoundPastUnboundedRequest(t *testing.T) {
+	const gpu, nic, noDriver = "gpu.nvidia.com", "nic.example.com", "no-driver"
+	scheme := runtime.NewScheme()
+	if err := resourcev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add resource scheme: %v", err)
+	}
+	class := func(name, expr string) *resourcev1.DeviceClass {
+		return &resourcev1.DeviceClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{
+				Expression: expr,
+			}}}},
+		}
+	}
+	claim := func(name string, classes ...string) *resourcev1.ResourceClaim {
+		c := &resourcev1.ResourceClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+		for _, cl := range classes {
+			c.Spec.Devices.Requests = append(c.Spec.Devices.Requests, resourcev1.DeviceRequest{
+				Name: cl, Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: cl},
+			})
+		}
+		return c
+	}
+	slice := func(name, driver string, spec resourcev1.ResourceSliceSpec) *resourcev1.ResourceSlice {
+		spec.Driver = driver
+		spec.Devices = []resourcev1.Device{{Name: "d"}}
+		return &resourcev1.ResourceSlice{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
+	}
+	r := &ModelPoolReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		class(gpu, `device.driver == 'gpu.nvidia.com'`),
+		class(nic, `device.driver == 'nic.example.com'`),
+		class(noDriver, `device.attributes['x'].y == 1`),
+		slice("gpu-1", gpu, resourcev1.ResourceSliceSpec{NodeName: ptr.To("gpu-1")}),
+		slice("gpu-2", gpu, resourcev1.ResourceSliceSpec{NodeName: ptr.To("gpu-2")}),
+		// A cluster-wide network device: no node list bounds it.
+		slice("fabric", nic, resourcev1.ResourceSliceSpec{AllNodes: ptr.To(true)}),
+		claim("gpu", gpu),
+		claim("nic", nic),
+		claim("no-driver", noDriver),
+		claim("nic-then-gpu", nic, gpu),
+		claim("no-driver-then-gpu", noDriver, gpu),
+	).Build()}
+	pod := func(claims ...string) []corev1.PodResourceClaim {
+		out := make([]corev1.PodResourceClaim, 0, len(claims))
+		for _, c := range claims {
+			out = append(out, corev1.PodResourceClaim{Name: c, ResourceClaimName: ptr.To(c)})
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name        string
+		claims      []corev1.PodResourceClaim
+		wantNodes   []string
+		wantBounded bool
+	}{
+		{"an all-nodes claim before a node-local one", pod("nic", "gpu"), []string{"gpu-1", "gpu-2"}, true},
+		{"a node-local claim before an all-nodes one", pod("gpu", "nic"), []string{"gpu-1", "gpu-2"}, true},
+		{"a class naming no driver before a node-local claim", pod("no-driver", "gpu"), []string{"gpu-1", "gpu-2"}, true},
+		{"an all-nodes request before a node-local one in one claim", pod("nic-then-gpu"), []string{"gpu-1", "gpu-2"}, true},
+		{"a no-driver request before a node-local one in one claim", pod("no-driver-then-gpu"), []string{"gpu-1", "gpu-2"}, true},
+		{"only unbounded claims", pod("nic", "no-driver"), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reach, err := r.draNodes(context.Background(), "default", tc.claims)
+			if err != nil || reach.problem != "" {
+				t.Fatalf("draNodes = problem %q, err %v", reach.problem, err)
+			}
+			if reach.bounded != tc.wantBounded {
+				t.Fatalf("bounded = %v, want %v", reach.bounded, tc.wantBounded)
+			}
+			if !reflect.DeepEqual(reach.nodes, tc.wantNodes) {
+				t.Fatalf("nodes = %v, want %v", reach.nodes, tc.wantNodes)
+			}
+		})
+	}
+}

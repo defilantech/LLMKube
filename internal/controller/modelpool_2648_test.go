@@ -52,7 +52,7 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 	// an untainted CPU node a puller must stay off.
 	gpuNode, cpuNode := poolName+"-gpu-node", poolName+"-cpu-node"
 
-	reconcileWith := func(serverVersion string) {
+	reconcileWith := func(serverVersion string) reconcile.Result {
 		r := &ModelPoolReconciler{
 			Client:        k8sClient,
 			APIReader:     k8sClient,
@@ -62,8 +62,9 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 				return true, nil
 			},
 		}
-		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: poolName, Namespace: "default"}})
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: poolName, Namespace: "default"}})
 		Expect(err).NotTo(HaveOccurred())
+		return res
 	}
 	reconcileOnce := func() { reconcileWith("") }
 	pool := func() *inferencev1alpha1.ModelPool {
@@ -633,6 +634,36 @@ var _ = Describe("ModelPool #2648 keepImagesPulled", func() {
 
 			reconcileOnce()
 
+			Expect(pinnedNodes(memberA)).To(ConsistOf(gpuNode))
+		})
+
+		// #2679 review: the pool watches ResourceSlices but not claims,
+		// claim templates or device classes, so when one apply creates the
+		// pool before the claim it names, only a requeue brings the puller.
+		It("requeues while the claim it names does not exist yet, and pins once it does", func() {
+			const lateClaim = poolName + "-late"
+			renderDRAMember(corev1.PodResourceClaim{Name: "gpu", ResourceClaimName: ptr.To(lateClaim)})
+			createPool(true, memberA)
+
+			res := reconcileWith("")
+
+			_, err := puller(memberA)
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			cond := imagesPulled()
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Reason).To(Equal("NoSchedulableNode"))
+			Expect(cond.Message).To(ContainSubstring("ResourceClaim " + lateClaim + " not found"))
+			Expect(res.RequeueAfter).To(BeNumerically(">", 0),
+				"no watch sees the claim arrive, so without a requeue the pool waits on an unrelated event")
+			Expect(res.RequeueAfter).To(BeNumerically("<=", modelPoolImagePullerRetry))
+
+			claim := &resourcev1.ResourceClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: lateClaim, Namespace: "default"},
+				Spec:       claimSpec,
+			}
+			Expect(k8sClient.Create(ctx, claim)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, claim) })
+			reconcileOnce()
 			Expect(pinnedNodes(memberA)).To(ConsistOf(gpuNode))
 		})
 

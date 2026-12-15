@@ -110,9 +110,10 @@ spec:
                   those constraints and the nodes as they change. A member that gets its
                   GPU through a DRA claim runs only on the nodes whose ResourceSlices
                   publish a device of a driver the claim's device classes and selectors
-                  allow; when they name no driver, or the device is not node-local, the
-                  copied constraints alone place it, so give it a node selector. Metal and
-                  multiNode members are not covered. It costs node disk, not GPU. Requires
+                  allow, for every request that is tied to a node; when no request names
+                  a driver whose devices are node-local, the copied constraints alone
+                  place it, so give it a node selector. Metal and multiNode members are
+                  not covered. It costs node disk, not GPU. Requires
                   Kubernetes >= 1.36 (ImageVolume GA) and a node runtime that serves image
                   volumes. Defaults to false.
                 type: boolean

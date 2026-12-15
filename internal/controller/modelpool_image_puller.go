@@ -65,9 +65,10 @@ const (
 	// is also the selector label.
 	imagePullerNameMax = 63
 
-	// modelPoolImagePullerRetry is how soon a pass whose puller writes failed
-	// tries again. The failure does not hold up the slot, so the retry rides a
-	// requeue rather than a returned error.
+	// modelPoolImagePullerRetry is how soon a pass whose puller writes failed,
+	// or whose DRA member names a claim, claim template or device class that
+	// does not exist yet, tries again. Neither holds up the slot, so the retry
+	// rides a requeue rather than a returned error.
 	modelPoolImagePullerRetry = 30 * time.Second
 )
 
@@ -99,13 +100,20 @@ type imagePullerState struct {
 	noNodes     []string
 	notRendered []string
 	pulling     []string
+	// awaitingDRA is set when a member names a ResourceClaim,
+	// ResourceClaimTemplate or DeviceClass that does not exist yet. The pool
+	// does not watch those kinds, so nothing else would reconcile it when an
+	// apply creates them after the pool.
+	awaitingDRA bool
 }
 
 // reconcileImagePullers keeps one image-puller DaemonSet per member while
 // spec.keepImagesPulled is set and deletes the pool's pullers otherwise (#2648).
-// It returns the ImagesPulled condition to report, or nil to remove it. One
-// member's failed write does not stop the others or the cleanup; the errors
-// come back joined, and the caller reports them without returning early.
+// It returns the ImagesPulled condition to report, or nil to remove it, and
+// how soon to look again when a member waits on a DRA object no watch covers.
+// One member's failed write does not stop the others or the cleanup; the
+// errors come back joined, and the caller reports them without returning
+// early.
 //
 // The image and the scheduling constraints are read from the member's own
 // Deployment rather than recomputed: the InferenceService controller keeps it
@@ -117,9 +125,10 @@ func (r *ModelPoolReconciler) reconcileImagePullers(
 	ctx context.Context,
 	pool *inferencev1alpha1.ModelPool,
 	members map[string]*inferencev1alpha1.InferenceService,
-) (*metav1.Condition, error) {
+) (*metav1.Condition, time.Duration, error) {
 	desired := map[string]bool{}
 	var cond *metav1.Condition
+	var retry time.Duration
 	var errs []error
 	switch {
 	case !pool.Spec.KeepImagesPulled:
@@ -148,6 +157,9 @@ func (r *ModelPoolReconciler) reconcileImagePullers(
 			}
 		}
 		cond = state.condition()
+		if state.awaitingDRA {
+			retry = modelPoolImagePullerRetry
+		}
 	}
 	if err := r.deleteStaleImagePullers(ctx, pool, desired); err != nil {
 		errs = append(errs, err)
@@ -167,7 +179,7 @@ func (r *ModelPoolReconciler) reconcileImagePullers(
 	if cond != nil {
 		cond.ObservedGeneration = pool.Generation
 	}
-	return cond, errors.Join(errs...)
+	return cond, retry, errors.Join(errs...)
 }
 
 // ensureImagePuller creates or updates one member's DaemonSet and records the
@@ -218,12 +230,13 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 		state.notRendered = append(state.notRendered, isvc.Name)
 		return true, nil
 	}
-	nodes, noNode, err := r.pullerNodes(ctx, isvc.Namespace, deploy.Spec.Template.Spec, runtime)
+	nodes, noNode, awaiting, err := r.pullerNodes(ctx, isvc.Namespace, deploy.Spec.Template.Spec, runtime)
 	if err != nil {
 		return true, err
 	}
 	if noNode != "" {
 		state.noNodes = append(state.noNodes, fmt.Sprintf("%s (%s)", isvc.Name, noNode))
+		state.awaitingDRA = state.awaitingDRA || awaiting
 		return false, nil
 	}
 	want := desiredImagePuller(pool, isvc, deploy.Spec.Template.Spec, runtime, dsName, r.imagePullerImage(), nodes)
@@ -280,7 +293,8 @@ func (r *ModelPoolReconciler) ensureImagePuller(
 
 // pullerNodes returns the nodes to pin a member's puller to, nil to leave it
 // to the copied placement, or a non-empty noNode saying why no node can hold
-// the member.
+// the member. awaiting is set with noNode when the reason is a DRA object
+// that does not exist yet, which only a retry will notice.
 //
 // The member's Pod reaches only nodes that have the devices it asks for, but
 // the puller asks for none, and a toleration permits a node without
@@ -296,15 +310,15 @@ func (r *ModelPoolReconciler) pullerNodes(
 	namespace string,
 	tmpl corev1.PodSpec,
 	runtime corev1.Container,
-) (nodes []string, noNode string, err error) {
+) (nodes []string, noNode string, awaiting bool, err error) {
 	pinned := false
 	if want := extendedResourceRequests(runtime); len(want) > 0 {
 		nodes, err = r.nodesAdvertising(ctx, want)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		if len(nodes) == 0 {
-			return nil, "no node advertises " + strings.Join(resourceNames(want), ", "), nil
+			return nil, "no node advertises " + strings.Join(resourceNames(want), ", "), false, nil
 		}
 		pinned = true
 	}
@@ -312,10 +326,10 @@ func (r *ModelPoolReconciler) pullerNodes(
 		var reach draNodeReach
 		reach, err = r.draNodes(ctx, namespace, tmpl.ResourceClaims)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
 		if reach.problem != "" {
-			return nil, reach.problem, nil
+			return nil, reach.problem, true, nil
 		}
 		if reach.bounded {
 			if pinned {
@@ -324,15 +338,15 @@ func (r *ModelPoolReconciler) pullerNodes(
 				nodes = reach.nodes
 			}
 			if len(nodes) == 0 {
-				return nil, "no node publishes a DRA device its resource claims can be allocated from", nil
+				return nil, "no node publishes a DRA device its resource claims can be allocated from", false, nil
 			}
 		} else {
-			logf.FromContext(ctx).V(1).Info("image puller follows the copied placement: a resource claim "+
-				"can use a device not tied to a node, or its device class does not name a driver",
+			logf.FromContext(ctx).V(1).Info("image puller follows the copied placement: every resource claim "+
+				"request can use a device not tied to a node, or its device class does not name a driver",
 				"namespace", namespace)
 		}
 	}
-	return nodes, "", nil
+	return nodes, "", false, nil
 }
 
 func intersectSorted(a, b []string) []string {

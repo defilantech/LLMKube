@@ -799,12 +799,17 @@ shell works.
   operator watches ResourceSlices, so a node whose driver starts publishing
   a matching device gets a puller. If no node publishes one, or the claim,
   its template or its DeviceClass does not exist, the operator runs no
-  puller for that member and reports `NoSchedulableNode`. When a selector
-  does not name a driver, or a matching device is reachable from more than
-  one node (a `ResourceSlice` with `allNodes` or a `nodeSelector`), no node
-  list bounds the claim and the puller follows only the copied placement;
-  give such a member a `spec.nodeSelector` on its InferenceService to keep
-  the image off nodes that cannot run it.
+  puller for that member and reports `NoSchedulableNode`. It does not watch
+  claims, templates or DeviceClasses, so while one is missing it checks again
+  every 30 seconds; a pool applied before its claim gets its puller once the
+  claim exists. When a selector does not name a driver, or a matching device
+  is reachable from more than one node (a `ResourceSlice` with `allNodes` or
+  a `nodeSelector`), no node list bounds that request, and it is left out:
+  the Pod still needs every other request, so a node-local GPU claimed next
+  to a cluster-wide network device still pins the puller to the GPU's
+  nodes. Only when no request is bounded does the puller follow the copied
+  placement alone; give such a member a `spec.nodeSelector` on its
+  InferenceService to keep the image off nodes that cannot run it.
 - **Image changes:** when the member's Deployment changes image, its puller
   rolls out surge-first, so the new image is pulled before the old Pod (and
   its hold on the old image) goes away.

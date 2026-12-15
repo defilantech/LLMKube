@@ -154,15 +154,16 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// members that resolve. A puller only saves a future swap its image pull:
 	// its failure is reported in ImagesPulled and retried, and never holds up
 	// the slot itself.
-	pullCond, pullErr := r.reconcileImagePullers(ctx, pool, members)
-	var pullRetry time.Duration
+	pullCond, pullRetry, pullErr := r.reconcileImagePullers(ctx, pool, members)
 	if pullErr != nil {
 		log.Error(pullErr, "keep member images pulled", "pool", pool.Name)
 		pullRetry = modelPoolImagePullerRetry
 	}
 	invalid, reason, messageFormat := validateMembers(pool, members, missing)
 	if len(invalid) > 0 {
-		return r.markInvalidMembers(ctx, pool, members, invalid, reason, messageFormat, pullCond)
+		res, err := r.markInvalidMembers(ctx, pool, members, invalid, reason, messageFormat, pullCond)
+		res.RequeueAfter = soonerRequeue(res.RequeueAfter, pullRetry)
+		return res, err
 	}
 
 	// Metal members have no device-plugin GPU gating, so the metal-agent (not
