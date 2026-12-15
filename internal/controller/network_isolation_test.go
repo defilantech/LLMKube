@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -819,8 +820,10 @@ func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
 	}
 }
 
-// TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat: a briefly stale
-// agent heartbeat must not strip the relay's only egress route.
+// TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat verifies end-to-end
+// through reconcileNetworkIsolation that a briefly stale agent heartbeat does
+// not strip the relay's only egress route while decideMetalMode rule 3 keeps
+// relay mode active.
 func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
 	c, _, _ := sharedTestEnv(t, baseCRDPath)
 	ctx := context.Background()
@@ -841,6 +844,36 @@ func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
 	}
 	t.Cleanup(func() { llmkubemetrics.DeleteInferenceServiceSeries(isvc.Name, ns) })
 
+	pin := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	// Seed a controller-owned relay Deployment so decideMetalMode hits rule 3
+	// (keep relay mode when the agent heartbeat is stale).
+	relayLabels := relayPodSelector(isvc.Name)
+	relayDep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      relayDeploymentName(isvc.Name),
+			Namespace: ns,
+		},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: relayLabels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: relayLabels},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  relayContainerName,
+						Image: "registry.k8s.io/pause:3.10",
+						Env:   []corev1.EnvVar{{Name: relayPinEnv, Value: pin}},
+					}},
+				},
+			},
+		},
+	}
+	if err := controllerutil.SetControllerReference(isvc, relayDep, scheme.Scheme); err != nil {
+		t.Fatalf("set owner reference on relay Deployment: %v", err)
+	}
+	if err := c.Create(ctx, relayDep); err != nil {
+		t.Fatalf("create relay Deployment: %v", err)
+	}
+
 	sliceName := agentServiceName(isvc.Name)
 	stale := time.Now().Add(-2 * inferencev1alpha1.DefaultAgentHeartbeatTimeout).UTC().Format(time.RFC3339)
 	slice := &discoveryv1.EndpointSlice{
@@ -853,7 +886,7 @@ func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
 			},
 			Annotations: map[string]string{
 				inferencev1alpha1.AnnotationAgentHeartbeat:   stale,
-				inferencev1alpha1.AnnotationAgentIngressSPKI: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+				inferencev1alpha1.AnnotationAgentIngressSPKI: pin,
 			},
 		},
 		AddressType: discoveryv1.AddressTypeIPv4,
@@ -871,15 +904,28 @@ func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
 		t.Fatalf("create agent EndpointSlice: %v", err)
 	}
 
-	got, err := (&InferenceServiceReconciler{Client: c}).agentSliceForEgressPin(ctx, ns, sliceName)
-	if err != nil {
-		t.Fatalf("agentSliceForEgressPin: %v", err)
+	r := &InferenceServiceReconciler{
+		Client:   c,
+		Scheme:   scheme.Scheme,
+		Recorder: events.NewFakeRecorder(16),
 	}
-	if got == nil {
-		t.Fatal("agentSliceForEgressPin returned nil for a stale-but-known agent")
+	if _, err := r.reconcileNetworkIsolation(ctx, isvc, true); err != nil {
+		t.Fatalf("reconcileNetworkIsolation with stale heartbeat: %v", err)
 	}
-	rule := metalAgentEgressRule(got)
-	if rule == nil || len(rule.To) != 1 || rule.To[0].IPBlock.CIDR != "192.0.2.77/32" {
-		t.Fatalf("egress pin = %+v, want 192.0.2.77/32", rule)
+
+	np := &networkingv1.NetworkPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Name: networkIsolationPolicyName(isvc.Name), Namespace: ns}, np); err != nil {
+		t.Fatalf("get relay NetworkPolicy: %v", err)
 	}
+	if len(np.Spec.Egress) != 2 {
+		t.Fatalf("relay egress rules = %d, want 2 (DNS + stale-heartbeat agent IP pin)", len(np.Spec.Egress))
+	}
+	agentEgress := np.Spec.Egress[1]
+	if len(agentEgress.To) != 1 || agentEgress.To[0].IPBlock == nil || agentEgress.To[0].IPBlock.CIDR != "192.0.2.77/32" {
+		t.Fatalf("persisted relay agent egress To = %+v, want 192.0.2.77/32", agentEgress.To)
+	}
+	if len(agentEgress.Ports) != 1 || agentEgress.Ports[0].Port.IntVal != 8443 {
+		t.Fatalf("persisted relay agent egress Ports = %+v, want TCP 8443", agentEgress.Ports)
+	}
+	assertCondition(t, isvc.Status.Conditions, metav1.ConditionTrue, inferencev1alpha1.ReasonNetworkIsolationEnforced)
 }

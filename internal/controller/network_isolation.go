@@ -530,16 +530,12 @@ func (r *InferenceServiceReconciler) strictPrefetchRequiredMessage(
 }
 
 // agentSliceForEgressPin picks the agent EndpointSlice whose address the relay
-// egress rule pins. It prefers a fresh heartbeat (freshestAgentSlice) but falls
-// back to the last slice that ever reported one: a heartbeat that briefly goes
-// stale must not strip the relay's only egress route, or the policy itself turns
-// a slow agent into an outage that lasts until the next slice event. The pin
-// stays a single /32 or /128 on the agent port either way.
+// egress rule pins: the most recent slice with a parseable heartbeat, whether
+// fresh or stale. Matching decideMetalMode rule 3, a heartbeat that briefly
+// goes stale must not strip the relay's only egress route, or the policy itself
+// turns a slow agent into an outage that lasts until the next slice event. The
+// pin stays a single /32 or /128 on the agent port either way.
 func (r *InferenceServiceReconciler) agentSliceForEgressPin(ctx context.Context, namespace, serviceName string) (*discoveryv1.EndpointSlice, error) {
-	fresh, err := r.freshestAgentSlice(ctx, namespace, serviceName)
-	if err != nil || fresh != nil {
-		return fresh, err
-	}
 	slices := &discoveryv1.EndpointSliceList{}
 	if err := r.List(ctx, slices,
 		client.InNamespace(namespace),
