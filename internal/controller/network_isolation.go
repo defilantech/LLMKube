@@ -45,14 +45,16 @@ const (
 	networkIsolationPolicySuffix = "-isolation"
 	networkIsolationRetryAfter   = 30 * time.Second
 
-	EventNetworkIsolationFloorEnforced = "NetworkIsolationFloorEnforced"
-	EventNetworkIsolationNameTaken     = "NetworkIsolationPolicyNameTaken"
+	EventNetworkIsolationFloorEnforced    = "NetworkIsolationFloorEnforced"
+	EventNetworkIsolationNameTaken        = "NetworkIsolationPolicyNameTaken"
+	EventNetworkIsolationPrefetchRequired = "NetworkIsolationPrefetchRequired"
 
-	metricModeStrict      = "strict"
-	metricModeIngressOnly = "ingress_only"
-	metricModeDisabled    = "disabled"
-	metricModeUnsupported = "unsupported"
-	metricModeConflict    = "conflict"
+	metricModeStrict           = "strict"
+	metricModeIngressOnly      = "ingress_only"
+	metricModeDisabled         = "disabled"
+	metricModeUnsupported      = "unsupported"
+	metricModeConflict         = "conflict"
+	metricModePrefetchRequired = "prefetch_required"
 )
 
 // NetworkIsolationConfig holds operator-wide defaults and guardrails for
@@ -491,6 +493,39 @@ func buildMetalRelayNetworkPolicy(
 			Egress:      egressRules,
 		},
 	}
+}
+
+// strictPrefetchRequiredMessage returns a non-empty actionable reason when a
+// Strict InferenceService would launch a pod that downloads model weights over
+// the network (which default-deny egress would silently hang). Pre-staged
+// sources (pvc://, oci://, local), Metal, multiNode, prefetched models, and
+// services with explicit additionalEgress (when allowed) pass.
+func (r *InferenceServiceReconciler) strictPrefetchRequiredMessage(
+	isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model,
+	cache effectiveModelCache,
+	isMetal bool,
+) string {
+	if isMetal || isvc.Spec.MultiNode != nil || model == nil {
+		return ""
+	}
+	decision := resolveNetworkIsolationDecision(isvc, r.NetworkIsolation)
+	if decision.mode != inferencev1alpha1.NetworkIsolationStrict {
+		return ""
+	}
+	if isPVCSource(model.Spec.Source) || isOCISource(model.Spec.Source) || isLocalSource(model.Spec.Source) {
+		return ""
+	}
+	if decision.allowOverrides && isvc.Spec.NetworkIsolation != nil && len(isvc.Spec.NetworkIsolation.AdditionalEgress) > 0 {
+		return ""
+	}
+	if cache.prefetchRequested() {
+		return ""
+	}
+	if prefetchableSource(model) && r.ModelCachePath != "" && !cache.isEphemeral() {
+		return fmt.Sprintf("Strict network isolation blocks pod egress, but Model %q downloads over the network inside the serving pod; set InferenceService.spec.modelCache.prefetch=true, use a pre-staged pvc:// or oci:// source, or switch to IngressOnly", model.Name)
+	}
+	return fmt.Sprintf("Strict network isolation blocks pod egress, and Model %q (%q) cannot be prefetched with the current cache configuration; use a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name, model.Spec.Source)
 }
 
 func setNetworkIsolatedCondition(

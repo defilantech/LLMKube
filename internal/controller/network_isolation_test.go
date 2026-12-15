@@ -701,3 +701,120 @@ func TestNetworkIsolationMetalRelayAndLegacy(t *testing.T) {
 		t.Errorf("tcpPort(8080) = %d, want 8080", got)
 	}
 }
+
+func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
+	c, _, _ := sharedTestEnv(t, baseCRDPath)
+	ctx := context.Background()
+	ns := testNS
+
+	remoteModel := &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "netiso-remote-model", Namespace: ns},
+		Spec: inferencev1alpha1.ModelSpec{
+			Source: "https://huggingface.co/example/repo/resolve/main/model.gguf",
+			Format: "gguf",
+		},
+	}
+	if err := c.Create(ctx, remoteModel); err != nil {
+		t.Fatalf("create remote Model: %v", err)
+	}
+	remoteModel.Status.Phase = PhaseReady
+	remoteModel.Status.CacheKey = "netiso-remote-key"
+	remoteModel.Status.Path = "/models/netiso-remote-key/model.gguf"
+	if err := c.Status().Update(ctx, remoteModel); err != nil {
+		t.Fatalf("update remote Model status: %v", err)
+	}
+
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "netiso-remote", Namespace: ns},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			ModelRef: remoteModel.Name,
+			Replicas: ptr.To(int32(1)),
+			NetworkIsolation: &inferencev1alpha1.NetworkIsolationSpec{
+				Mode: inferencev1alpha1.NetworkIsolationStrict,
+			},
+		},
+	}
+	if err := c.Create(ctx, isvc); err != nil {
+		t.Fatalf("create InferenceService: %v", err)
+	}
+	t.Cleanup(func() { llmkubemetrics.DeleteInferenceServiceSeries(isvc.Name, ns) })
+
+	rec := events.NewFakeRecorder(16)
+	r := &InferenceServiceReconciler{
+		Client:               c,
+		Scheme:               scheme.Scheme,
+		Recorder:             rec,
+		ModelCachePath:       "/models",
+		ModelCacheSize:       "10Gi",
+		ModelCacheAccessMode: "ReadWriteOnce",
+		InitContainerImage:   "docker.io/curlimages/curl:8.18.0",
+	}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: isvc.Name, Namespace: ns}}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile Strict unprefetched remote: %v", err)
+	}
+
+	// Must block Deployment creation rather than launching a pod that hangs on egress.
+	dep := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: ns}, dep); !apierrors.IsNotFound(err) {
+		t.Errorf("expected Deployment not to be created when PrefetchRequired blocks Strict service, got err=%v", err)
+	}
+	updated := &inferencev1alpha1.InferenceService{}
+	if err := c.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("get InferenceService: %v", err)
+	}
+	if updated.Status.Phase != PhaseFailed {
+		t.Errorf("Phase = %q, want %q", updated.Status.Phase, PhaseFailed)
+	}
+	assertCondition(t, updated.Status.Conditions, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationPrefetchRequired)
+	if got := testutil.ToFloat64(llmkubemetrics.InferenceServiceNetworkIsolated.WithLabelValues(isvc.Name, ns, metricModePrefetchRequired)); got != 0 {
+		t.Errorf("prefetch_required metric = %v, want 0", got)
+	}
+
+	// Switching to IngressOnly unblocks Deployment creation and reconciles IngressOnly policy.
+	updated.Spec.NetworkIsolation.Mode = inferencev1alpha1.NetworkIsolationIngressOnly
+	if err := c.Update(ctx, updated); err != nil {
+		t.Fatalf("update to IngressOnly: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile IngressOnly: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: ns}, dep); err != nil {
+		t.Fatalf("expected Deployment after switching to IngressOnly: %v", err)
+	}
+
+	// Explicit additionalEgress under Strict also satisfies the gate (for internal mirrors).
+	if err := c.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("get InferenceService: %v", err)
+	}
+	updated.Spec.NetworkIsolation.Mode = inferencev1alpha1.NetworkIsolationStrict
+	updated.Spec.NetworkIsolation.AdditionalEgress = []networkingv1.NetworkPolicyEgressRule{
+		{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/8"}}}},
+	}
+	if err := c.Update(ctx, updated); err != nil {
+		t.Fatalf("update to Strict + additionalEgress: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile Strict + additionalEgress: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, updated); err != nil {
+		t.Fatalf("get InferenceService after Strict + additionalEgress: %v", err)
+	}
+	assertCondition(t, updated.Status.Conditions, metav1.ConditionTrue, inferencev1alpha1.ReasonNetworkIsolationEnforced)
+
+	// Prefetch enabled on the InferenceService satisfies the gate without additionalEgress.
+	prefetchedIsvc := &inferencev1alpha1.InferenceService{
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			ModelCache:       &inferencev1alpha1.ModelCacheSpec{Prefetch: true},
+			NetworkIsolation: &inferencev1alpha1.NetworkIsolationSpec{Mode: inferencev1alpha1.NetworkIsolationStrict},
+		},
+	}
+	if msg := r.strictPrefetchRequiredMessage(
+		prefetchedIsvc,
+		remoteModel,
+		resolveEffectiveModelCache(prefetchedIsvc, remoteModel),
+		false,
+	); msg != "" {
+		t.Errorf("expected prefetched remote service to pass Strict gate, got %q", msg)
+	}
+}

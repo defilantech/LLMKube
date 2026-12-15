@@ -2773,12 +2773,13 @@ const (
 	ConditionNetworkIsolated = "NetworkIsolated"
 
 	// Reasons for ConditionNetworkIsolated.
-	ReasonNetworkIsolationEnforced    = "Enforced"
-	ReasonNetworkIsolationIngressOnly = "IngressOnly"
-	ReasonNetworkIsolationDisabled    = "Disabled"
-	ReasonNetworkIsolationHostNetwork = "HostNetworkUnsupported"
-	ReasonNetworkIsolationMetalLegacy = "MetalLegacyUnsupported"
-	ReasonNetworkIsolationNameTaken   = "PolicyNameTaken"
+	ReasonNetworkIsolationEnforced         = "Enforced"
+	ReasonNetworkIsolationIngressOnly      = "IngressOnly"
+	ReasonNetworkIsolationDisabled         = "Disabled"
+	ReasonNetworkIsolationHostNetwork      = "HostNetworkUnsupported"
+	ReasonNetworkIsolationMetalLegacy      = "MetalLegacyUnsupported"
+	ReasonNetworkIsolationNameTaken        = "PolicyNameTaken"
+	ReasonNetworkIsolationPrefetchRequired = "PrefetchRequired"
 )
 
 // NetworkIsolationSpec configures per-InferenceService NetworkPolicy isolation.

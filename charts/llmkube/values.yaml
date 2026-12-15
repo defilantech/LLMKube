@@ -876,12 +876,21 @@ networkIsolation:
   # additionalEgress peers. Set false to lock peer selection to operator config.
   allowServiceOverrides: true
   # External gateway / data-plane NetworkPolicyPeers allowed to reach
-  # InferenceService serving ports (e.g. Envoy AI Gateway, AgentGateway + EPP,
-  # APISIX, cross-namespace ModelRouter proxies). Same-namespace router-proxy
-  # pods and controller-manager are allowed automatically.
+  # InferenceService serving ports (e.g. AgentGateway + EPP, LiteLLM, APISIX,
+  # Envoy AI Gateway, cross-namespace ModelRouter proxies). Same-namespace
+  # router-proxy pods and controller-manager are allowed automatically.
+  # Always scope peers with both namespaceSelector and podSelector.
+  # Example (AgentGateway + EPP):
+  #   - namespaceSelector:
+  #       matchLabels:
+  #         kubernetes.io/metadata.name: agentgateway-system
+  #     podSelector:
+  #       matchLabels:
+  #         app.kubernetes.io/name: agentgateway
   allowedIngress: []
-  # Prometheus / metrics scraper NetworkPolicyPeers. When empty, falls back to
-  # networkPolicies.metricsScrapeNamespaces.
+  # Prometheus / metrics scraper NetworkPolicyPeers (prefer pod-scoped peers
+  # over namespace-wide networkPolicies.metricsScrapeNamespaces). When empty,
+  # falls back to networkPolicies.metricsScrapeNamespaces.
   metricsScrapePeers: []
   # Cluster DNS NetworkPolicyPeer allowed on UDP/TCP 53 and 5353 in Strict mode.
   # Null/empty defaults to kube-system / k8s-app=kube-dns.

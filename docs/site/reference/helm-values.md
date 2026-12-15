@@ -379,8 +379,8 @@ Controller-managed NetworkPolicy isolation for InferenceService pods (#2694). Of
 | `networkIsolation.defaultMode` | `Disabled` | Fleet-wide default mode for InferenceServices that leave spec.networkIsolation.mode unset: Disabled \| IngressOnly \| Strict. |
 | `networkIsolation.minMode` | `Disabled` | Minimum isolation floor enforced across all InferenceServices: Disabled \| IngressOnly \| Strict. Tenant specs cannot weaken below this floor. |
 | `networkIsolation.allowServiceOverrides` | `true` | Allow InferenceService.spec.networkIsolation to append additionalIngress or additionalEgress peers. Set false to lock peer selection to operator config. |
-| `networkIsolation.allowedIngress` | `[]` | External gateway / data-plane NetworkPolicyPeers allowed to reach InferenceService serving ports (e.g. Envoy AI Gateway, AgentGateway + EPP, APISIX, cross-namespace ModelRouter proxies). Same-namespace router-proxy pods and controller-manager are allowed automatically. |
-| `networkIsolation.metricsScrapePeers` | `[]` | Prometheus / metrics scraper NetworkPolicyPeers. When empty, falls back to networkPolicies.metricsScrapeNamespaces. |
+| `networkIsolation.allowedIngress` | `[]` | External gateway / data-plane NetworkPolicyPeers allowed to reach InferenceService serving ports (e.g. AgentGateway + EPP, LiteLLM, APISIX, Envoy AI Gateway, cross-namespace ModelRouter proxies). Same-namespace router-proxy pods and controller-manager are allowed automatically. Always scope peers with both namespaceSelector and podSelector. Example (AgentGateway + EPP): - namespaceSelector: matchLabels: kubernetes.io/metadata.name: agentgateway-system podSelector: matchLabels: app.kubernetes.io/name: agentgateway |
+| `networkIsolation.metricsScrapePeers` | `[]` | Prometheus / metrics scraper NetworkPolicyPeers (prefer pod-scoped peers over namespace-wide networkPolicies.metricsScrapeNamespaces). When empty, falls back to networkPolicies.metricsScrapeNamespaces. |
 | `networkIsolation.dns` | `null` | Cluster DNS NetworkPolicyPeer allowed on UDP/TCP 53 and 5353 in Strict mode. Null/empty defaults to kube-system / k8s-app=kube-dns. |
 
 ## gpuSharing

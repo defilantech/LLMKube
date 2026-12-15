@@ -286,17 +286,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return *result, err
 	}
 
-	// Host-path allowlist gate (GHSA-jw3m-8q7m-f35r): a local model source
-	// outside the operator-configured roots must never produce a
-	// HostPathVolumeSource in a generated pod. Block the InferenceService
-	// before any Deployment is built. This guards independently of the Model
-	// controller's own gate because a Model may carry a sticky Ready status
-	// from before the allowlist was introduced (or tightened).
-	if valErr := validateLocalSourceAllowed(model.Spec.Source, r.AllowedHostPathRoots); valErr != nil {
-		log.Error(valErr, "rejected local model source by host-path allowlist", "model", model.Name, "source", model.Spec.Source)
-		blockResult, updateErr := r.updateStatusWithSchedulingInfo(ctx, inferenceService, PhaseFailed, modelReady, 0, inferenceService.Status.Replicas, 0, "",
-			valErr.Error(), nil)
-		return blockResult, updateErr
+	if blocked, blockResult, blockErr := r.checkPreWorkloadGates(ctx, inferenceService, model, cache, modelReady); blocked {
+		return blockResult, blockErr
 	}
 
 	desiredReplicas := int32(1)
@@ -436,6 +427,36 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return finalResult, nil
+}
+
+// checkPreWorkloadGates enforces fail-fast safety gates before any Deployment
+// or Pod is created: the host-path allowlist (GHSA-jw3m-8q7m-f35r) and the
+// Strict network isolation prefetch check (#2694).
+func (r *InferenceServiceReconciler) checkPreWorkloadGates(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model,
+	cache effectiveModelCache,
+	modelReady bool,
+) (bool, ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if valErr := validateLocalSourceAllowed(model.Spec.Source, r.AllowedHostPathRoots); valErr != nil {
+		log.Error(valErr, "rejected local model source by host-path allowlist", "model", model.Name, "source", model.Spec.Source)
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "",
+			valErr.Error(), nil)
+		return true, res, err
+	}
+	if msg := r.strictPrefetchRequiredMessage(isvc, model, cache, isMetalModel(model)); msg != "" {
+		log.Info("holding InferenceService in Strict mode until weights are prefetched or pre-staged", "model", model.Name)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, EventNetworkIsolationPrefetchRequired, "Reconcile", "%s", msg)
+		}
+		setNetworkIsolatedCondition(isvc, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationPrefetchRequired, msg)
+		llmkubemetrics.PublishInferenceServiceNetworkIsolated(isvc.Name, isvc.Namespace, metricModePrefetchRequired, false)
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "", msg, nil)
+		return true, res, err
+	}
+	return false, ctrl.Result{}, nil
 }
 
 // reconcileAuxiliaryResources reconciles optional sibling objects (HPA and
