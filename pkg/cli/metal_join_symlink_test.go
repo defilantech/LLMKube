@@ -288,25 +288,129 @@ func TestSystemdJoinPreservesUnitSymlink(t *testing.T) {
 	}
 }
 
-func TestSystemdJoinPreflightRejectsDanglingUnitSymlink(t *testing.T) {
+func TestSystemdJoinPreflightRejectsBadUnitSymlinks(t *testing.T) {
 	_, c, ns := metalEnvtest(t)
+
+	t.Run("dangling symlink", func(t *testing.T) {
+		lin := newFakeLinux(t)
+		paths := lin.paths()
+		joinString, _ := issueJoinString(t, ns)
+
+		if err := os.MkdirAll(filepath.Dir(paths.Unit), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(lin.home, "dotfiles", "missing.service"), paths.Unit); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := runMetal(t, "join", joinString, "--wait", "0")
+		if err == nil || !strings.Contains(err.Error(), "dangling symlink") {
+			t.Fatalf("linux join on dangling unit symlink: err = %v, want dangling symlink error", err)
+		}
+		secretKey := types.NamespacedName{Namespace: ns, Name: "llmkube-metal-" + joinTestNode + "-join"}
+		if err := c.Get(context.Background(), secretKey, &corev1.Secret{}); err != nil {
+			t.Errorf("refused linux join consumed the join Secret: %v", err)
+		}
+	})
+
+	t.Run("symlink to directory", func(t *testing.T) {
+		lin := newFakeLinux(t)
+		paths := lin.paths()
+		joinString, _ := issueJoinString(t, ns)
+
+		targetDir := filepath.Join(lin.home, "dotfiles", "not-a-unit")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(paths.Unit), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetDir, paths.Unit); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := runMetal(t, "join", joinString, "--wait", "0")
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("linux join on symlink to directory: err = %v, want not a regular file error", err)
+		}
+		secretKey := types.NamespacedName{Namespace: ns, Name: "llmkube-metal-" + joinTestNode + "-join"}
+		if err := c.Get(context.Background(), secretKey, &corev1.Secret{}); err != nil {
+			t.Errorf("refused linux join consumed the join Secret: %v", err)
+		}
+	})
+
+	t.Run("symlink to read-only target directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permission bits")
+		}
+		lin := newFakeLinux(t)
+		paths := lin.paths()
+		joinString, _ := issueJoinString(t, ns)
+
+		roDir := filepath.Join(lin.home, "nix-store-mock")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		roFile := filepath.Join(roDir, systemdAgentUnit)
+		if err := os.WriteFile(roFile, []byte("[Unit]\n"), 0o444); err != nil { //nolint:gosec // ro fixture
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0o500); err != nil { //nolint:gosec // G302: read-only dir fixture
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) }) //nolint:gosec // G302: restore test dir for cleanup
+
+		if err := os.MkdirAll(filepath.Dir(paths.Unit), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(roFile, paths.Unit); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := runMetal(t, "join", joinString, "--wait", "0", "--force")
+		if err == nil || !strings.Contains(err.Error(), "not writable") {
+			t.Fatalf("linux join on read-only symlink target: err = %v, want not writable error", err)
+		}
+		secretKey := types.NamespacedName{Namespace: ns, Name: "llmkube-metal-" + joinTestNode + "-join"}
+		if err := c.Get(context.Background(), secretKey, &corev1.Secret{}); err != nil {
+			t.Errorf("refused linux join consumed the join Secret: %v", err)
+		}
+	})
+}
+
+// TestSystemdLeaveOnDanglingUnitSymlinkRemovesCredentials pins that leave
+// never requires the unit symlink target to exist or be writable: when the
+// target is gone (e.g. a removed dotfiles file or GC'd store path), leave
+// still cleans up the token and kubeconfig and leaves the dangling link alone.
+func TestSystemdLeaveOnDanglingUnitSymlinkRemovesCredentials(t *testing.T) {
 	lin := newFakeLinux(t)
 	paths := lin.paths()
-	joinString, _ := issueJoinString(t, ns)
 
 	if err := os.MkdirAll(filepath.Dir(paths.Unit), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(lin.home, "dotfiles", "missing.service"), paths.Unit); err != nil {
+	if err := os.Symlink(filepath.Join(lin.home, "dotfiles", "gone.service"), paths.Unit); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Token, []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Kubeconfig, []byte("kc"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	_, _, err := runMetal(t, "join", joinString, "--wait", "0")
-	if err == nil || !strings.Contains(err.Error(), "dangling symlink") {
-		t.Fatalf("linux join on dangling unit symlink: err = %v, want dangling symlink error", err)
+	if _, stderr, err := runMetal(t, "leave"); err != nil {
+		t.Fatalf("linux leave with dangling unit symlink: %v\n%s", err, stderr)
 	}
-	secretKey := types.NamespacedName{Namespace: ns, Name: "llmkube-metal-" + joinTestNode + "-join"}
-	if err := c.Get(context.Background(), secretKey, &corev1.Secret{}); err != nil {
-		t.Errorf("refused linux join consumed the join Secret: %v", err)
+	for _, f := range []string{paths.Token, paths.Kubeconfig} {
+		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("credential %s after leave: %v, want removed", f, err)
+		}
+	}
+	if _, err := os.Lstat(paths.Unit); err != nil {
+		t.Errorf("dangling unit symlink after leave: %v, want still present", err)
 	}
 }

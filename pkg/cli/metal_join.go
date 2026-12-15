@@ -1414,21 +1414,21 @@ func resolveServiceWriteTarget(path string) (target string, viaSymlink bool, err
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if dest, readErr := os.Readlink(path); readErr == nil {
-				return "", true, fmt.Errorf(
+				return "", false, fmt.Errorf(
 					"%s is a dangling symlink pointing to %s; create the target file or remove the symlink",
 					path, dest,
 				)
 			}
-			return "", true, fmt.Errorf("%s is a dangling symlink; create the target file or remove the symlink", path)
+			return "", false, fmt.Errorf("%s is a dangling symlink; create the target file or remove the symlink", path)
 		}
-		return "", true, fmt.Errorf("resolve symlink %s: %w", path, err)
+		return "", false, fmt.Errorf("resolve symlink %s: %w", path, err)
 	}
 	targetInfo, err := os.Stat(resolved)
 	if err != nil {
-		return "", true, fmt.Errorf("stat symlink target %s (from %s): %w", resolved, path, err)
+		return "", false, fmt.Errorf("stat symlink target %s (from %s): %w", resolved, path, err)
 	}
 	if !targetInfo.Mode().IsRegular() {
-		return "", true, fmt.Errorf("%s is a symlink to %s, which is not a regular file", path, resolved)
+		return "", false, fmt.Errorf("%s is a symlink to %s, which is not a regular file", path, resolved)
 	}
 	return resolved, true, nil
 }
@@ -1449,8 +1449,16 @@ func checkServiceWriteTarget(path string) error {
 		)
 	}
 	name := probe.Name()
-	_ = probe.Close()
-	_ = os.Remove(name)
+	defer func() {
+		_ = probe.Close()
+		_ = os.Remove(name)
+	}()
+	if err := probe.Close(); err != nil {
+		return fmt.Errorf("close write-check probe %s: %w", name, err)
+	}
+	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove write-check probe %s: %w", name, err)
+	}
 	return nil
 }
 

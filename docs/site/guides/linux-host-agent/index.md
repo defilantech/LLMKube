@@ -184,7 +184,9 @@ agent would refuse at startup on Linux (see [Engines](#engines)):
 one of their binary flags, such as `--agent-arg mlx-server-bin=...`.
 
 Running join again replaces the unit and keeps the agent arguments it does not
-set itself. join refuses to replace a `llmkube-metal-agent.service` it did not
+set itself. When the unit path is a symlink to a regular file (for example in a
+dotfiles repository), join writes atomically to the symlink's target and keeps
+the link intact. join refuses to replace a `llmkube-metal-agent.service` it did not
 write unless `--force`, which keeps a copy under the state directory. join
 reloads systemd and reads the files `systemctl --user show
 llmkube-metal-agent.service` lists in `FragmentPath` and `DropInPaths`, as

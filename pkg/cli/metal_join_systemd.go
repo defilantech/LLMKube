@@ -819,9 +819,6 @@ func runSystemdLeave(ctx context.Context, host metalHost, out, errOut io.Writer)
 		return err
 	}
 	paths := newSystemdAgentPaths(host, unitDir)
-	if err := checkServiceWriteTarget(paths.Unit); err != nil {
-		return err
-	}
 	unit, err := readSystemdAgentUnit(ctx, host, paths.Unit)
 	if err != nil {
 		return err
