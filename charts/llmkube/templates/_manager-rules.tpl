@@ -92,6 +92,19 @@ grant them, whatever the operator watches.
   - get
   - patch
   - update
+# ModelPool spec.keepImagesPulled pins a DRA member's image puller to the nodes
+# that publish a device its resource claims can use (#2648). Without list and
+# watch on resourceslices the ModelPool controller does not start on a cluster
+# that serves resource.k8s.io/v1.
+- apiGroups:
+  - resource.k8s.io
+  resources:
+  - deviceclasses
+  - resourceslices
+  verbs:
+  - get
+  - list
+  - watch
 # Read-only, and only to tell a volume the provisioner never stamped from one
 # that is legitimately pinned elsewhere: both produce the same scheduler
 # wording, and the operator should not assert a cause it has not established.
