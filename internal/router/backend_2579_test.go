@@ -14,9 +14,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -25,10 +25,13 @@ import (
 // router's per-backend retry depends on: only a failure before the request line
 // and headers reached the connection carries ErrRequestNotSent.
 func TestDispatchMarksRequestNotSentOnlyBeforeAnyByte(t *testing.T) {
-	dispatch := func(t *testing.T, b Backend) error {
+	dispatch := func(t *testing.T, b Backend, setup ...func(*Dispatcher)) error {
 		t.Helper()
 		cfg := &Config{Backends: []Backend{b}}
 		disp := NewDispatcher(cfg)
+		for _, fn := range setup {
+			fn(disp)
+		}
 		resp, err := disp.Dispatch(context.Background(), &cfg.Backends[0],
 			http.MethodPost, "/v1/chat/completions", http.Header{}, []byte(`{"model":"x"}`))
 		if err == nil {
@@ -39,17 +42,13 @@ func TestDispatchMarksRequestNotSentOnlyBeforeAnyByte(t *testing.T) {
 	}
 
 	t.Run("connection refused", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("reserve address: %v", err)
-		}
-		addr := ln.Addr().String()
-		if err := ln.Close(); err != nil {
-			t.Fatalf("release address: %v", err)
-		}
-		err = dispatch(t, Backend{Name: "drained", Tier: "local", Address: "http://" + addr})
+		err := dispatch(t, Backend{Name: "drained", Tier: "local", Address: "http://127.0.0.1:1"},
+			func(d *Dispatcher) { refuseDials(t, d) })
 		if !errors.Is(err, ErrRequestNotSent) {
 			t.Fatalf("err = %v, want ErrRequestNotSent for a dial that wrote nothing", err)
+		}
+		if !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("err = %v, want a connection refused dial error", err)
 		}
 	})
 

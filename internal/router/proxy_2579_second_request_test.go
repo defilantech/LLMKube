@@ -26,9 +26,7 @@ import (
 // the backend again, and the next request skips it as it does today.
 func TestIssue2579RetriedDispatchFailureStillQuarantines(t *testing.T) {
 	rb := newReviveBackend(t)
-	if err := rb.start(); err != nil {
-		t.Fatalf("start member: %v", err)
-	}
+	rb.start()
 	fake := newFakeMemberController()
 	fake.setPhase("coder", modelReadyPhase)
 	fake.setPhase("judge", modelReadyPhase)
@@ -52,6 +50,7 @@ func TestIssue2579RetriedDispatchFailureStillQuarantines(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	rb.gateDispatcher(t, proxy.Dispatcher())
 	// A member still refusing once its redial grace runs out (#2647) is
 	// quarantined; a short grace keeps the test fast.
 	proxy.memberRedialInterval = 10 * time.Millisecond
@@ -112,6 +111,7 @@ func TestIssue2579SecondRequestDuringHold(t *testing.T) {
 				t.Fatalf("config: %v", err)
 			}
 			proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+			rb.gateDispatcher(t, proxy.Dispatcher())
 			if tc.endpointSource {
 				proxy.Dispatcher().SetEndpoints("coder", nil)
 			}
