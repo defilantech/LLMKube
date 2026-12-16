@@ -25,10 +25,13 @@ import (
 // router's per-backend retry depends on: only a failure before the request line
 // and headers reached the connection carries ErrRequestNotSent.
 func TestDispatchMarksRequestNotSentOnlyBeforeAnyByte(t *testing.T) {
-	dispatch := func(t *testing.T, b Backend) error {
+	dispatch := func(t *testing.T, b Backend, setup ...func(*Dispatcher)) error {
 		t.Helper()
 		cfg := &Config{Backends: []Backend{b}}
 		disp := NewDispatcher(cfg)
+		for _, fn := range setup {
+			fn(disp)
+		}
 		resp, err := disp.Dispatch(context.Background(), &cfg.Backends[0],
 			http.MethodPost, "/v1/chat/completions", http.Header{}, []byte(`{"model":"x"}`))
 		if err == nil {
@@ -39,15 +42,8 @@ func TestDispatchMarksRequestNotSentOnlyBeforeAnyByte(t *testing.T) {
 	}
 
 	t.Run("connection refused", func(t *testing.T) {
-		cfg := &Config{Backends: []Backend{{Name: "drained", Tier: "local", Address: "http://127.0.0.1:1"}}}
-		disp := NewDispatcher(cfg)
-		refuseDials(t, disp)
-		resp, err := disp.Dispatch(context.Background(), &cfg.Backends[0],
-			http.MethodPost, "/v1/chat/completions", http.Header{}, []byte(`{"model":"x"}`))
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected a dispatch error")
-		}
+		err := dispatch(t, Backend{Name: "drained", Tier: "local", Address: "http://127.0.0.1:1"},
+			func(d *Dispatcher) { refuseDials(t, d) })
 		if !errors.Is(err, ErrRequestNotSent) {
 			t.Fatalf("err = %v, want ErrRequestNotSent for a dial that wrote nothing", err)
 		}

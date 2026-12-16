@@ -30,11 +30,12 @@ import (
 
 // reviveBackend is a ModelPool member endpoint at a fixed loopback address.
 // Its listener is bound and serving for the whole test, so no other listener
-// can take the address between states; drain and start only flip whether the
-// dispatcher's DialContext refuses it. A drained member therefore refuses
-// connections the way the controller's drain does, and a started member
-// answers once. The address survives the drain so a dispatch that lands while
-// the member is gone is refused rather than sent somewhere else.
+// can take the address between states; start and drain flip whether the member
+// is up. A drained member refuses dials through the gated dispatcher
+// transports, closes connections it already accepted so none can be reused,
+// and closes the connection of any ungated client that still reaches its
+// listener. The address survives the drain so a dispatch that lands while the
+// member is gone is refused rather than sent somewhere else.
 type reviveBackend struct {
 	addr    string
 	tcpAddr *net.TCPAddr
@@ -46,6 +47,7 @@ type reviveBackend struct {
 	srv        *http.Server
 	served     chan struct{}
 	transports []*http.Transport
+	conns      map[net.Conn]struct{}
 }
 
 func newReviveBackend(t *testing.T) *reviveBackend {
@@ -59,13 +61,40 @@ func newReviveBackend(t *testing.T) *reviveBackend {
 		_ = ln.Close()
 		t.Fatalf("member address %s is not TCP", ln.Addr())
 	}
-	r := &reviveBackend{addr: ln.Addr().String(), tcpAddr: tcpAddr}
+	r := &reviveBackend{
+		addr:    ln.Addr().String(),
+		tcpAddr: tcpAddr,
+		conns:   map[net.Conn]struct{}{},
+	}
 	served := make(chan struct{})
-	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		r.calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"hi"}}]}`)
-	})}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if !r.up.Load() {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			r.calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"hi"}}]}`)
+		}),
+		ConnState: func(conn net.Conn, state http.ConnState) {
+			r.mu.Lock()
+			switch state {
+			case http.StateNew:
+				r.conns[conn] = struct{}{}
+			case http.StateClosed, http.StateHijacked:
+				delete(r.conns, conn)
+			}
+			r.mu.Unlock()
+		},
+	}
 	r.ln, r.srv, r.served = ln, srv, served
 	go func() {
 		defer close(served)
@@ -75,18 +104,27 @@ func newReviveBackend(t *testing.T) *reviveBackend {
 	return r
 }
 
-// start marks the member up, so dials to its address reach the listener.
+// start marks the member up, so dials to its address reach the handler.
 func (r *reviveBackend) start() {
 	r.up.Store(true)
 }
 
-// drain marks the member down so a dial to its address is refused, and closes
-// idle connections the dispatcher holds to the still-bound listener.
+// drain marks the member down so a dial to its address is refused, closes
+// idle connections the dispatcher holds to the still-bound listener, and
+// closes the connections it already accepted so none can serve a reused
+// request.
 func (r *reviveBackend) drain() {
 	r.up.Store(false)
 	r.mu.Lock()
 	transports := append([]*http.Transport(nil), r.transports...)
+	conns := make([]net.Conn, 0, len(r.conns))
+	for conn := range r.conns {
+		conns = append(conns, conn)
+	}
 	r.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
@@ -132,6 +170,7 @@ func (r *reviveBackend) gateTransport(t *testing.T, tr *http.Transport) {
 		if orig != nil {
 			return orig(ctx, network, addr)
 		}
+		// A zero net.Dialer is what http.Transport uses when DialContext is nil.
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 	r.mu.Lock()
@@ -596,5 +635,50 @@ func TestReviveBackendDrainRefusesAfterServing(t *testing.T) {
 	}
 	if !errors.Is(err, ErrRequestNotSent) || !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("dispatch after drain err = %v, want a not-sent connection refused error", err)
+	}
+
+	ungated := &http.Client{Timeout: time.Second}
+	resp, err = ungated.Get(rb.url() + "/v1/chat/completions")
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("ungated request after drain = %d, want the connection closed", resp.StatusCode)
+	}
+	if got := rb.calls.Load(); got != 1 {
+		t.Errorf("member handled %d requests, want 1 (the ungated request must not be served)", got)
+	}
+}
+
+// TestReviveBackendDrainClosesAcceptedConnections pins that drain closes a
+// connection the server already accepted, even before a client transport has
+// returned it to its idle pool.
+func TestReviveBackendDrainClosesAcceptedConnections(t *testing.T) {
+	rb := newReviveBackend(t)
+	conn, err := net.Dial("tcp", rb.addr)
+	if err != nil {
+		t.Fatalf("dial member: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rb.mu.Lock()
+		tracked := len(rb.conns)
+		rb.mu.Unlock()
+		if tracked == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("connection was not accepted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	rb.drain()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("connection still open after drain")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("connection still open after drain: %v", err)
 	}
 }
