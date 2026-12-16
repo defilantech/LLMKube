@@ -43,6 +43,7 @@ func TestRefusedDispatchRetrySkipsSwapDelay(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	rb.gateDispatcher(t, proxy.Dispatcher())
 	mux := http.NewServeMux()
 	proxy.Mount(mux)
 
@@ -116,6 +117,7 @@ func TestFirstHoldKeepsSwapDelay(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	rb.gateDispatcher(t, proxy.Dispatcher())
 	mux := http.NewServeMux()
 	proxy.Mount(mux)
 

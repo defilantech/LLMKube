@@ -13,80 +13,87 @@ package router
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// reviveBackend is a ModelPool member endpoint at a fixed loopback address
-// whose listener the test can close (the controller draining the member) and
-// re-open (the router re-activating it). The address survives the drain so a
-// dispatch that lands while the member is gone is refused rather than sent
-// somewhere else.
+// reviveBackend is a ModelPool member endpoint at a fixed loopback address.
+// Its listener is bound and serving for the whole test, so no other listener
+// can take the address between states; drain and start only flip whether the
+// dispatcher's DialContext refuses it. A drained member therefore refuses
+// connections the way the controller's drain does, and a started member
+// answers once. The address survives the drain so a dispatch that lands while
+// the member is gone is refused rather than sent somewhere else.
 type reviveBackend struct {
-	addr  string
-	calls atomic.Int64
+	addr    string
+	tcpAddr *net.TCPAddr
+	up      atomic.Bool
+	calls   atomic.Int64
 
-	mu  sync.Mutex
-	ln  net.Listener
-	srv *http.Server
-	// served closes when the Serve goroutine returns, so drain can wait for
-	// the listener to be closed instead of returning while Serve may still be
-	// accepting.
-	served chan struct{}
+	mu         sync.Mutex
+	ln         net.Listener
+	srv        *http.Server
+	served     chan struct{}
+	transports []*http.Transport
 }
 
 func newReviveBackend(t *testing.T) *reviveBackend {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("reserve member address: %v", err)
+		t.Fatalf("listen member address: %v", err)
 	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release reserved member address: %v", err)
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		t.Fatalf("member address %s is not TCP", ln.Addr())
 	}
-	return &reviveBackend{addr: addr}
-}
-
-// start binds the reserved address and serves one canned completion per
-// request. It fails loudly if something else took the port in between, so the
-// test cannot pass by silently sending the request nowhere.
-func (r *reviveBackend) start() error {
-	ln, err := net.Listen("tcp", r.addr)
-	if err != nil {
-		return fmt.Errorf("bind member address %s: %w", r.addr, err)
-	}
+	r := &reviveBackend{addr: ln.Addr().String(), tcpAddr: tcpAddr}
 	served := make(chan struct{})
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		r.calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"hi"}}]}`)
 	})}
-	r.mu.Lock()
 	r.ln, r.srv, r.served = ln, srv, served
-	r.mu.Unlock()
 	go func() {
 		defer close(served)
 		_ = srv.Serve(ln)
 	}()
-	return nil
+	t.Cleanup(r.close)
+	return r
 }
 
-// drain closes the listener, so a dispatch to the member is refused the way it
-// is while the controller's drain tears the pod down. It waits for the Serve
-// goroutine to return: http.Server.Close can return before Serve has closed the
-// listener, and a request landing in that window is accepted and then reset
-// instead of refused.
+// start marks the member up, so dials to its address reach the listener.
+func (r *reviveBackend) start() {
+	r.up.Store(true)
+}
+
+// drain marks the member down so a dial to its address is refused, and closes
+// idle connections the dispatcher holds to the still-bound listener.
 func (r *reviveBackend) drain() {
+	r.up.Store(false)
+	r.mu.Lock()
+	transports := append([]*http.Transport(nil), r.transports...)
+	r.mu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+}
+
+// close tears down the listener and server at the end of the test.
+func (r *reviveBackend) close() {
 	r.mu.Lock()
 	ln, srv, served := r.ln, r.srv, r.served
 	r.ln, r.srv, r.served = nil, nil, nil
@@ -99,6 +106,69 @@ func (r *reviveBackend) drain() {
 	}
 	if served != nil {
 		<-served
+	}
+}
+
+// refusedDialError is the error a closed loopback port gives Go's HTTP
+// transport: dial tcp <addr>: connect: connection refused.
+func refusedDialError(addr *net.TCPAddr) error {
+	return &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: addr,
+		Err:  os.NewSyscallError("connect", syscall.ECONNREFUSED),
+	}
+}
+
+// gateTransport makes tr refuse dials to the member's address while it is
+// drained and delegate to the transport's dialer otherwise.
+func (r *reviveBackend) gateTransport(t *testing.T, tr *http.Transport) {
+	t.Helper()
+	orig := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == r.addr && !r.up.Load() {
+			return nil, refusedDialError(r.tcpAddr)
+		}
+		if orig != nil {
+			return orig(ctx, network, addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	r.mu.Lock()
+	r.transports = append(r.transports, tr)
+	r.mu.Unlock()
+}
+
+// gateDispatcher makes d refuse the drained member's address on both its
+// keep-alive and fresh transports.
+func (r *reviveBackend) gateDispatcher(t *testing.T, d *Dispatcher) {
+	t.Helper()
+	for _, c := range []*http.Client{d.client, d.freshClient} {
+		tr, ok := c.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("dispatcher transport = %T, want *http.Transport", c.Transport)
+		}
+		r.gateTransport(t, tr)
+	}
+}
+
+// refuseDials makes d fail every dial with the error a closed port gives, so a
+// test can exercise refusal without reserving and releasing a loopback port
+// another listener could take.
+func refuseDials(t *testing.T, d *Dispatcher) {
+	t.Helper()
+	for _, c := range []*http.Client{d.client, d.freshClient} {
+		tr, ok := c.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("dispatcher transport = %T, want *http.Transport", c.Transport)
+		}
+		tr.DialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+			tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return nil, refusedDialError(tcpAddr)
+		}
 	}
 }
 
@@ -127,9 +197,7 @@ func (r *revivingMemberController) Activate(ctx context.Context, namespace, isvc
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		if err := r.backend.start(); err != nil {
-			return err
-		}
+		r.backend.start()
 	}
 	return r.fakeMemberController.Activate(ctx, namespace, isvc)
 }
@@ -188,9 +256,7 @@ func issue2579Body(t *testing.T) *strings.Reader {
 func issue2579Drained(t *testing.T) (*reviveBackend, *revivingMemberController, *Activator) {
 	t.Helper()
 	rb := newReviveBackend(t)
-	if err := rb.start(); err != nil {
-		t.Fatalf("start member: %v", err)
-	}
+	rb.start()
 	fake := newFakeMemberController()
 	fake.setPhase("coder", modelReadyPhase)
 	fake.setPhase("judge", modelReadyPhase)
@@ -236,6 +302,7 @@ func TestIssue2579DrainedResidentHeldThenServed(t *testing.T) {
 				t.Fatalf("config: %v", err)
 			}
 			proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+			rb.gateDispatcher(t, proxy.Dispatcher())
 			mux := http.NewServeMux()
 			proxy.Mount(mux)
 
@@ -299,6 +366,7 @@ func TestIssue2579DrainedResidentHoldBoundedBySwapBudget(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	rb.gateDispatcher(t, proxy.Dispatcher())
 	mux := http.NewServeMux()
 	proxy.Mount(mux)
 
@@ -402,21 +470,6 @@ func TestIssue2579ParityWrittenRequestNotRetried(t *testing.T) {
 	}
 }
 
-// refusedURL reserves a loopback address and releases it, so a dispatch to it
-// is refused at the connection the way a downed pod's is.
-func refusedURL(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve address: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release address: %v", err)
-	}
-	return "http://" + addr
-}
-
 // TestIssue2579ParityUnretriedErrorMessageUnchanged pins that a backend the
 // retry cannot serve keeps the 502 body it answered before the retry existed:
 // the same string the audit line carries.
@@ -429,7 +482,7 @@ func TestIssue2579ParityUnretriedErrorMessageUnchanged(t *testing.T) {
 		{"pool without an activator", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := Backend{Name: "coder", Tier: "local", Address: refusedURL(t)}
+			b := Backend{Name: "coder", Tier: "local", Address: "http://127.0.0.1:1"}
 			if tc.pool {
 				b.InferenceService = "coder"
 				b.Pool = issue2579Pool("coder")
@@ -443,6 +496,7 @@ func TestIssue2579ParityUnretriedErrorMessageUnchanged(t *testing.T) {
 				t.Fatalf("config: %v", err)
 			}
 			proxy := NewProxy(cfg, slog.Default())
+			refuseDials(t, proxy.Dispatcher())
 			mux := http.NewServeMux()
 			proxy.Mount(mux)
 
@@ -461,6 +515,9 @@ func TestIssue2579ParityUnretriedErrorMessageUnchanged(t *testing.T) {
 			if !strings.Contains(body, "all backends failed: upstream request: ") {
 				t.Fatalf("502 body = %q, want the cause unchanged", body)
 			}
+			if !strings.Contains(body, "connection refused") {
+				t.Fatalf("502 body = %q, want the refused dial cause", body)
+			}
 		})
 	}
 }
@@ -478,6 +535,7 @@ func TestIssue2579ParityIfIdleNeverHolds(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	proxy := NewProxy(cfg, slog.Default(), WithActivator(act))
+	rb.gateDispatcher(t, proxy.Dispatcher())
 	mux := http.NewServeMux()
 	proxy.Mount(mux)
 
@@ -501,5 +559,42 @@ func TestIssue2579ParityIfIdleNeverHolds(t *testing.T) {
 	}
 	if got := rb.calls.Load(); got != 0 {
 		t.Errorf("drained member handled %d requests, want 0", got)
+	}
+}
+
+// TestReviveBackendDrainRefusesAfterServing pins that draining a member that
+// has already served closes the idle connection the dispatcher holds, so the
+// next dispatch is refused instead of reaching the still-bound listener.
+func TestReviveBackendDrainRefusesAfterServing(t *testing.T) {
+	rb := newReviveBackend(t)
+	cfg := &Config{Backends: []Backend{{Name: "coder", Tier: "local", Address: rb.url()}}}
+	disp := NewDispatcher(cfg)
+	rb.gateDispatcher(t, disp)
+	rb.start()
+
+	dispatch := func() (*http.Response, error) {
+		return disp.Dispatch(context.Background(), &cfg.Backends[0],
+			http.MethodPost, "/v1/chat/completions", http.Header{}, []byte(`{"model":"x"}`))
+	}
+	resp, err := dispatch()
+	if err != nil {
+		t.Fatalf("dispatch while up: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status while up = %d, want 200", resp.StatusCode)
+	}
+
+	rb.drain()
+	resp, err = dispatch()
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("dispatch after drain succeeded, want a refused dial")
+	}
+	if !errors.Is(err, ErrRequestNotSent) || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("dispatch after drain err = %v, want a not-sent connection refused error", err)
 	}
 }
