@@ -11,6 +11,7 @@ You may obtain a copy of the License at
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -847,10 +850,11 @@ const modelPoolRetryAfterSeconds = "5"
 
 // extractFeatures pulls the model name, stream flag, classification, and
 // task complexity out of the inbound request. The model name comes from
-// the JSON body; the rest come from headers per the MVP header-only
-// classification mode. A body that is not valid JSON returns the parse
-// error so the caller can answer 400 instead of dispatching an empty
-// model to the rule matcher.
+// the JSON body, or from the "model" form field of a multipart/form-data
+// body, which is what OpenAI's audio and image-edit endpoints send (#2703);
+// the rest come from headers per the MVP header-only classification mode. A
+// body that does not parse returns the error so the caller can answer 400
+// instead of dispatching an empty model to the rule matcher.
 func extractFeatures(body []byte, r *http.Request, classHeader string) (RequestFeatures, bool, error) {
 	headers := make(map[string]string, len(r.Header))
 	for k, vals := range r.Header {
@@ -863,7 +867,14 @@ func extractFeatures(body []byte, r *http.Request, classHeader string) (RequestF
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
 	}
-	if err := json.Unmarshal(body, &partial); err != nil {
+	mediaType, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType == "multipart/form-data" {
+		model, stream, err := multipartFormFeatures(body, params["boundary"])
+		if err != nil {
+			return RequestFeatures{}, false, err
+		}
+		partial.Model, partial.Stream = model, stream
+	} else if err := json.Unmarshal(body, &partial); err != nil {
 		return RequestFeatures{}, false, err
 	}
 
@@ -873,6 +884,59 @@ func extractFeatures(body []byte, r *http.Request, classHeader string) (RequestF
 		TaskComplexity: strings.ToLower(headers["x-llmkube-task-complexity"]),
 		Headers:        headers,
 	}, partial.Stream, nil
+}
+
+// maxFormFieldBytes bounds how much of a multipart form field the proxy reads
+// while extracting routing features. Model ids and flags are short; a part
+// named "model" carrying more than this is not one.
+const maxFormFieldBytes = 1024
+
+// multipartFormFeatures reads the "model" and "stream" fields from a
+// multipart/form-data body without consuming it for dispatch: the caller
+// already buffered the body and forwards those same bytes upstream. Parts are
+// inspected in order and the first value of each field wins, matching what the
+// backend's own form parser will see. A body that is not valid multipart
+// returns the parse error.
+func multipartFormFeatures(body []byte, boundary string) (string, bool, error) {
+	if boundary == "" {
+		return "", false, errors.New("multipart/form-data body has no boundary")
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), boundary)
+	var model string
+	var stream bool
+	var haveModel, haveStream bool
+	for !haveModel || !haveStream {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", false, err
+		}
+		name := part.FormName()
+		// A part carrying a filename is a file upload, not a field value; a
+		// form parser puts it in the file map, so neither side reads it as
+		// model or stream.
+		field := part.FileName() == "" &&
+			((name == "model" && !haveModel) || (name == "stream" && !haveStream))
+		if !field {
+			_ = part.Close()
+			continue
+		}
+		val, err := io.ReadAll(io.LimitReader(part, maxFormFieldBytes))
+		_ = part.Close()
+		if err != nil {
+			return "", false, err
+		}
+		switch name {
+		case "model":
+			model, haveModel = string(val), true
+		case "stream":
+			stream, _ = strconv.ParseBool(strings.TrimSpace(string(val)))
+			haveStream = true
+		}
+	}
+	return model, stream, nil
 }
 
 // enforceFailClosed implements the runtime half of the fail-closed gate.
