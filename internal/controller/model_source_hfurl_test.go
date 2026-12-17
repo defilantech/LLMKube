@@ -134,7 +134,7 @@ func TestPrefetchEligibleHFForms(t *testing.T) {
 		{"https://example.com/model.gguf", true},
 		{"Qwen/Qwen3.6-35B-A3B", false}, // bare repo id is runtime-resolved, not prefetched
 		{"pvc://claim/path", false},
-		{"s3://bucket/model.gguf", false},
+		{"s3://bucket/model.gguf", true},
 	}
 	for _, tc := range cases {
 		m := &inferencev1alpha1.Model{Spec: inferencev1alpha1.ModelSpec{Source: tc.source, Prefetch: true}}

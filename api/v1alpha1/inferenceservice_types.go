@@ -414,7 +414,7 @@ type ModelCacheSpec struct {
 	// the operator does not stage, a spec.speculativeDecoding.draftModelRef or a
 	// spec.vllmConfig.speculative.model, a multiNode member with its own
 	// modelCache.claimName, or a source the downloader does not stage ahead
-	// of time (s3://).
+	// of time (a bare Hugging Face repo ID without spec.files).
 	// +optional
 	Prefetch bool `json:"prefetch,omitempty"`
 

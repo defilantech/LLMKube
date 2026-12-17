@@ -145,11 +145,13 @@ It reads the magic with `stat -f`; a custom init image whose `stat` lacks
 logs a warning, which leaves a FUSE cache unprotected across nodes.
 The filesystem type alone cannot establish cross-node locking support.
 Upgrading to a release with this change rolls every cache-backed serving pod
-once, because the downloader's command changes.
+once, because the downloader's command changes. Upgrading to a release that
+adds `s3://` prefetch also rolls cache-backed `s3://` serving pods once, because
+the FUSE refusal remedy embedded in their command changed.
 A refusal sets `ModelTransferHealthy=False` with reason
 `ModelCacheLockUnsupported`. The condition message carries the same remedy the
-downloader logs, which depends on the source kind (prefetch for HTTP/HF
-sources; storage with cross-node `flock` or a `pvc://` source for `s3://` and
+downloader logs, which depends on the source kind (prefetch for HTTP/HF and
+`s3://` sources; storage with cross-node `flock` or a `pvc://` source for
 local sources).
 
 For HTTP/HF sources, set `spec.modelCache.prefetch: true` on every
@@ -166,8 +168,8 @@ replacement. Serving pods wait for successful staging into their claim,
 then mount the cache read-only. See
 [Letting the service require a prefetch](#letting-the-service-require-a-prefetch).
 
-`s3://` and local sources do not support prefetch. Use storage with cross-node
-`flock` support, or stage the files separately and use a `pvc://` source. The
+Local sources do not support prefetch. Use storage with cross-node `flock`
+support, or stage the file separately and use a `pvc://` source. The
 operator runs one prefetch stager at a time per cache directory and claim, so
 separate Models sharing a cache key take turns (see
 [Prefetch](#prefetch-eager-download)); avoid writers it does not manage, such
@@ -439,7 +441,7 @@ Two conditions report what the field could not do:
 
 - `PrefetchSkipped=True` (reason `SourceNotPrefetchable`): `spec.prefetch`
   is set on a source the downloader does not stage (local paths, `pvc://`,
-  `oci://`, `s3://`).
+  `oci://`).
 - `PrefetchTargetMismatch=True` (reason `ClaimMismatch`): a referencing
   service mounts a claim the Model was not staged into, so that service
   downloads at serve time. Once a download has completed the operator does
@@ -559,7 +561,8 @@ With the field set:
   (the draft is not prefetched, so its downloader would run on the serving
   node), a `multiNode` member with its own `modelCache.claimName` (that
   member's pod mounts a claim the prefetch does not fill), and a source the
-  downloader does not stage ahead of time (`s3://`).
+  downloader does not stage ahead of time (a bare Hugging Face repo ID without
+  `spec.files`).
   The field is `PrefetchNotApplicable`, and not waited for, only where
   nothing downloads at serve time: Metal, `pvc://`, `oci://` and local
   sources.
@@ -620,9 +623,9 @@ then delete the Job to retry.
 
 Limitations:
 
-- Prefetch applies to remote sources (`https://`, `hf://`, and a bare
-  repository ID with `spec.files`). Local paths, `pvc://`, `oci://` and
-  `s3://` sources set `PrefetchSkipped` instead.
+- Prefetch applies to remote sources (`https://`, `hf://`, `s3://`, and a bare
+  repository ID with `spec.files`). Local paths, `pvc://` and `oci://` sources
+  set `PrefetchSkipped` instead.
 - In `perService` cache mode the operator-created `<isvc>-model-cache`
   claim binds where the first consumer schedules. A Model-level
   `spec.prefetch` targets the shared cache there and is reported as a

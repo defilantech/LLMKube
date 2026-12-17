@@ -1421,7 +1421,7 @@ func (r *ModelReconciler) deleteOwnedPrefetchJob(ctx context.Context, model *inf
 // setPrefetchSkipped records that spec.prefetch is set on a source the
 // downloader does not stage, and says so once as an event.
 func (r *ModelReconciler) setPrefetchSkipped(model *inferencev1alpha1.Model) {
-	msg := fmt.Sprintf("spec.prefetch is set but source %q is not a remote artifact the downloader stages; local paths, pvc://, oci:// and s3:// sources are served without a prefetch", model.Spec.Source)
+	msg := fmt.Sprintf("spec.prefetch is set but source %q is not a remote artifact the downloader stages; local paths, pvc:// and oci:// sources are served without a prefetch", model.Spec.Source)
 	changed := meta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
 		Type:               ConditionPrefetchSkipped,
 		Status:             metav1.ConditionTrue,

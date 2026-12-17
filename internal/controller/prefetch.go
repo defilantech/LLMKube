@@ -138,20 +138,23 @@ func modelCacheClaimName(model *inferencev1alpha1.Model) string {
 }
 
 // prefetchableSource reports whether the Model's source is a remote artifact
-// the downloader stack can stage ahead of time (http/https/hf, or a bare
-// repo ID with spec.files). Local paths, pvc://, oci:// and s3:// sources
-// are not prefetched.
+// the downloader stack can stage ahead of time (http/https/hf, s3, or a bare
+// repo ID with spec.files). Local paths, pvc:// and oci:// sources are not
+// prefetched.
 func prefetchableSource(model *inferencev1alpha1.Model) bool {
 	if model == nil {
 		return false
 	}
 	// A source is prefetchable when it normalizes to a fetchable http(s) URL:
 	// hf:// and huggingface.co repo URLs become resolve URLs, direct file URLs
-	// stay as-is, while bare org/name (runtime-resolved), local paths, pvc://
-	// and s3:// do not. Checking the normalized scheme directly preserves the
+	// stay as-is, while bare org/name (runtime-resolved), local paths and
+	// pvc:// do not. Checking the normalized scheme directly preserves the
 	// original semantics without depending on isRemoteHTTPSource's repo-vs-file
 	// classification.
 	if model.Spec.Source == "" && len(model.Spec.Files) > 0 {
+		return true
+	}
+	if isS3Source(model.Spec.Source) {
 		return true
 	}
 	normalized := normalizeHFSource(model.Spec.Source)

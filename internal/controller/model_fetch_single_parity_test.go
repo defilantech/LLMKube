@@ -1454,7 +1454,7 @@ func parityFUSERemedyByKind(t *testing.T) {
 	}{
 		{"s3", fetchFixture{source: "s3://bucket/model.gguf", kind: modelfetch.SourceKindS3,
 			useCache: true, refresh: RefreshPolicyIfNotPresent},
-			fetchEnv{"AWS_ENDPOINT_URL": srv.URL, "AWS_REGION": "us-east-1"}, cacheLockRemedyS3},
+			fetchEnv{"AWS_ENDPOINT_URL": srv.URL, "AWS_REGION": "us-east-1"}, cacheLockRemedyPrefetch},
 		{"local", fetchFixture{source: "/tmp/model.gguf", kind: modelfetch.SourceKindLocal,
 			useCache: true, refresh: RefreshPolicyIfNotPresent, localSource: "/tmp/model.gguf"},
 			nil, cacheLockRemedyLocal},
@@ -1804,7 +1804,6 @@ func TestFetchParity_DiagnosticErrors(t *testing.T) {
 func TestFetchParity_FUSERemedyStrings(t *testing.T) {
 	for _, tc := range []struct{ name, goRemedy, shellRemedy string }{
 		{"prefetch", modelfetch.RemedyPrefetch, cacheLockRemedyPrefetch},
-		{"s3", modelfetch.RemedyS3, cacheLockRemedyS3},
 		{"local", modelfetch.RemedyLocal, cacheLockRemedyLocal},
 	} {
 		if tc.goRemedy != tc.shellRemedy {

@@ -67,6 +67,12 @@ func (r *ModelReconciler) removeOCIPrefetch(ctx context.Context, model *inferenc
 	return nil
 }
 
+// ociPrefetchSourceAllowed reports whether the Model's source is one
+// prefetchOCI publishes: HTTP(S)/HF only, without a Model modelCache block.
+func ociPrefetchSourceAllowed(model *inferencev1alpha1.Model) bool {
+	return model.Spec.ModelCache == nil && !isS3Source(model.Spec.Source) && prefetchableSource(model)
+}
+
 // OCI publication has no claim to verify or serialize. Keep its result outside
 // status.prefetch, which service controllers interpret as PVC staging records.
 func (r *ModelReconciler) reconcileOCIPrefetch(ctx context.Context, model *inferencev1alpha1.Model) (ctrl.Result, error) {
@@ -81,7 +87,7 @@ func (r *ModelReconciler) reconcileOCIPrefetch(ctx context.Context, model *infer
 		setOCIPrefetchCondition(model, ConditionProgressing, metav1.ConditionFalse, reason, message)
 		return ctrl.Result{}, nil
 	}
-	if model.Spec.ModelCache != nil || !prefetchableSource(model) {
+	if !ociPrefetchSourceAllowed(model) {
 		return fail("InvalidOCIPrefetch", "prefetchOCI requires an HTTP(S)/HF source, and no Model modelCache configuration")
 	}
 	if _, err := ocipublish.Destination(spec.Image); err != nil {

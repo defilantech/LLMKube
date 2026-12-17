@@ -741,7 +741,7 @@ func buildModelInitCommand(isLocal, isS3, useCache, isHFAuth, withSHA256 bool, r
 		// The prologue takes the lock after the mkdir, which it needs, and
 		// before any sweep or transfer; on FUSE a serving pod takes neither
 		// and may only read a warm cache. See cacheStagingPrologue.
-		mkcache := cacheStagingPrologue(cacheLockRemedy(isS3, isLocal))
+		mkcache := cacheStagingPrologue(cacheLockRemedy(isLocal))
 		// Every transfer starts with this, so a serving pod on FUSE refuses
 		// before it writes anything.
 		staged := `llmkube_stage_allowed "${MODEL_PATH##*/}" || exit 1; `
@@ -1126,12 +1126,11 @@ func unlessFUSEReader(cmd string) string {
 // (#2251). A remedy must not contain another as a substring.
 const (
 	cacheLockRemedyPrefetch = "set spec.modelCache.prefetch: true on every InferenceService using this claim, or use storage with cross-node flock support"
-	cacheLockRemedyS3       = "s3:// sources do not support prefetch; use storage with cross-node flock support, or pre-stage the files and use a pvc:// source"
 	cacheLockRemedyLocal    = "local sources do not support prefetch; use storage with cross-node flock support, or pre-stage the file and use a pvc:// source"
 )
 
 // cacheLockRemedies lists every remedy cacheLockRemedy can return.
-var cacheLockRemedies = []string{cacheLockRemedyPrefetch, cacheLockRemedyS3, cacheLockRemedyLocal}
+var cacheLockRemedies = []string{cacheLockRemedyPrefetch, cacheLockRemedyLocal}
 
 // cacheLockRemedyFallback is the condition's remedy when the termination
 // message does not carry one of cacheLockRemedies (a log tail cut before it).
@@ -1139,11 +1138,8 @@ const cacheLockRemedyFallback = "the model-downloader log names the remedy for t
 
 // cacheLockRemedy returns the remedy an init script prints when it refuses to
 // stage on a FUSE cache.
-func cacheLockRemedy(isS3, isLocal bool) string {
-	switch {
-	case isS3:
-		return cacheLockRemedyS3
-	case isLocal:
+func cacheLockRemedy(isLocal bool) string {
+	if isLocal {
 		return cacheLockRemedyLocal
 	}
 	return cacheLockRemedyPrefetch
@@ -1658,7 +1654,7 @@ func buildMultiFileInitCommand(useCache, isS3, isHFAuth, withSHA256, concurrent 
 func multiFileInitCommand(useCache, isS3, isHFAuth, withSHA256, concurrent bool, refreshPolicy string, mixed bool) string {
 	// See cacheStagingPrologue: a serving pod on FUSE only reads a warm
 	// cache, and llmkube_prepare_download refuses its transfers.
-	prefix := cacheStagingPrologue(cacheLockRemedy(isS3, false)) +
+	prefix := cacheStagingPrologue(cacheLockRemedy(false)) +
 		`llmkube_prepare_download() { llmkube_stage_allowed "$rel" || return 1; mkdir -p "$(dirname "$dest")"; }; `
 	sweep := `if ! llmkube_fuse_reader; then find "$CACHE_DIR" -name '*.tmp' -delete; fi`
 	if !useCache {

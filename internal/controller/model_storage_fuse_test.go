@@ -252,8 +252,8 @@ func runMultiFileFUSEWarmCacheCase(t *testing.T, realStat, policy string, s3, co
 			t.Fatalf("unsafe FUSE staging succeeded: %s", out)
 		}
 		assertCacheLockCondition(t, out)
-		if s3 && (!strings.Contains(out, "s3:// sources do not support prefetch") || strings.Contains(out, "set spec.modelCache.prefetch")) {
-			t.Errorf("S3 staging error gives an unsupported remedy: %s", out)
+		if s3 && (!strings.Contains(out, "set spec.modelCache.prefetch") || strings.Contains(out, "s3:// sources do not support prefetch")) {
+			t.Errorf("S3 staging error does not give the prefetch remedy: %s", out)
 		}
 	} else if err != nil {
 		t.Fatalf("warm FUSE cache failed: %v\n%s", err, out)
@@ -414,7 +414,7 @@ func TestCacheLockRemedyLogMatchesCondition(t *testing.T) {
 		want   string
 	}{
 		{"http", "https://example.invalid/org/repo", nil, cacheLockRemedyPrefetch},
-		{"s3", "s3://bucket/prefix", s3TestEnv("http://127.0.0.1:1"), cacheLockRemedyS3},
+		{"s3", "s3://bucket/prefix", s3TestEnv("http://127.0.0.1:1"), cacheLockRemedyPrefetch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			model := &inferencev1alpha1.Model{
