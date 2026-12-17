@@ -127,8 +127,9 @@ MIG partition is enforced by the hardware.
 that run *at the same time*. A ModelPool solves the opposite problem: several
 models that each want the whole slot, but are not needed simultaneously. At most
 one member, or one [group](#members-that-load-together-groups) of members, is
-resident; the rest are held at `Stopped` with `replicas: 0`, and the slot changes
-hands on demand.
+resident, unless [resident sets](#members-that-can-stay-side-by-side-resident-sets)
+let several stay; the rest are held at `Stopped` with `replicas: 0`, and the
+slot changes hands on demand.
 
 ```yaml
 apiVersion: inference.llmkube.dev/v1alpha1
@@ -174,8 +175,8 @@ These conditions report the pool's health:
 
 | Condition | Meaning |
 | --- | --- |
-| `MembersValid` | every `inferenceServiceRef` resolves, no member sets `spec.autoscaling`, and no member group is named like a member. `False` / `MissingMembers` lists the names that do not exist, `False` / `MemberAutoscaling` the autoscaled members, `False` / `GroupNameConflict` the clashing group names, and the pool sits `Degraded`. While invalid the pool drains nothing and holds an activated member at zero while any other member is autoscaled or still has Pods |
-| `SlotAllocated` | `True` / `Resident` names the owner, a member or a group. `False` / `Swapping` means no member is resident yet |
+| `MembersValid` | every `inferenceServiceRef` resolves, no member sets `spec.autoscaling`, no member group is named like a member, and every name in `spec.residentSets` is a member without a group or a group. `False` / `MissingMembers` lists the names that do not exist, `False` / `MemberAutoscaling` the autoscaled members, `False` / `GroupNameConflict` the clashing group names, `False` / `InvalidResidentSet` the resident-set names that are neither, and the pool sits `Degraded`. While invalid the pool drains nothing and holds an activated member at zero while any other member is autoscaled or still has Pods |
+| `SlotAllocated` | `True` / `Resident` names the owner, a member or a group, and the members or groups resident beside it. `False` / `Swapping` means no member is resident yet |
 | `SwapDeferred` | a swap is being held off rather than performed |
 | `MetalSupported` | whether the members are Kubernetes GPU-gated or Apple-metal backed |
 | `ExternallyScaled` | set only once something other than LLMKube scales up a held member. `True` / `ExternalFieldManager` names the member and the tool; see [GitOps](#gitops-leave-replicas-to-the-pool) |
@@ -616,6 +617,63 @@ stays `Pending` and the pool waits in `Swapping` until the router's
 A group name must not equal a member's name: `spec.default` and the status
 fields name an owner by one string. A pool with such a group is `Degraded` with
 `MembersValid=False` / `GroupNameConflict`.
+
+### Members that can stay side by side: resident sets
+
+A group says which members must be resident together. `spec.residentSets` says
+which members and groups *may* be: a request for a member then unloads only the
+residents that cannot stay beside it, not everything that is resident.
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelPool
+spec:
+  swapPolicy: reclaim
+  default: large
+  members:
+    - inferenceServiceRef: { name: large }          # both GPUs
+    - inferenceServiceRef: { name: large-one-gpu }  # the same model on one GPU
+    - inferenceServiceRef: { name: medium }         # one GPU
+    - inferenceServiceRef: { name: speech-to-text }
+      group: speech
+    - inferenceServiceRef: { name: text-to-speech }
+      group: speech
+  residentSets:
+    - names: [large, speech]
+    - names: [large-one-gpu, medium, speech]
+```
+
+- **Sets.** The members and groups of one set can be resident at the same time,
+  and so can any part of a set. A set names a member that belongs to a group by
+  its group. A member or group that shares no set with another one is never
+  resident beside it, as without sets.
+- **Activation.** A request starts only the requested member, or its whole
+  group. Every resident that shares a set with it stays; the rest is drained
+  first, under the usual idle gate. Here, with `large` resident, a request for
+  `speech` loads it beside `large`, and a request for `medium` then unloads
+  `large` and keeps `speech`.
+- **Choosing a set.** When more than one set names the requested member, the
+  pool prefers the set that unloads nothing busy, then the set that unloads the
+  fewest members, then the first in the list. A busy member is never unloaded:
+  a request that needs one to leave is held, `SwapDeferred` is `True`, or under
+  [`poolActivation: IfIdle`](#serving-on-the-warm-member-instead-of-waiting-poolactivation-ifidle)
+  it is skipped.
+- **Status.** `status.residentMember` or `status.residentGroup` names the member
+  or group last made resident, `status.coResident` the ones kept beside it, and
+  `status.members[].resident` marks every member that serves.
+- **Router.** The router serves a request for any resident member at once, even
+  while a swap that keeps it loads another member, and a swap waits only for
+  the residents it unloads to go idle. `spec.swapDelay` only applies to a swap
+  that unloads something.
+- **Reclaim.** Under `reclaim` the idle clock runs while the residents that
+  cannot stay beside `spec.default` are idle; then they are unloaded and the
+  default loads beside the rest. Under `reclaim-down` every resident must be
+  idle before the slot is released.
+- **Forcing.** While `spec.activeMember` is set the sets do not apply: only the
+  pinned member, or its group, is kept.
+
+The pool stores no memory amounts and calculates nothing. As with groups, the
+members of a set run at the same time, and you make sure that they fit.
 
 ### Serving on the warm member instead of waiting: `poolActivation: IfIdle`
 

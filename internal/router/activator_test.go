@@ -43,6 +43,8 @@ type fakeMemberController struct {
 	// phaseErr, when non-nil for a member, makes WaitReady fail with it after
 	// waitFor long, the way a failed API read does after the scale-up patched.
 	phaseErr map[string]error
+	// servingErr, when non-nil for a member, makes Serving fail with it.
+	servingErr map[string]error
 }
 
 func newFakeMemberController() *fakeMemberController {
@@ -53,6 +55,7 @@ func newFakeMemberController() *fakeMemberController {
 		activateFail: make(map[string]bool),
 		replicas:     make(map[string]int),
 		phaseErr:     make(map[string]error),
+		servingErr:   make(map[string]error),
 	}
 }
 
@@ -146,6 +149,9 @@ func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc, _
 func (f *fakeMemberController) Serving(ctx context.Context, namespace, isvc, _ string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.servingErr[isvc]; err != nil {
+		return false, err
+	}
 	return f.phase[isvc] == modelReadyPhase, nil
 }
 

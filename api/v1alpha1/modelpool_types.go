@@ -146,11 +146,25 @@ type ModelPoolMember struct {
 	Group string `json:"group,omitempty"`
 }
 
+// ModelPoolResidentSet names members and member groups that can be resident
+// at the same time.
+type ModelPoolResidentSet struct {
+	// Names lists the members (by inferenceServiceRef name) and member groups
+	// that can be resident at the same time. A member that belongs to a group
+	// is named by its group, since a group is only ever resident as a whole.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=set
+	Names []string `json:"names"`
+}
+
 // ModelPoolSpec defines the desired state of a ModelPool.
 //
 // A ModelPool names a set of member InferenceServices that share a single
 // exclusive GPU slot on one node. At most one member, or one group of members
-// (see ModelPoolMember.Group), is Ready at a time; the controller drains and
+// (see ModelPoolMember.Group), is Ready at a time, unless ResidentSets lets
+// several stay resident together; the controller drains and
 // unloads the incumbent (freeing VRAM) before the next member loads. The router-proxy fronts the members and activates a stopped
 // member on demand, so the pool presents many models behind one slot with a
 // sticky, anti-thrash swap policy.
@@ -194,6 +208,23 @@ type ModelPoolSpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=atomic
 	Members []ModelPoolMember `json:"members"`
+
+	// ResidentSets lists sets of members and member groups that can be
+	// resident at the same time; any part of a set can be resident together
+	// too. A request for a member starts only that member, or its whole group,
+	// and keeps every resident member or group that shares a set with it: only
+	// the rest is drained, under the usual idle gate. When more than one set
+	// names the requested member, the pool picks the set that unloads no busy
+	// member, then the one that unloads the fewest members, then the first in
+	// this list. A member or group that shares no set with another one is never
+	// resident beside it. The pool stores no memory amounts: as with groups,
+	// the members of a set must fit on the slot together. While activeMember is
+	// set the pool ignores the sets and keeps only the pinned member. Empty
+	// (the default) keeps one member, or one group, resident at a time.
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=atomic
+	// +optional
+	ResidentSets []ModelPoolResidentSet `json:"residentSets,omitempty"`
 
 	// Default names the member, or the member group, to warm on a cold pool
 	// (before any request has picked an owner). When empty, the first request
@@ -347,6 +378,14 @@ type ModelPoolStatus struct {
 	// is pending, PendingMember is empty.
 	// +optional
 	PendingGroup string `json:"pendingGroup,omitempty"`
+
+	// CoResident lists the members and member groups kept resident beside the
+	// slot owner (residentMember or residentGroup, or pendingMember or
+	// pendingGroup during a swap) because spec.residentSets lets them stay.
+	// Empty when the pool has no residentSets.
+	// +listType=atomic
+	// +optional
+	CoResident []string `json:"coResident,omitempty"`
 
 	// ResidentIdleSince is when the resident non-default member (for a group,
 	// every member of it) was first observed idle under the "reclaim" or

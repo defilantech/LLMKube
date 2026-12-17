@@ -15,6 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,7 +76,9 @@ type MemberController interface {
 // GPU ping-pong: a cross-model request flips the slot only once the incumbent
 // is fully idle. All swaps for a pool are serialized so at most one unit (see
 // poolRuntime.unitOf) is ever made resident at a time, mirroring the
-// controller-side exclusive-slot invariant from the request path.
+// controller-side exclusive-slot invariant from the request path. A pool with
+// resident sets (#2669) keeps the residents that share a set with a swap's
+// target: the swap waits only for the others to go idle.
 type Activator struct {
 	ctrl    MemberController
 	logger  *slog.Logger
@@ -115,6 +120,10 @@ type poolRuntime struct {
 	// the config on every Acquire.
 	groups map[string][]string
 
+	// residentSets is the pool's resident sets (BackendPool.ResidentSets),
+	// refreshed from the config on every Acquire.
+	residentSets [][]string
+
 	// resident is the unit (see unitOf) the activator believes owns the slot,
 	// or "" when the pool is cold. residentCheckedAt is when reconcileResident
 	// last verified that belief against whether the unit's members are
@@ -124,6 +133,11 @@ type poolRuntime struct {
 	resident          string
 	residentCheckedAt time.Time
 
+	// coResident holds the units resident beside resident because a resident
+	// set lets them stay (#2669). reconcileResident verifies them with
+	// resident.
+	coResident map[string]bool
+
 	// swapping is true while a background goroutine is draining + loading a new
 	// owner; swapTarget names that owner's unit. All callers wait until the swap
 	// completes so no request is dispatched to a member that is being torn down.
@@ -131,6 +145,10 @@ type poolRuntime struct {
 	// client disconnecting mid-swap never aborts an in-progress load.
 	swapping   bool
 	swapTarget string
+
+	// swapKeep names the residents the swap in flight keeps beside its target.
+	// They are not torn down, so requests for them are served during the swap.
+	swapKeep []string
 
 	// swapGen identifies the swap that currently owns the fields above. A
 	// cancelled swap's goroutine can wake up after a fresh swap for the same
@@ -195,6 +213,7 @@ func (a *Activator) runtime(p *BackendPool) *poolRuntime {
 			inflight:     make(map[string]int),
 			waiting:      make(map[string]int),
 			waitingSince: make(map[string]time.Time),
+			coResident:   make(map[string]bool),
 			change:       make(chan struct{}),
 		}
 		a.pools[key] = pr
@@ -226,6 +245,72 @@ func (pr *poolRuntime) unitMembers(unit string) []string {
 		return names
 	}
 	return []string{unit}
+}
+
+// isResident reports whether unit owns the slot or is resident beside the
+// unit that does.
+func (pr *poolRuntime) isResident(unit string) bool {
+	return unit != "" && (pr.resident == unit || pr.coResident[unit])
+}
+
+// residentUnits returns every resident unit, the owner and those beside it, in
+// the pool's member order.
+func (pr *poolRuntime) residentUnits() []string {
+	var units []string
+	for _, m := range pr.members {
+		unit := pr.unitOf(m)
+		if pr.isResident(unit) && !slices.Contains(units, unit) {
+			units = append(units, unit)
+		}
+	}
+	// A believed resident the member list does not name (pr.members is taken
+	// when the pool is first seen) still has to leave before a unit that
+	// shares no set with it loads.
+	var rest []string
+	if pr.resident != "" && !slices.Contains(units, pr.resident) {
+		rest = append(rest, pr.resident)
+	}
+	for unit := range pr.coResident {
+		if !slices.Contains(units, unit) && !slices.Contains(rest, unit) {
+			rest = append(rest, unit)
+		}
+	}
+	sort.Strings(rest)
+	return append(units, rest...)
+}
+
+// swapPlan splits the residents for a swap to target into those a resident
+// set keeps beside it and those that must be unloaded first. It makes the
+// choice the ModelPool controller makes (ResidentSetKeep), with in-flight and
+// held requests as what makes a unit busy. Without resident sets every
+// resident is unloaded. Caller holds mu.
+func (pr *poolRuntime) swapPlan(target string) (keep, unload []string) {
+	var residents []string
+	for _, unit := range pr.residentUnits() {
+		if unit != target {
+			residents = append(residents, unit)
+		}
+	}
+	keep = ResidentSetKeep(pr.residentSets, target, residents,
+		func(u string) int { return len(pr.unitMembers(u)) },
+		func(u string) bool { return !pr.unitsIdle([]string{u}) })
+	for _, unit := range residents {
+		if !slices.Contains(keep, unit) {
+			unload = append(unload, unit)
+		}
+	}
+	return keep, unload
+}
+
+// unitsIdle reports whether no member of units has a request in flight or
+// held for it.
+func (pr *poolRuntime) unitsIdle(units []string) bool {
+	for _, u := range units {
+		if pr.unitInflight(u) > 0 || pr.unitWaiting(u) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // unitInflight sums the in-flight requests across unit's members.
@@ -285,6 +370,7 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 	a.mu.Lock()
 	pr := a.runtime(p)
 	pr.groups = p.Groups
+	pr.residentSets = p.ResidentSets
 	unit := pr.unitOf(member)
 	if err := a.reconcileResident(ctx, pr, p); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep
@@ -351,7 +437,7 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 		// before patching: a request for the same member can arrive in this
 		// window, start a swap and scale the member up, and a stale deactivate
 		// landing afterwards would scale it back to zero.
-		if pr.unitWaiting(unit) == 0 && pr.resident != unit {
+		if pr.unitWaiting(unit) == 0 && !pr.isResident(unit) {
 			a.mu.Unlock()
 			go a.deactivateIfUnwanted(pr, unit)
 			return
@@ -372,8 +458,10 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 		// unwinding it. Coalesce onto it: same-model demand is always served on
 		// the warm member and never triggers a swap. A cross-model request
 		// cannot preempt the resident while it is busy; the flip happens only
-		// once the resident is fully idle (the swap branch below).
-		if !pr.swapping && pr.resident == unit {
+		// once the resident is fully idle (the swap branch below). A resident
+		// that the swap in flight keeps (#2669) is not being torn down, so it
+		// keeps serving through the swap.
+		if pr.isResident(unit) && (!pr.swapping || slices.Contains(pr.swapKeep, unit)) {
 			pr.inflight[member]++
 			prommetrics.ModelPoolCoalescedTotal.WithLabelValues(a.router, pr.pool, member).Inc()
 			a.mu.Unlock()
@@ -388,21 +476,24 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 		// resident, the requests that waited for that swap are woken together
 		// with everyone else's, and until they take the lock they show no
 		// in-flight work. Swapping it out then would load the requested member
-		// and throw it away before it served anything (#2533).
-		if !pr.swapping && pr.resident != unit {
-			incumbent := pr.resident
-			if incumbent == "" || (pr.unitInflight(incumbent) == 0 && pr.unitWaiting(incumbent) == 0) {
+		// and throw it away before it served anything (#2533). Only the
+		// residents the swap unloads must be idle: those a resident set keeps
+		// beside our unit stay, busy or not (#2669).
+		if !pr.swapping && !pr.isResident(unit) {
+			keep, unload := pr.swapPlan(unit)
+			if pr.unitsIdle(unload) {
 				// spec.swapDelay: hold the swap until member has been wanted
 				// for the delay, so a client that gives up sooner (a probe
 				// with a short timeout) never unloads the resident. A cold
-				// pool has nothing to protect and loads at once.
-				if wait := time.Until(swapAllowedAt); incumbent != "" && wait > 0 {
+				// pool, or a swap that unloads nothing, has nothing to
+				// protect and loads at once.
+				if wait := time.Until(swapAllowedAt); len(unload) > 0 && wait > 0 {
 					if delayTimer == nil {
 						delayTimer = time.NewTimer(wait)
 						delayC = delayTimer.C
 					}
 				} else {
-					a.startSwap(pr, p, incumbent, unit, holdStart, p.SwapBudget)
+					a.startSwap(pr, p, swapSource(pr.resident, unload), unit, keep, holdStart, p.SwapBudget)
 				}
 			} else if mode == PoolActivationIfIdle {
 				prommetrics.ModelPoolBusySkipsTotal.WithLabelValues(a.router, pr.pool, member).Inc()
@@ -432,6 +523,20 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 	}
 }
 
+// swapSource names the unit a swap moves the slot away from, for its metrics
+// and logs: the owner when the swap unloads it, else the first unit it
+// unloads, else none, for a load beside the residents (#2669).
+func swapSource(owner string, unload []string) string {
+	switch {
+	case len(unload) == 0:
+		return ""
+	case slices.Contains(unload, owner):
+		return owner
+	default:
+		return unload[0]
+	}
+}
+
 // startSwap launches a background goroutine that drains the incumbent unit and
 // loads every member of the target unit under the Activator's baseCtx, then
 // publishes the result. Caller holds mu; startSwap sets the swapping flag and
@@ -443,10 +548,15 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 // a target that never becomes Ready is abandoned at the deadline and the
 // resident's fast path reopens. A caller giving up does not end the swap: the
 // load keeps running so the target can come up warm for the retry.
-func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target string, holdStart time.Time, budget time.Duration) {
+//
+// keep names the residents that stay beside target: they serve through the
+// swap and are resident beside it once it completes.
+func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target string, keep []string,
+	holdStart time.Time, budget time.Duration) {
 	swapCtx, cancel := context.WithTimeout(a.baseCtx, resolveSwapDeadline(budget))
 	pr.swapping = true
 	pr.swapTarget = target
+	pr.swapKeep = keep
 	pr.swapGen++
 	gen := pr.swapGen
 	// A recorded failure stays: it belongs to an earlier swap whose waiters may
@@ -492,8 +602,10 @@ func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target
 			pr.notify()
 			return
 		}
+		kept := pr.swapKeep
 		pr.swapping = false
 		pr.swapTarget = ""
+		pr.swapKeep = nil
 		if err != nil {
 			// A cancelled swap is not a failure: only the Activator's baseCtx
 			// being cancelled reaches here (the swap context derives from it and
@@ -536,6 +648,10 @@ func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target
 			return
 		}
 		pr.resident = target
+		pr.coResident = make(map[string]bool, len(kept))
+		for _, unit := range kept {
+			pr.coResident[unit] = true
+		}
 		// The swap just found target Serving, so the belief is fresh: record
 		// the check so reconcileResident does not immediately re-check it.
 		pr.residentCheckedAt = time.Now()
@@ -576,7 +692,7 @@ func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, unit string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if pr.unitWaiting(unit) > 0 || pr.resident == unit ||
+	if pr.unitWaiting(unit) > 0 || pr.isResident(unit) ||
 		(pr.swapping && pr.swapTarget == unit) {
 		return
 	}
@@ -628,33 +744,52 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, p *B
 	// requests: those for the new resident can take it now, and left asleep
 	// they would count as waiting for it and hold off every other member's
 	// swap until their budget ran out (#2533).
-	before := pr.resident
+	before := pr.residency()
 	defer func() {
-		if pr.resident != before {
+		if pr.residency() != before {
+			a.observeResident(pr)
 			pr.notify()
 		}
 	}()
 
-	// Verify the believed resident still owns the slot. A resident unit with a
-	// member whose pod is gone (not Serving) is stale; drop the belief so it
-	// is re-derived below and the next request drives a corrective swap.
-	if pr.resident != "" {
-		serving, err := a.unitServing(ctx, pr, p, pr.resident)
+	// Verify the believed residents still hold the slot. A resident unit with
+	// a member whose pod is gone (not Serving) is stale; drop the belief so it
+	// is re-derived below and the next request drives a corrective swap. A
+	// unit resident beside the owner (#2669) that stopped serving is dropped
+	// alone; when the owner stopped, every belief is re-derived.
+	// Every check is made before the belief changes, so a failed read leaves
+	// it whole rather than units beside an owner that was dropped.
+	var stopped []string
+	for _, unit := range pr.residentUnits() {
+		serving, err := a.unitServing(ctx, pr, p, unit)
 		if err != nil {
 			return err
 		}
-		if serving {
-			return nil
+		if !serving {
+			stopped = append(stopped, unit)
 		}
-		pr.resident = ""
 	}
+	for _, unit := range stopped {
+		if pr.resident == unit {
+			pr.resident = ""
+		}
+		delete(pr.coResident, unit)
+	}
+	if pr.resident != "" {
+		return nil
+	}
+	clear(pr.coResident)
 	// No trusted resident: adopt the first unit whose members are all Serving
 	// (for example spec.default warmed after a fallback) so a request for it
 	// coalesces instead of needlessly swapping. A member that is Ready but not
 	// yet routed to is not adopted: a request for it is held by a swap whose
 	// WaitReady covers the gap (#2647). Each unit is checked once, however
 	// many of its members appear in p.Members: the checks go to the proxy's
-	// uncached client.
+	// uncached client. A pool with resident sets can have several units
+	// serving at once (#2669): the first is adopted as the owner, and each
+	// later one beside it only when one set names it with every unit already
+	// adopted. A serving unit no set lets stay is one the controller is
+	// draining.
 	seen := make(map[string]bool, len(p.Members))
 	for _, m := range p.Members {
 		unit := pr.unitOf(m)
@@ -666,13 +801,33 @@ func (a *Activator) reconcileResident(ctx context.Context, pr *poolRuntime, p *B
 		if err != nil {
 			return err
 		}
-		if serving {
+		if !serving {
+			continue
+		}
+		if pr.resident == "" {
 			pr.resident = unit
-			break
+			if len(p.ResidentSets) == 0 {
+				break
+			}
+			continue
+		}
+		if residentSetHolds(p.ResidentSets, append(pr.residentUnits(), unit)) {
+			pr.coResident[unit] = true
 		}
 	}
 	a.observeResident(pr)
 	return nil
+}
+
+// residency renders the believed residents as one comparable string. Caller
+// holds mu.
+func (pr *poolRuntime) residency() string {
+	units := make([]string, 0, len(pr.coResident))
+	for unit := range pr.coResident {
+		units = append(units, unit)
+	}
+	sort.Strings(units)
+	return pr.resident + "|" + strings.Join(units, ",")
 }
 
 // unitServing reports whether every member of unit is Serving. It stops at
@@ -702,7 +857,21 @@ func (a *Activator) InvalidateResident(p *BackendPool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pr, ok := a.pools[p.Namespace+"/"+p.Name]
-	if !ok || pr.swapping {
+	if !ok {
+		return
+	}
+	if pr.swapping {
+		// A resident the swap keeps (#2669) is served while the swap runs. One
+		// that refused a dispatch is no longer believed resident: its requests
+		// wait the swap out, and the resync after it re-derives the belief.
+		unit := pr.unitOf(p.Member)
+		if slices.Contains(pr.swapKeep, unit) {
+			pr.swapKeep = slices.DeleteFunc(slices.Clone(pr.swapKeep), func(u string) bool { return u == unit })
+			delete(pr.coResident, unit)
+			if pr.resident == unit {
+				pr.resident = ""
+			}
+		}
 		return
 	}
 	pr.residentCheckedAt = time.Time{}
@@ -731,8 +900,8 @@ func (a *Activator) observeResident(pr *poolRuntime) {
 		}
 		prommetrics.ModelPoolResident.WithLabelValues(pr.namespace, pr.pool, m).Set(val)
 	}
-	if pr.resident != "" {
-		for _, m := range pr.unitMembers(pr.resident) {
+	for _, unit := range pr.residentUnits() {
+		for _, m := range pr.unitMembers(unit) {
 			prommetrics.ModelPoolResident.WithLabelValues(pr.namespace, pr.pool, m).Set(1.0)
 		}
 	}

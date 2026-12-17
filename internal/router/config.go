@@ -324,6 +324,14 @@ type BackendPool struct {
 	// ModelPool.spec.members[].group; empty when the pool has no groups.
 	Groups map[string][]string `json:"groups,omitempty"`
 
+	// ResidentSets lists the sets of units (members without a group, and
+	// groups) that can be resident at the same time. A swap keeps the
+	// residents that share a set with its target, so the proxy waits only for
+	// the others to go idle, and serves a kept resident while the swap runs.
+	// Compiled from ModelPool.spec.residentSets; empty when the pool has none,
+	// which keeps one unit resident at a time.
+	ResidentSets [][]string `json:"residentSets,omitempty"`
+
 	// SwapBudget bounds how long the proxy holds a cross-model request open
 	// while it drains the incumbent and cold-loads this member, decoupled from
 	// the response-header (generation) timeout so a slow cold load does not
