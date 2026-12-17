@@ -1,0 +1,31 @@
+suite: orphan-cache-grace-period operator flag
+templates:
+  - deployment.yaml
+
+tests:
+  # The orphan cache sweep (#2169) removes cached files, so it is off unless
+  # a grace period is set.
+  - it: leaves the sweep off by default
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --orphan-cache-grace-period=
+          any: true
+
+  - it: renders a configured grace period
+    set:
+      controllerManager.orphanCacheGracePeriod: 168h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --orphan-cache-grace-period=168h
+
+  # `helm upgrade --reuse-values` from an older chart has no value.
+  - it: omits the flag when the value is unset
+    set:
+      controllerManager.orphanCacheGracePeriod: null
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --orphan-cache-grace-period=
+          any: true
