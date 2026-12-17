@@ -4,8 +4,8 @@ description: >-
   The Kubernetes operator for self-hosted LLM inference. Run models across
   NVIDIA, Apple Silicon, and AMD from one spec.
 type: application
-version: 0.11.3
-appVersion: 0.11.3
+version: 0.11.4
+appVersion: 0.11.4
 keywords:
   - llm
   - kubernetes
