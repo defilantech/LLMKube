@@ -268,8 +268,8 @@ type prefetchTarget struct {
 	claim string
 	// own marks the Model's own target, the one that gates Ready.
 	own bool
-	// requestedBy lists the InferenceServices whose modelCache.prefetch
-	// asked for this claim.
+	// requestedBy lists the InferenceServices whose modelCache.prefetch or
+	// Strict network isolation asked for this claim.
 	requestedBy []string
 }
 
@@ -301,7 +301,7 @@ func (r *ModelReconciler) prefetchTargets(model *inferencev1alpha1.Model, servic
 		}
 	}
 	for _, ref := range services {
-		if !ref.cache.prefetchRequested() {
+		if !ref.prefetch {
 			continue
 		}
 		// The same classification the service applies: a request its pods
@@ -379,6 +379,8 @@ func resolveOwnPrefetchClaim(model *inferencev1alpha1.Model, services []referenc
 type referencedService struct {
 	svc   *inferencev1alpha1.InferenceService
 	cache effectiveModelCache
+	// prefetch is serviceRequestsPrefetch resolved for this service.
+	prefetch bool
 }
 
 // referencingServices lists the InferenceServices whose modelRef names the
@@ -394,7 +396,12 @@ func (r *ModelReconciler) referencingServices(ctx context.Context, model *infere
 		if svc.Spec.ModelRef != model.Name {
 			continue
 		}
-		out = append(out, referencedService{svc: svc, cache: resolveEffectiveModelCache(svc, model)})
+		cache := resolveEffectiveModelCache(svc, model)
+		out = append(out, referencedService{
+			svc:      svc,
+			cache:    cache,
+			prefetch: serviceRequestsPrefetch(svc, model, cache, r.NetworkIsolation, r.ModelCachePath),
+		})
 	}
 	return out, nil
 }
@@ -594,7 +601,7 @@ func (r *ModelReconciler) reconcilePrefetchState(ctx context.Context, model *inf
 	}
 	requested := wantsOwn
 	for _, ref := range services {
-		requested = requested || ref.cache.prefetchRequested()
+		requested = requested || ref.prefetch
 	}
 	if !requested {
 		if listErr != nil {
@@ -960,7 +967,7 @@ func prefetchSharedCacheClass(model *inferencev1alpha1.Model, operatorClass stri
 // found the staged files missing, which is a request to stage again.
 func (r *ModelReconciler) restageRequested(services []referencedService, claim string) bool {
 	for _, ref := range services {
-		if !ref.cache.prefetchRequested() || ref.cache.pvcName(r.ModelCacheMode) != claim {
+		if !ref.prefetch || ref.cache.pvcName(r.ModelCacheMode) != claim {
 			continue
 		}
 		if serviceReportsPrefetchedFilesMissing(ref.svc) {
@@ -1421,7 +1428,7 @@ func (r *ModelReconciler) deleteOwnedPrefetchJob(ctx context.Context, model *inf
 // setPrefetchSkipped records that spec.prefetch is set on a source the
 // downloader does not stage, and says so once as an event.
 func (r *ModelReconciler) setPrefetchSkipped(model *inferencev1alpha1.Model) {
-	msg := fmt.Sprintf("spec.prefetch is set but source %q is not a remote artifact the downloader stages; local paths, pvc://, oci:// and s3:// sources are served without a prefetch", model.Spec.Source)
+	msg := fmt.Sprintf("spec.prefetch is set but source %q is not a remote artifact the downloader stages; local paths, pvc:// and oci:// sources are served without a prefetch", model.Spec.Source)
 	changed := meta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
 		Type:               ConditionPrefetchSkipped,
 		Status:             metav1.ConditionTrue,
@@ -1449,7 +1456,7 @@ func (r *ModelReconciler) setPrefetchTargetMismatch(model *inferencev1alpha1.Mod
 	}
 	var mismatched []string
 	for _, ref := range services {
-		claim, ok := unprefetchedConsumerClaim(ref.cache, model, r.ModelCacheMode, r.ModelCachePath)
+		claim, ok := unprefetchedConsumerClaim(ref.cache, model, r.ModelCacheMode, r.ModelCachePath, ref.prefetch)
 		if !ok {
 			continue
 		}

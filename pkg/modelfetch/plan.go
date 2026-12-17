@@ -87,8 +87,6 @@ const RefreshPolicyOnChange = "OnChange"
 const (
 	RemedyPrefetch = "set spec.modelCache.prefetch: true on every InferenceService using this claim, " +
 		"or use storage with cross-node flock support"
-	RemedyS3 = "s3:// sources do not support prefetch; use storage with cross-node flock support, " +
-		"or pre-stage the files and use a pvc:// source"
 	RemedyLocal = "local sources do not support prefetch; use storage with cross-node flock support, " +
 		"or pre-stage the file and use a pvc:// source"
 )
@@ -168,10 +166,7 @@ func (p *Plan) onChange() bool {
 
 // remedy is the ModelCacheLockUnsupported remedy for this plan's source kind.
 func (p *Plan) remedy() string {
-	switch p.SourceKind {
-	case SourceKindS3:
-		return RemedyS3
-	case SourceKindLocal:
+	if p.SourceKind == SourceKindLocal {
 		return RemedyLocal
 	}
 	return RemedyPrefetch

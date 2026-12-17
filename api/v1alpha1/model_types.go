@@ -208,15 +208,16 @@ type ModelSpec struct {
 	// +optional
 	ReclaimPolicy string `json:"reclaimPolicy,omitempty"`
 
-	// Prefetch, when true on a remote (http/https/hf) source, makes the
+	// Prefetch, when true on a remote (http/https/hf/s3) source, makes the
 	// operator download the artifact into a model cache PVC ahead of any
 	// InferenceService, via an owner-ref'd Job that reuses the serving
 	// init-container download stack. The Model reads Downloading until the
 	// Job completes and Ready after it, so a referencing service starts from
 	// a cache hit. With prefetchOCI set, the Job publishes to a registry instead
 	// and consumers use a separate oci:// Model with the published digest.
-	// A glob in spec.files is expanded from the repository
-	// listing before the Job is built, as the serving path expands it.
+	// A glob in spec.files is expanded from the repository listing for
+	// Hugging Face repo sources before the Job is built, as the serving path
+	// expands it; other sources, such as s3://, must list concrete paths.
 	//
 	// The Job stages into spec.modelCache.claimName when set. Otherwise the
 	// target is inferred: the single modelCache.claimName the referencing
@@ -228,9 +229,8 @@ type ModelSpec struct {
 	// for its own staging with modelCache.prefetch, which also holds its
 	// rollout until the weights are in place.
 	//
-	// A source the downloader does not stage (local paths, pvc://, oci://,
-	// s3://) is reported by the PrefetchSkipped condition rather than
-	// prefetched.
+	// A source the downloader does not stage (local paths, pvc://, oci://)
+	// is reported by the PrefetchSkipped condition rather than prefetched.
 	// +optional
 	Prefetch bool `json:"prefetch,omitempty"`
 

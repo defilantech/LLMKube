@@ -836,7 +836,8 @@ var _ = Describe("prefetchGate classification", func() {
 			s.Spec.SpeculativeDecoding = &inferencev1alpha1.SpeculativeDecodingSpec{Type: "draft-simple", DraftModelRef: "draft"}
 		}, true, true, ReasonPrefetchUnsupported),
 		Entry("caching disabled on the operator", "", https, nil, true, true, ReasonPrefetchUnsupported),
-		Entry("a source the downloader does not stage ahead of time", "/models", "s3://bucket/llama.gguf", nil, true, true, ReasonPrefetchUnsupported),
+		Entry("a bare HF repo ID without spec.files", "/models", "Qwen/Qwen2.5-0.5B-Instruct", nil, true, true, ReasonPrefetchUnsupported),
+		Entry("an s3 source on a staging runtime", "/models", "s3://bucket/llama.gguf", nil, true, false, ReasonWaitingForPrefetch),
 		Entry("a pre-staged pvc:// source", "/models", "pvc://staged/llama.gguf", nil, false, false, ReasonPrefetchNotApplicable),
 		Entry("a stageable source on a staging runtime", "/models", https, nil, true, false, ReasonWaitingForPrefetch),
 	)

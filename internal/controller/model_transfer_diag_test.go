@@ -463,7 +463,7 @@ func TestMatchModelTransferFailure_CacheLockRemedyFromMessage(t *testing.T) {
 		want string
 	}{
 		{"prefetchable source", "ERROR: ModelCacheLockUnsupported: FUSE cache cannot guarantee cross-node file locking for staging a.safetensors; " + cacheLockRemedyPrefetch, cacheLockRemedyPrefetch},
-		{"s3 source", "ERROR: ModelCacheLockUnsupported: FUSE cache cannot guarantee cross-node file locking for staging a.safetensors; " + cacheLockRemedyS3, cacheLockRemedyS3},
+		{"s3 source", "ERROR: ModelCacheLockUnsupported: FUSE cache cannot guarantee cross-node file locking for staging a.safetensors; " + cacheLockRemedyPrefetch, cacheLockRemedyPrefetch},
 		{"remedy cut from the log tail", "ERROR: ModelCacheLockUnsupported: FUSE cache cannot guarantee", cacheLockRemedyFallback},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

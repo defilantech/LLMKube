@@ -703,7 +703,7 @@ func TestNetworkIsolationMetalRelayAndLegacy(t *testing.T) {
 	}
 }
 
-func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
+func TestNetworkIsolationStrictAutoPrefetchGate(t *testing.T) {
 	c, _, _ := sharedTestEnv(t, baseCRDPath)
 	ctx := context.Background()
 	ns := testNS
@@ -755,21 +755,31 @@ func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
 		t.Fatalf("reconcile Strict unprefetched remote: %v", err)
 	}
 
-	// Must block Deployment creation rather than launching a pod that hangs on egress.
+	// Holds Deployment creation and requests the prefetch instead of launching
+	// a pod that hangs on default-deny egress.
 	dep := &appsv1.Deployment{}
 	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: ns}, dep); !apierrors.IsNotFound(err) {
-		t.Errorf("expected Deployment not to be created when PrefetchRequired blocks Strict service, got err=%v", err)
+		t.Errorf("expected Deployment not to be created while Strict auto-prefetch is pending, got err=%v", err)
 	}
 	updated := &inferencev1alpha1.InferenceService{}
 	if err := c.Get(ctx, req.NamespacedName, updated); err != nil {
 		t.Fatalf("get InferenceService: %v", err)
 	}
-	if updated.Status.Phase != PhaseFailed {
-		t.Errorf("Phase = %q, want %q", updated.Status.Phase, PhaseFailed)
+	if updated.Status.Phase != "Pending" {
+		t.Errorf("Phase = %q, want Pending while auto-prefetch is pending", updated.Status.Phase)
 	}
-	assertCondition(t, updated.Status.Conditions, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationPrefetchRequired)
-	if got := testutil.ToFloat64(llmkubemetrics.InferenceServiceNetworkIsolated.WithLabelValues(isvc.Name, ns, metricModePrefetchRequired)); got != 0 {
-		t.Errorf("prefetch_required metric = %v, want 0", got)
+	if updated.Status.SchedulingStatus != ReasonWaitingForPrefetch {
+		t.Errorf("SchedulingStatus = %q, want %q", updated.Status.SchedulingStatus, ReasonWaitingForPrefetch)
+	}
+	assertCondition(t, updated.Status.Conditions, metav1.ConditionTrue, inferencev1alpha1.ReasonNetworkIsolationEnforced)
+	if cond := meta.FindStatusCondition(updated.Status.Conditions, ConditionModelPrefetched); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonWaitingForPrefetch {
+		t.Errorf("ModelPrefetched condition = %+v, want False/%s", cond, ReasonWaitingForPrefetch)
+	}
+	if v, ok := networkIsolatedSeries(t, isvc.Name, ns, metricModeStrict); !ok || v != 1 {
+		t.Errorf("strict metric = %v (present=%v), want 1", v, ok)
+	}
+	if _, ok := networkIsolatedSeries(t, isvc.Name, ns, metricModePrefetchRequired); ok {
+		t.Errorf("prefetch_required metric series exists for an auto-prefetching service")
 	}
 
 	// Switching to IngressOnly unblocks Deployment creation and reconciles IngressOnly policy.

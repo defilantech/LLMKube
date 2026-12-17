@@ -138,20 +138,23 @@ func modelCacheClaimName(model *inferencev1alpha1.Model) string {
 }
 
 // prefetchableSource reports whether the Model's source is a remote artifact
-// the downloader stack can stage ahead of time (http/https/hf, or a bare
-// repo ID with spec.files). Local paths, pvc://, oci:// and s3:// sources
-// are not prefetched.
+// the downloader stack can stage ahead of time (http/https/hf, s3, or a bare
+// repo ID with spec.files). Local paths, pvc:// and oci:// sources are not
+// prefetched.
 func prefetchableSource(model *inferencev1alpha1.Model) bool {
 	if model == nil {
 		return false
 	}
 	// A source is prefetchable when it normalizes to a fetchable http(s) URL:
 	// hf:// and huggingface.co repo URLs become resolve URLs, direct file URLs
-	// stay as-is, while bare org/name (runtime-resolved), local paths, pvc://
-	// and s3:// do not. Checking the normalized scheme directly preserves the
+	// stay as-is, while bare org/name (runtime-resolved), local paths and
+	// pvc:// do not. Checking the normalized scheme directly preserves the
 	// original semantics without depending on isRemoteHTTPSource's repo-vs-file
 	// classification.
 	if model.Spec.Source == "" && len(model.Spec.Files) > 0 {
+		return true
+	}
+	if isS3Source(model.Spec.Source) {
 		return true
 	}
 	normalized := normalizeHFSource(model.Spec.Source)
@@ -235,14 +238,60 @@ func serviceReportsPrefetchedFilesMissing(isvc *inferencev1alpha1.InferenceServi
 	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == ReasonPrefetchedFilesMissing
 }
 
+// strictIsolationPrefetchNeeded reports whether isvc resolves to Strict
+// network isolation and its Model's pods would download weights over the
+// network at serve time, so the service needs a prefetch before its pod can
+// start. Pre-staged sources, Metal, multiNode and operator-permitted
+// additionalEgress are excluded. It says nothing about whether prefetch can
+// be honoured; classifyPrefetchRequest decides that.
+func strictIsolationPrefetchNeeded(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, cfg NetworkIsolationConfig) bool {
+	if isvc == nil || model == nil || isMetalModel(model) || isvc.Spec.MultiNode != nil {
+		return false
+	}
+	decision := resolveNetworkIsolationDecision(isvc, cfg)
+	if decision.mode != inferencev1alpha1.NetworkIsolationStrict {
+		return false
+	}
+	if isPVCSource(model.Spec.Source) || isOCISource(model.Spec.Source) || isLocalSource(model.Spec.Source) {
+		return false
+	}
+	if decision.allowOverrides && isvc.Spec.NetworkIsolation != nil && len(isvc.Spec.NetworkIsolation.AdditionalEgress) > 0 {
+		return false
+	}
+	return true
+}
+
+// serviceRequestsPrefetch reports whether a service asks for a prefetch into
+// the claim its pods mount: explicitly with spec.modelCache.prefetch, or
+// implicitly by running under Strict network isolation on a source the
+// downloader can stage ahead of time. An explicit request is always reported,
+// even when unsupported, so the service gate can refuse it; an implicit one
+// only when classifyPrefetchRequest can honour it.
+func serviceRequestsPrefetch(
+	isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model,
+	cache effectiveModelCache,
+	cfg NetworkIsolationConfig,
+	modelCachePath string,
+) bool {
+	if cache.prefetchRequested() {
+		return true
+	}
+	if !strictIsolationPrefetchNeeded(isvc, model, cfg) || cache.isEphemeral() {
+		return false
+	}
+	kind, _ := classifyPrefetchRequest(isvc, model, modelCachePath)
+	return kind == prefetchApplies || kind == prefetchPending
+}
+
 // unprefetchedConsumerClaim returns the claim a service's pods mount when
 // that service relies on the Model's own prefetch rather than asking for its
 // own, and would download at serve time if the claim were not staged: the
 // Model asks for prefetch, the service does not, and the pods mount a cache
 // claim (not Metal, not an ephemeral or disabled cache, not a pre-staged
 // source). ok is false otherwise.
-func unprefetchedConsumerClaim(cache effectiveModelCache, model *inferencev1alpha1.Model, cacheMode, cachePath string) (string, bool) {
-	if cache.prefetchRequested() || !modelWantsPrefetch(model) || isMetalModel(model) ||
+func unprefetchedConsumerClaim(cache effectiveModelCache, model *inferencev1alpha1.Model, cacheMode, cachePath string, prefetchRequested bool) (string, bool) {
+	if prefetchRequested || !modelWantsPrefetch(model) || isMetalModel(model) ||
 		!modelNeedsCachePVC(model, cache, cachePath) {
 		return "", false
 	}
