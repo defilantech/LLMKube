@@ -5,6 +5,13 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.4](https://github.com/defilantech/LLMKube/compare/v0.11.3...v0.11.4) (2026-12-17)
+
+
+### Features
+
+* **network-isolation:** auto-prefetch remote models under Strict and support s3:// prefetch ([#2706](https://github.com/defilantech/LLMKube/issues/2706)) ([f2b34cb](https://github.com/defilantech/LLMKube/commit/f2b34cb4dee8f392bd56fb3a11ce10607fe8ac35))
+
 ## [0.11.3](https://github.com/defilantech/LLMKube/compare/v0.11.2...v0.11.3) (2026-12-15)
 
 
