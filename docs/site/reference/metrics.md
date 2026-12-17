@@ -26,7 +26,7 @@ The operator's controller manager registers `ControllerCollectors` from [`intern
 | `llmkube_inferenceservice_context_length` | gauge | `inferenceservice`, `namespace` | Context window one request gets, in tokens. Absent when the controller cannot know it. |
 | `llmkube_inferenceservice_gpus_per_replica` | gauge | `inferenceservice`, `namespace` | GPUs each replica requests. |
 | `llmkube_inferenceservice_info` | gauge | `accelerator`, `inferenceservice`, `namespace`, `runtime` | Information about inference services. Value is always 1; use accelerator and runtime labels for grouping. |
-| `llmkube_inferenceservice_network_isolated` | gauge | `inferenceservice`, `mode`, `namespace` | Whether strict network isolation is reconciled for an InferenceService (1 when Strict NetworkPolicy is enforced, 0 otherwise). Use the mode label (strict, ingress_only, disabled, unsupported, conflict) for posture breakdown. |
+| `llmkube_inferenceservice_network_isolated` | gauge | `inferenceservice`, `mode`, `namespace` | Whether strict network isolation is reconciled for an InferenceService (1 when Strict NetworkPolicy is enforced, 0 otherwise). Use the mode label (strict, ingress_only, disabled, unsupported, conflict, prefetch_required) for posture breakdown. |
 | `llmkube_inferenceservice_phase` | gauge | `inferenceservice`, `namespace`, `phase` | Current phase of inference services. Value is always 1; use the phase label for filtering. |
 | `llmkube_inferenceservice_ready_duration_seconds` | histogram | `inferenceservice`, `namespace` | Time from InferenceService creation to Ready phase. |
 | `llmkube_inferenceservice_replicas` | gauge | `inferenceservice`, `namespace`, `state` | InferenceService replica counts. Use the state label: ready, desired. |

@@ -497,10 +497,11 @@ func buildMetalRelayNetworkPolicy(
 }
 
 // strictPrefetchRequiredMessage returns a non-empty actionable reason when a
-// Strict InferenceService would launch a pod that downloads model weights over
-// the network (which default-deny egress would silently hang). Pre-staged
-// sources (pvc://, oci://, local), Metal, multiNode, prefetched models, and
-// services with explicit additionalEgress (when allowed) pass.
+// Strict InferenceService needs a prefetch its spec cannot honour. Inputs the
+// operator can prefetch ahead of time return "": the service is held until the
+// Model stages its claim. Pre-staged sources (pvc://, oci://, local), Metal,
+// multiNode, explicitly prefetched services, and services with explicit
+// additionalEgress (when allowed) also pass.
 func (r *InferenceServiceReconciler) strictPrefetchRequiredMessage(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
@@ -510,23 +511,24 @@ func (r *InferenceServiceReconciler) strictPrefetchRequiredMessage(
 	if isMetal || isvc.Spec.MultiNode != nil || model == nil {
 		return ""
 	}
-	decision := resolveNetworkIsolationDecision(isvc, r.NetworkIsolation)
-	if decision.mode != inferencev1alpha1.NetworkIsolationStrict {
-		return ""
-	}
-	if isPVCSource(model.Spec.Source) || isOCISource(model.Spec.Source) || isLocalSource(model.Spec.Source) {
-		return ""
-	}
-	if decision.allowOverrides && isvc.Spec.NetworkIsolation != nil && len(isvc.Spec.NetworkIsolation.AdditionalEgress) > 0 {
+	if !strictIsolationPrefetchNeeded(isvc, model, r.NetworkIsolation) {
 		return ""
 	}
 	if cache.prefetchRequested() {
 		return ""
 	}
-	if prefetchableSource(model) && r.ModelCachePath != "" && !cache.isEphemeral() {
-		return fmt.Sprintf("Strict network isolation blocks pod egress, but Model %q downloads over the network inside the serving pod; set InferenceService.spec.modelCache.prefetch=true, use a pre-staged pvc:// or oci:// source, or switch to IngressOnly", model.Name)
+	if cache.isEphemeral() {
+		return fmt.Sprintf("Strict network isolation blocks pod egress, but Model %q downloads over the network at serve time and modelCache.persistence Ephemeral cannot be prefetched; use persistence Cached, a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name)
 	}
-	return fmt.Sprintf("Strict network isolation blocks pod egress, and Model %q (%q) cannot be prefetched with the current cache configuration; use a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name, model.Spec.Source)
+	kind, why := classifyPrefetchRequest(isvc, model, r.ModelCachePath)
+	switch kind {
+	case prefetchApplies, prefetchPending:
+		return ""
+	}
+	if isHFRepoSource(model.Spec.Source) && !hasMultiFileStaging(model) {
+		return fmt.Sprintf("Strict network isolation blocks pod egress, and Model %q (%q) is a bare Hugging Face repository ID that the operator stages only when spec.files lists the files to prefetch; set spec.files, use a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name, model.Spec.Source)
+	}
+	return fmt.Sprintf("Strict network isolation blocks pod egress, and Model %q (%q) cannot be prefetched: %s; use a pre-staged pvc:// or oci:// source, configure additionalEgress for an internal mirror, or switch to IngressOnly", model.Name, model.Spec.Source, why)
 }
 
 // agentSliceForEgressPin picks the agent EndpointSlice whose address the relay

@@ -843,6 +843,7 @@ func main() {
 		ModelCachePrep:       modelCachePrep,
 		InitContainerUser:    initContainerUser,
 		ModelReclaimTimeout:  modelReclaimTimeout,
+		NetworkIsolation:     networkIsolationCfg,
 	}
 	if reconcileTimeout > 0 {
 		modelReconciler.ReconcileDecorator = controller.WithReconcileDeadline(reconcileTimeout, ctrl.Log.WithName("model"))

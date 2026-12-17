@@ -216,6 +216,11 @@ type ModelReconciler struct {
 	// Nil disables events.
 	Recorder events.EventRecorder
 
+	// NetworkIsolation is the InferenceService reconciler's isolation config,
+	// so a Strict service implicitly requests a prefetch into the claim its
+	// pods mount.
+	NetworkIsolation NetworkIsolationConfig
+
 	// metadataHTTPClient is the SSRF-guarded client used for all controller-
 	// side requests to Model.spec.source (metadata reads and revalidation
 	// probes). Built lazily from AllowedRemoteHosts; never use

@@ -18,9 +18,11 @@ scrapers, and (in `Strict` mode) can reach only cluster DNS.
   Calico, Antrea, or kube-router). Basic CNIs such as Kind's default `kindnet`
   accept `NetworkPolicy` objects without enforcing them.
 - For `Strict` mode: weights must be pre-staged (`pvc://`, `oci://`, or an
-  allowlisted local source) or prefetched for the service
-  (`InferenceService.spec.modelCache.prefetch: true`) so the serving pod mounts
-  the cache read-only without a downloader init container.
+  allowlisted local source) or prefetched into the cache claim so the serving
+  pod mounts the cache read-only without a downloader init container. The
+  controller requests that prefetch automatically for a remote `Model`
+  (`http://`, `https://`, `hf://`, `s3://`, or a bare Hugging Face repo ID with
+  `spec.files`) and holds the workload until the cache is staged.
 
 ## Modes
 
@@ -153,17 +155,34 @@ spec:
 
 ## Prefetch requirement in Strict mode
 
-In `Strict` mode, outbound internet egress is blocked on the serving pod. If a
-service references a remote `Model` (`http://`, `https://`, `hf://`, `s3://`,
-or a bare Hugging Face repo ID) without `InferenceService.spec.modelCache.prefetch: true`
-and without explicit `additionalEgress`, the controller refuses to launch a
-hanging pod and reports `NetworkIsolated=False` with reason `PrefetchRequired`.
+In `Strict` mode, outbound internet egress is blocked on the serving pod. When
+a service references a remote `Model` (`http://`, `https://`, `hf://`, `s3://`,
+or a bare Hugging Face repo ID with `spec.files`) and no explicit
+`additionalEgress` (when the operator allows service overrides), the controller
+treats the service as requesting a prefetch
+into the claim its pods mount. It reconciles the isolation `NetworkPolicy`,
+holds the workload without creating a Deployment, and reports
+`ModelPrefetched=False` with reason `WaitingForPrefetch` plus
+`SchedulingStatus=WaitingForPrefetch` until the Model controller's prefetch Job
+fills the claim. The serving pod then mounts `/models` read-only with no
+downloader init container.
 
-To satisfy `Strict` mode:
-- Set `spec.modelCache.prefetch: true` on the `InferenceService` (which holds
-  the workload until the prefetch Job finishes and mounts `/models` read-only
-  with no downloader init container), or
+If the spec cannot be prefetched, the controller refuses to launch a hanging
+pod: it reports `NetworkIsolated=False` with reason `PrefetchRequired`, sets the
+phase to `Failed`, and names the cause. That covers `modelCache.persistence:
+Ephemeral`, model caching disabled on the operator (`--model-cache-path` unset),
+a runtime the operator does not stage (TGI, `generic` without `stageModel`, or
+`skipModelInit: true`), a draft Model reference, a bare Hugging Face repo ID
+without `spec.files`, and a source the downloader does not stage ahead of time.
+
+To satisfy `Strict` mode for such a spec, or to opt in explicitly:
+- Set `spec.modelCache.prefetch: true` on the `InferenceService` (explicit
+  requests use the same hold and read-only `/models` mount), or
+- Fix the incompatible input where possible (use `persistence: Cached`, name
+  the files under `spec.files`, enable caching, or use a staged runtime), or
 - Serve from a pre-staged `pvc://`, `oci://`, or allowlisted local source, or
+- Configure `additionalEgress` for an internal mirror when service overrides
+  are allowed, or
 - Use `IngressOnly` while migrating models to prefetch.
 
 ## Shared HTTP and `/metrics` port note
@@ -200,8 +219,10 @@ a gateway or without a `NetworkPolicy`-enforcing CNI do not break on upgrade.
 The criteria to flip the fleet default from `Disabled` to `Strict` in a future
 release are:
 
-1. Phase 2 automatic prefetch / zero-egress download split (including `s3://`
-   prefetch support) is shipped and tested.
+1. Phase 2 automatic prefetch and `s3://` prefetch support are shipped and
+   tested; the remaining Phase 2 follow-ups tracked on
+   [#2694](https://github.com/defilantech/LLMKube/issues/2694) are shipped and
+   tested.
 2. Quickstart documentation and local test clusters run with a
    `NetworkPolicy`-enforcing CNI (Calico or Cilium) and a documented gateway
    entry point.

@@ -100,7 +100,7 @@ type prefetchGate struct {
 // pods mount.
 func (r *InferenceServiceReconciler) prefetchGate(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, cache effectiveModelCache) prefetchGate {
 	g := prefetchGate{}
-	if !cache.prefetchRequested() {
+	if !serviceRequestsPrefetch(isvc, model, cache, r.NetworkIsolation, r.ModelCachePath) {
 		return g
 	}
 	g.requested = true
@@ -325,7 +325,8 @@ func (r *InferenceServiceReconciler) warnPrefetchTargetMismatch(isvc *inferencev
 	if r.Recorder == nil {
 		return
 	}
-	claim, ok := unprefetchedConsumerClaim(cache, model, r.ModelCacheMode, r.ModelCachePath)
+	claim, ok := unprefetchedConsumerClaim(cache, model, r.ModelCacheMode, r.ModelCachePath,
+		serviceRequestsPrefetch(isvc, model, cache, r.NetworkIsolation, r.ModelCachePath))
 	if !ok {
 		return
 	}

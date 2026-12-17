@@ -331,11 +331,22 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	r.emitSpecAdvisoryEvents(inferenceService, model)
 
+	// Reconcile drift outside the workload and service creates (isolation
+	// NetworkPolicy, metal relay agent slice listing, name-taken conflict
+	// requeue) before reconcileWorkload so a service held for Strict
+	// auto-prefetch still reports its isolation posture while its workload is
+	// not created.
+	netIsoRequeue, err := r.reconcileNetworkIsolation(ctx, inferenceService, isMetal)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	deployment, counts, metalSnap, result, err := r.reconcileWorkload(ctx, inferenceService, cache, model, draftModel, additionalModels, desiredReplicas, modelReady, isMetal, runtimeCache)
-	if err != nil || result != nil {
-		if result != nil {
-			return *result, err
-		}
+	if result != nil {
+		result.RequeueAfter = earliestPositive(result.RequeueAfter, netIsoRequeue)
+		return *result, err
+	}
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -344,6 +355,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	service, result, err := r.reconcileService(ctx, inferenceService, modelReady, desiredReplicas, isMetal, counts)
 	if err != nil || result != nil {
 		if result != nil {
+			result.RequeueAfter = earliestPositive(result.RequeueAfter, netIsoRequeue)
 			return *result, err
 		}
 		return ctrl.Result{}, err
@@ -403,7 +415,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return finalResult, err
 	}
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, lifetimeRequeue)
-	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, auxRequeue)
+	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, auxRequeue, netIsoRequeue)
 	finalResult.RequeueAfter = earliestPositive(finalResult.RequeueAfter, runtimeCache.requeueAfter)
 	// A Ready multiNode group with a failure count comes back once it has
 	// stayed Ready long enough for the count to be forgotten (#1856).
@@ -459,23 +471,15 @@ func (r *InferenceServiceReconciler) checkPreWorkloadGates(
 	return false, ctrl.Result{}, nil
 }
 
-// reconcileAuxiliaryResources reconciles optional sibling objects (HPA and
-// isolation NetworkPolicy) whose name-taken refusals are soft and returned as
-// requeue intervals merged into the final result.
+// reconcileAuxiliaryResources reconciles optional sibling objects (HPA)
+// whose name-taken refusals are soft and returned as requeue intervals merged
+// into the final result.
 func (r *InferenceServiceReconciler) reconcileAuxiliaryResources(
 	ctx context.Context,
 	isvc *inferencev1alpha1.InferenceService,
 	isMetal bool,
 ) (time.Duration, error) {
-	hpaRequeue, err := r.reconcileHPA(ctx, isvc, isvc.Name, isMetal)
-	if err != nil {
-		return 0, err
-	}
-	netIsoRequeue, err := r.reconcileNetworkIsolation(ctx, isvc, isMetal)
-	if err != nil {
-		return 0, err
-	}
-	return earliestPositive(hpaRequeue, netIsoRequeue), nil
+	return r.reconcileHPA(ctx, isvc, isvc.Name, isMetal)
 }
 
 // earliestPositive merges the requeue timers Reconcile collects without

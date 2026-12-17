@@ -310,3 +310,36 @@ func TestPrefetchOCIRejectsS3Unchanged(t *testing.T) {
 		t.Fatalf("prefetchOCI message = %q, want the HTTP(S)/HF source refusal", m.Status.PrefetchOCI.Message)
 	}
 }
+
+// TestS3ServingDownloaderTemplateUnchanged pins the serving downloader's S3
+// contract: prefetch support must not alter the init container a serving pod
+// renders for an s3:// Model.
+func TestS3ServingDownloaderTemplateUnchanged(t *testing.T) {
+	m := &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "s3-serving", Namespace: "default"},
+		Spec: inferencev1alpha1.ModelSpec{
+			Source:          "s3://bucket/models/llama.gguf",
+			Format:          "gguf",
+			SourceSecretRef: &corev1.LocalObjectReference{Name: "s3-creds"},
+		},
+		Status: inferencev1alpha1.ModelStatus{CacheKey: "s3-serving-key"},
+	}
+	cfg := buildModelStorageConfig(m, nil, resolveEffectiveModelCache(nil, m), "default", true,
+		ModelCacheModeShared, "", defaultPrefetchImage, 102, ModelCachePrepAlways, DefaultInitContainerUser, nil, "")
+	dl := downloaderContainer(t, &corev1.PodSpec{InitContainers: cfg.initContainers})
+	if v, ok := envVar(*dl, "S3_BUCKET"); !ok || v != "bucket" {
+		t.Errorf("S3_BUCKET = %q (present=%v), want bucket", v, ok)
+	}
+	if v, ok := envVar(*dl, "S3_KEY"); !ok || v != "models/llama.gguf" {
+		t.Errorf("S3_KEY = %q (present=%v), want models/llama.gguf", v, ok)
+	}
+	if v, ok := envVar(*dl, "LLMKUBE_PREFETCH_STAGER"); !ok || v != "false" {
+		t.Errorf("LLMKUBE_PREFETCH_STAGER = %q (present=%v), want false", v, ok)
+	}
+	if len(dl.EnvFrom) == 0 || dl.EnvFrom[0].SecretRef == nil || dl.EnvFrom[0].SecretRef.Name != "s3-creds" {
+		t.Errorf("model-downloader EnvFrom = %+v, want sourceSecretRef s3-creds", dl.EnvFrom)
+	}
+	if len(dl.Command) < 3 || !strings.Contains(dl.Command[2], "${AWS_ENDPOINT_URL}/${S3_BUCKET}/${S3_KEY}") {
+		t.Errorf("model-downloader command does not render the S3 downloader: %v", dl.Command)
+	}
+}

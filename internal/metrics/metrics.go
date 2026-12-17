@@ -129,7 +129,7 @@ var (
 	InferenceServiceNetworkIsolated = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "llmkube_inferenceservice_network_isolated",
-			Help: "Whether strict network isolation is reconciled for an InferenceService (1 when Strict NetworkPolicy is enforced, 0 otherwise). Use the mode label (strict, ingress_only, disabled, unsupported, conflict) for posture breakdown.",
+			Help: "Whether strict network isolation is reconciled for an InferenceService (1 when Strict NetworkPolicy is enforced, 0 otherwise). Use the mode label (strict, ingress_only, disabled, unsupported, conflict, prefetch_required) for posture breakdown.",
 		},
 		[]string{"inferenceservice", labelNamespace, "mode"},
 	)

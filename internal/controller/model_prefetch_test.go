@@ -1877,7 +1877,12 @@ var _ = Describe("Model Prefetch", func() {
 		referenced := func(list ...*inferencev1alpha1.InferenceService) []referencedService {
 			out := make([]referencedService, 0, len(list))
 			for _, svc := range list {
-				out = append(out, referencedService{svc: svc, cache: resolveEffectiveModelCache(svc, nil)})
+				cache := resolveEffectiveModelCache(svc, nil)
+				out = append(out, referencedService{
+					svc:      svc,
+					cache:    cache,
+					prefetch: serviceRequestsPrefetch(svc, nil, cache, NetworkIsolationConfig{}, ""),
+				})
 			}
 			return out
 		}
