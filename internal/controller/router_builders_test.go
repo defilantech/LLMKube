@@ -1605,6 +1605,7 @@ func TestCompileRouterConfigResolvesBackendPool(t *testing.T) {
 		Data:       map[string][]byte{"ANTHROPIC_API_KEY": []byte("test")},
 	}
 	pool := modelPoolFor("heavy-slot", "qwen3-coder", "gemma-judge")
+	pool.Spec.ResidentSets = []inferencev1alpha1.ModelPoolResidentSet{{Names: []string{"qwen3-coder", "gemma-judge"}}}
 	r := newRouterReconcilerForTest(t, mr, isvc, secret, pool)
 
 	compiled, err := r.compileRouterConfig(context.Background(), mr)
@@ -1638,6 +1639,9 @@ func TestCompileRouterConfigResolvesBackendPool(t *testing.T) {
 	}
 	if local.Pool.SwapDelay != 5*time.Second {
 		t.Errorf("Pool.SwapDelay = %s, want 5s (compiled from ModelPool.spec.swapDelay)", local.Pool.SwapDelay)
+	}
+	if want := [][]string{{"qwen3-coder", "gemma-judge"}}; !reflect.DeepEqual(local.Pool.ResidentSets, want) {
+		t.Errorf("Pool.ResidentSets = %v, want %v (compiled from ModelPool.spec.residentSets)", local.Pool.ResidentSets, want)
 	}
 	// The cloud backend is not pooled.
 	if cfg.Backends[1].Pool != nil {
