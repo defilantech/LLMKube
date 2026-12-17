@@ -463,9 +463,12 @@ func (r *InferenceServiceReconciler) checkPreWorkloadGates(
 		if r.Recorder != nil {
 			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, EventNetworkIsolationPrefetchRequired, "Reconcile", "%s", msg)
 		}
+		// Clear a previous prefetch hold's condition and scheduling fields: this
+		// service is now refused, not waiting for a prefetch.
+		meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionModelPrefetched)
 		setNetworkIsolatedCondition(isvc, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationPrefetchRequired, msg)
 		llmkubemetrics.PublishInferenceServiceNetworkIsolated(isvc.Name, isvc.Namespace, metricModePrefetchRequired, false)
-		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "", msg, nil)
+		res, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, 0, "", msg, &SchedulingInfo{})
 		return true, res, err
 	}
 	return false, ctrl.Result{}, nil

@@ -46,7 +46,8 @@ import (
 const (
 	// ConditionModelPrefetched reports whether the weights this service's
 	// pods mount were staged by a prefetch for the Model's current spec.
-	// Written only when spec.modelCache.prefetch is set.
+	// Written when a prefetch is requested, explicitly with
+	// spec.modelCache.prefetch or implicitly under Strict network isolation.
 	ConditionModelPrefetched = "ModelPrefetched"
 
 	// ReasonWaitingForPrefetch: the prefetch into this service's claim has not
@@ -79,7 +80,8 @@ const (
 // prefetchGate is what a service's modelCache.prefetch resolves to on this
 // reconcile.
 type prefetchGate struct {
-	// requested: spec.modelCache.prefetch is set.
+	// requested: the service requests a prefetch, explicitly with
+	// spec.modelCache.prefetch or implicitly under Strict network isolation.
 	requested bool
 	// applies: and there is a cache claim to stage into.
 	applies bool
@@ -176,8 +178,8 @@ func prefetchEntryCurrent(model *inferencev1alpha1.Model, entry *inferencev1alph
 }
 
 // setModelPrefetchedCondition records the gate on the service. The condition
-// exists only while the field is set; it is removed, not flipped, when the
-// user drops the request.
+// exists only while a prefetch is requested; it is removed, not flipped, when
+// the request goes away.
 func setModelPrefetchedCondition(isvc *inferencev1alpha1.InferenceService, g prefetchGate) {
 	if !g.requested {
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionModelPrefetched)

@@ -154,7 +154,7 @@ downloader logs, which depends on the source kind (prefetch for HTTP/HF and
 `s3://` sources; storage with cross-node `flock` or a `pvc://` source for
 local sources).
 
-For HTTP/HF sources, set `spec.modelCache.prefetch: true` on every
+For HTTP/HF and `s3://` sources, set `spec.modelCache.prefetch: true` on every
 InferenceService using such a claim. The operator's prefetch Job is allowed
 to stage on FUSE without relying on `flock`. It waits for a failed pod before
 creating a replacement, so a terminating writer is not overlapped by its

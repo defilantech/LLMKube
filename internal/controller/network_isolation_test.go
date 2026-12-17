@@ -703,7 +703,7 @@ func TestNetworkIsolationMetalRelayAndLegacy(t *testing.T) {
 	}
 }
 
-func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
+func TestNetworkIsolationStrictAutoPrefetchGate(t *testing.T) {
 	c, _, _ := sharedTestEnv(t, baseCRDPath)
 	ctx := context.Background()
 	ns := testNS
@@ -775,8 +775,11 @@ func TestNetworkIsolationStrictPrefetchRequiredGate(t *testing.T) {
 	if cond := meta.FindStatusCondition(updated.Status.Conditions, ConditionModelPrefetched); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonWaitingForPrefetch {
 		t.Errorf("ModelPrefetched condition = %+v, want False/%s", cond, ReasonWaitingForPrefetch)
 	}
-	if got := testutil.ToFloat64(llmkubemetrics.InferenceServiceNetworkIsolated.WithLabelValues(isvc.Name, ns, metricModePrefetchRequired)); got != 0 {
-		t.Errorf("prefetch_required metric = %v, want 0", got)
+	if v, ok := networkIsolatedSeries(t, isvc.Name, ns, metricModeStrict); !ok || v != 1 {
+		t.Errorf("strict metric = %v (present=%v), want 1", v, ok)
+	}
+	if _, ok := networkIsolatedSeries(t, isvc.Name, ns, metricModePrefetchRequired); ok {
+		t.Errorf("prefetch_required metric series exists for an auto-prefetching service")
 	}
 
 	// Switching to IngressOnly unblocks Deployment creation and reconciles IngressOnly policy.
