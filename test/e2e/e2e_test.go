@@ -20,6 +20,8 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -2388,6 +2390,286 @@ spec:
 					g.Expect(dirs).NotTo(ContainElement(modelKey), "cache clear --model reported success but the entry is still on the PVC")
 					g.Expect(dirs).To(ContainElement(other))
 				}, 2*time.Minute).Should(Succeed())
+			})
+		})
+
+		Context("delete --purge-cache on a ReadWriteOncePod claim", func() {
+			// #2179: delete --purge-cache waits for the serving pod its own
+			// InferenceService delete tears down instead of refusing it
+			// (waitForEveryHolder, pkg/cli/delete.go). envtest has no
+			// scheduler or kubelet, so only a cluster shows that the purge pod
+			// is held off while that pod has the claim and still starts inside
+			// the CLI's 120 s wait once it is collected.
+			//
+			// The scheduler enforces ReadWriteOncePod for any volume (its
+			// VolumeRestrictions plugin reads the claim's access mode), so the
+			// default kind class reproduces the exclusion and the drain, though
+			// it has no attach step. The Longhorn job runs this spec on a CSI
+			// driver, which adds the detach and the reattach. The spec checks
+			// that the claim is enforced before it relies on that.
+			const (
+				rwopNs        = "e2e-cache-rwop"
+				claim         = "rwop-model-cache"
+				name          = "rwop-model"
+				other         = "feedface89abcdef"
+				purgePrefix   = "llmkube-cache-purge-"
+				holdFinalizer = "e2e.llmkube.dev/hold-claim"
+			)
+
+			// onClaim runs script in a pod that mounts the claim at /models and
+			// returns its output. The claim admits one pod at a time, so the
+			// pod is deleted before onClaim returns.
+			onClaim := func(pod, script string) string {
+				overrides, err := json.Marshal(map[string]any{"spec": map[string]any{
+					"containers": []map[string]any{{
+						"name": "c", "image": "busybox:1.37.0",
+						"command":      []string{"sh", "-c", script},
+						"volumeMounts": []map[string]any{{"name": "cache", "mountPath": "/models"}},
+					}},
+					"volumes": []map[string]any{{
+						"name": "cache", "persistentVolumeClaim": map[string]any{"claimName": claim},
+					}},
+					"restartPolicy": "Never",
+				}})
+				Expect(err).NotTo(HaveOccurred())
+				_, err = utils.Run(exec.Command("kubectl", "run", pod, "--restart=Never", "-n", rwopNs,
+					"--image=busybox:1.37.0", "--overrides", string(overrides)))
+				Expect(err).NotTo(HaveOccurred(), "Failed to create pod %s", pod)
+				Eventually(func(g Gomega) {
+					out, err := utils.Run(exec.Command("kubectl", "get", "pod", pod, "-n", rwopNs,
+						"-o", "jsonpath={.status.phase}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(out).To(Equal("Succeeded"))
+				}, 3*time.Minute).Should(Succeed())
+				out, err := utils.Run(exec.Command("kubectl", "logs", pod, "-n", rwopNs))
+				Expect(err).NotTo(HaveOccurred())
+				_, err = utils.Run(exec.Command("kubectl", "delete", "pod", pod, "-n", rwopNs))
+				Expect(err).NotTo(HaveOccurred())
+				return out
+			}
+
+			// rwopRefusals returns the scheduler's ReadWriteOncePod refusals
+			// for the pods whose names start with prefix.
+			rwopRefusals := func(g Gomega, prefix string) []string {
+				out, err := utils.Run(exec.Command("kubectl", "get", "events", "-n", rwopNs,
+					"--field-selector", "reason=FailedScheduling",
+					"-o", `jsonpath={range .items[*]}{.involvedObject.name}{"\t"}{.message}{"\n"}{end}`))
+				g.Expect(err).NotTo(HaveOccurred())
+				var refusals []string
+				for _, line := range utils.GetNonEmptyLines(out) {
+					if strings.HasPrefix(line, prefix) && strings.Contains(line, "ReadWriteOncePod") {
+						refusals = append(refusals, line)
+					}
+				}
+				return refusals
+			}
+
+			releaseHold := func(pod string) {
+				_, _ = utils.Run(exec.Command("kubectl", "patch", "pod", pod, "-n", rwopNs,
+					"--type=merge", "-p", `{"metadata":{"finalizers":null}}`))
+			}
+
+			var createdPriorityClass bool
+
+			BeforeEach(func() {
+				// The serving pod names the PriorityClass the Helm chart ships;
+				// the kustomize deploy installs it under its name prefix, and a
+				// ReplicaSet cannot create a pod that names a missing class.
+				cmd := exec.Command("kubectl", "create", "-f", "-")
+				cmd.Stdin = strings.NewReader(`apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: llmkube-normal
+value: 10000
+preemptionPolicy: PreemptLowerPriority
+globalDefault: false
+`)
+				out, err := utils.Run(cmd)
+				createdPriorityClass = err == nil
+				if err != nil {
+					Expect(out).To(ContainSubstring("AlreadyExists"), "Failed to create the PriorityClass")
+				}
+
+				_, err = utils.Run(exec.Command("kubectl", "create", "ns", rwopNs))
+				Expect(err).NotTo(HaveOccurred(), "Failed to create namespace %s", rwopNs)
+				cmd = exec.Command("kubectl", "apply", "-f", "-")
+				cmd.Stdin = strings.NewReader(fmt.Sprintf(`apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      storage: 1Gi
+`, claim, rwopNs))
+				_, err = utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred(), "Failed to create the ReadWriteOncePod claim")
+			})
+
+			AfterEach(func() {
+				if CurrentSpecReport().Failed() {
+					out, _ := utils.Run(exec.Command("kubectl", "get", "pods,pvc,events", "-n", rwopNs, "-o", "wide"))
+					_, _ = fmt.Fprintf(GinkgoWriter, "%s state:\n%s\n", rwopNs, out)
+				}
+				// A held serving pod would keep the namespace terminating.
+				out, _ := utils.Run(exec.Command("kubectl", "get", "pods", "-n", rwopNs,
+					"-o", "jsonpath={.items[*].metadata.name}"))
+				for _, pod := range strings.Fields(out) {
+					releaseHold(pod)
+				}
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", rwopNs, "--ignore-not-found"))
+				if createdPriorityClass {
+					_, _ = utils.Run(exec.Command("kubectl", "delete", "priorityclass", "llmkube-normal", "--ignore-not-found"))
+				}
+			})
+
+			It("starts the purge pod once the serving pod releases the claim, inside the wait", func() {
+				By("applying a Model and waiting for its cache key")
+				cmd := exec.Command("kubectl", "apply", "-f", "-")
+				cmd.Stdin = strings.NewReader(fmt.Sprintf(`apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  source: "%s"
+`, name, rwopNs, testCacheModelServerURL))
+				_, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred(), "Failed to apply the Model")
+				var key string
+				Eventually(func(g Gomega) {
+					out, err := utils.Run(exec.Command("kubectl", "get", "model", name, "-n", rwopNs,
+						"-o", "jsonpath={.status.phase}/{.status.cacheKey}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					phase, k, _ := strings.Cut(out, "/")
+					g.Expect(phase).To(Equal("Ready"))
+					g.Expect(cachekey.IsKey(k)).To(BeTrue(), "status.cacheKey %q is not a cache key", k)
+					key = k
+				}, 2*time.Minute).Should(Succeed())
+
+				// The model's own entry is written by the serving pod's download,
+				// which runs non-root and cannot write into a directory a root
+				// pod made first. The unrelated entry goes on before the service
+				// exists, since nothing can reach the claim while it serves.
+				By("seeding an unrelated entry on the claim")
+				onClaim("rwop-seed", fmt.Sprintf("mkdir -p /models/%s && echo data > /models/%s/seed", other, other))
+
+				By("serving the model from the claim")
+				cmd = exec.Command("kubectl", "apply", "-f", "-")
+				cmd.Stdin = strings.NewReader(fmt.Sprintf(`apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  modelRef: %s
+  modelCache:
+    claimName: %s
+`, name, rwopNs, name, claim))
+				_, err = utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred(), "Failed to apply the InferenceService")
+
+				var serving string
+				Eventually(func(g Gomega) {
+					out, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", rwopNs,
+						"-l", "inference.llmkube.dev/service="+name,
+						"-o", `jsonpath={range .items[*]}{.metadata.name}{"\t"}`+
+							`{.status.conditions[?(@.type=="Initialized")].status}{"\n"}{end}`))
+					g.Expect(err).NotTo(HaveOccurred())
+					lines := utils.GetNonEmptyLines(out)
+					g.Expect(lines).To(HaveLen(1), "want one serving pod")
+					pod, initialized, _ := strings.Cut(lines[0], "\t")
+					// Initialized means the kubelet mounted the claim and the
+					// model download ran against it.
+					g.Expect(initialized).To(Equal("True"))
+					serving = pod
+				}, 4*time.Minute).Should(Succeed())
+
+				// Without enforcement the purge pod would start beside the
+				// serving pod and the spec would prove nothing about the wait.
+				By("checking the scheduler refuses a second pod on the claim")
+				_, err = utils.Run(exec.Command("kubectl", "run", "rwop-contender", "--restart=Never",
+					"-n", rwopNs, "--image=busybox:1.37.0", "--overrides",
+					fmt.Sprintf(`{"spec":{"containers":[{"name":"c","image":"busybox:1.37.0","command":["sleep","600"],`+
+						`"volumeMounts":[{"name":"cache","mountPath":"/models"}]}],`+
+						`"volumes":[{"name":"cache","persistentVolumeClaim":{"claimName":%q}}]}}`, claim)))
+				Expect(err).NotTo(HaveOccurred(), "Failed to create the contender pod")
+				Eventually(func(g Gomega) {
+					g.Expect(rwopRefusals(g, "rwop-contender")).NotTo(BeEmpty(),
+						"the storage does not enforce ReadWriteOncePod; this spec needs a cluster that does")
+				}, time.Minute).Should(Succeed())
+				_, err = utils.Run(exec.Command("kubectl", "delete", "pod", "rwop-contender", "-n", rwopNs))
+				Expect(err).NotTo(HaveOccurred())
+
+				// The CLI's delete cascades to the serving pod through the
+				// Deployment and its ReplicaSet, and that pod may be gone
+				// before the purge pod is created, which would pass without
+				// testing the wait. The finalizer keeps the pod object, and so
+				// the scheduler's hold on the claim, until the purge pod has
+				// been refused; releasing it is the end of an ordinary delete.
+				By("holding the serving pod's object past its delete")
+				_, err = utils.Run(exec.Command("kubectl", "patch", "pod", serving, "-n", rwopNs,
+					"--type=merge", "-p", fmt.Sprintf(`{"metadata":{"finalizers":[%q]}}`, holdFinalizer)))
+				Expect(err).NotTo(HaveOccurred(), "Failed to add the hold finalizer")
+
+				By("running llmkube delete --purge-cache")
+				dir, err := utils.GetProjectDir()
+				Expect(err).NotTo(HaveOccurred())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				cli := exec.CommandContext(ctx, filepath.Join(dir, cliPath), "delete", name, "--purge-cache", "-n", rwopNs)
+				var cliOut bytes.Buffer
+				cli.Stdout, cli.Stderr = &cliOut, &cliOut
+				started := time.Now()
+				Expect(cli.Start()).To(Succeed())
+				cliDone := make(chan error, 1)
+				go func() { cliDone <- cli.Wait() }()
+
+				By("waiting for the scheduler to refuse the purge pod while the serving pod holds the claim")
+				Eventually(func(g Gomega) {
+					select {
+					case err := <-cliDone:
+						// cliOut is only safe to read once the process is done.
+						StopTrying(fmt.Sprintf("delete exited (err: %v) before its purge pod was refused:\n%s",
+							err, cliOut.String())).Now()
+					default:
+					}
+					g.Expect(rwopRefusals(g, purgePrefix)).NotTo(BeEmpty())
+				}, 2*time.Minute).Should(Succeed())
+				// The refusal can come before the garbage collector's cascade
+				// reaches the serving pod, so wait for the delete to land on it.
+				Eventually(func(g Gomega) {
+					out, err := utils.Run(exec.Command("kubectl", "get", "pod", serving, "-n", rwopNs,
+						"-o", "jsonpath={.metadata.deletionTimestamp}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(out).NotTo(BeEmpty(), "the delete did not reach the serving pod")
+				}, time.Minute).Should(Succeed())
+
+				By("releasing the serving pod")
+				releaseHold(serving)
+				released := time.Now()
+
+				var cliErr error
+				Eventually(cliDone, 3*time.Minute).Should(Receive(&cliErr))
+				_, _ = fmt.Fprintf(GinkgoWriter, "delete --purge-cache took %s, %s after the serving pod was released:\n%s",
+					time.Since(started).Round(time.Second), time.Since(released).Round(time.Second), cliOut.String())
+				// The CLI fails when its purge pod is not Running within 120 s
+				// of being created, so success is the wait covering the drain.
+				Expect(cliErr).NotTo(HaveOccurred(), cliOut.String())
+				Expect(cliOut.String()).To(ContainSubstring("removed /models/" + key))
+
+				By("checking the claim itself")
+				Eventually(func(g Gomega) {
+					out, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", rwopNs,
+						"-o", "jsonpath={.items[*].metadata.name}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(out).To(BeEmpty(), "the serving and purge pods should be gone")
+				}, 2*time.Minute).Should(Succeed())
+				dirs := strings.Fields(onClaim("rwop-reader", "ls -1 /models"))
+				Expect(dirs).NotTo(ContainElement(key), "delete --purge-cache reported success but the entry is still on the claim")
+				Expect(dirs).To(ContainElement(other))
 			})
 		})
 	})
