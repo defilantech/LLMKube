@@ -6713,6 +6713,20 @@ spec:
                 items:
                   type: string
                 type: array
+              terminationGracePeriodSeconds:
+                description: |-
+                  TerminationGracePeriodSeconds is how long the kubelet waits after SIGTERM
+                  before it kills the inference container. Unset keeps the Kubernetes
+                  default of 30 and renders nothing, so an operator upgrade rolls no Pods.
+                  A stopping Pod holds its GPU, so a Recreate rollout or a ModelPool swap
+                  waits for it; keep the pool's spec.swapBudget longer than this.
+
+                  It is set on the serving Pod template, so spec.multiNode member Pods
+                  carry it too. It has no effect on a Metal service.
+                format: int64
+                maximum: 3600
+                minimum: 1
+                type: integer
               tgiConfig:
                 description: |-
                   TGIConfig holds configuration for the TGI runtime.
