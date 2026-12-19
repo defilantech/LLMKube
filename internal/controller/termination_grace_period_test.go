@@ -17,7 +17,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -30,16 +29,12 @@ import (
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
-// With the field unset the pod template must carry no key at all, so
-// desiredTemplateHash stays where it was and no Pod rolls on an upgrade.
+// Unset must render nothing, so desiredTemplateHash stays where it was and no
+// Pod rolls on an upgrade.
 func TestTerminationGracePeriodUnsetTemplateUnchanged(t *testing.T) {
 	tmpl := cacheBackedServingTemplate(cachePrepTripwireISvcReconciler(), cachePrepTripwireIsvc(), cachePrepTripwireModel())
-	raw, err := json.Marshal(tmpl)
-	if err != nil {
-		t.Fatalf("marshal pod template: %v", err)
-	}
-	if strings.Contains(string(raw), `"terminationGracePeriodSeconds"`) {
-		t.Fatalf("the unset field still renders terminationGracePeriodSeconds: %s", raw)
+	if got := tmpl.Spec.TerminationGracePeriodSeconds; got != nil {
+		t.Fatalf("the unset field rendered terminationGracePeriodSeconds %d", *got)
 	}
 }
 
@@ -120,37 +115,30 @@ func TestTerminationGracePeriodFollowsSpecOnDeployment(t *testing.T) {
 	c, _, _ := sharedTestEnv(t, baseCRDPath)
 	ctx := context.Background()
 	schedulerNameModel(t, c, "grace-deploy-model")
-	r := schedulerNameReconciler(c)
-
-	isvc := terminationGraceISvc("grace-deploy", "grace-deploy-model", nil)
+	isvc := terminationGraceISvc("grace-deploy", "grace-deploy-model", ptr.To(int64(90)))
 	if err := c.Create(ctx, isvc); err != nil {
 		t.Fatalf("create isvc: %v", err)
 	}
 	key := client.ObjectKeyFromObject(isvc)
-
-	for _, step := range []struct {
-		name string
-		set  *int64
-		want int64
-	}{
-		{"set", ptr.To(int64(90)), 90},
-		{"cleared", nil, 30},
-	} {
-		if err := c.Get(ctx, key, isvc); err != nil {
-			t.Fatalf("%s: get isvc: %v", step.name, err)
-		}
-		isvc.Spec.TerminationGracePeriodSeconds = step.set
-		if err := c.Update(ctx, isvc); err != nil {
-			t.Fatalf("%s: update isvc: %v", step.name, err)
-		}
-		reconcileSchedulerNameISvc(t, r, isvc.Name)
-
+	reconcileAndExpect := func(want int64) {
+		t.Helper()
+		reconcileSchedulerNameISvc(t, schedulerNameReconciler(c), isvc.Name)
 		var dep appsv1.Deployment
 		if err := c.Get(ctx, key, &dep); err != nil {
-			t.Fatalf("%s: get deployment: %v", step.name, err)
+			t.Fatalf("get deployment: %v", err)
 		}
-		if got := ptr.Deref(dep.Spec.Template.Spec.TerminationGracePeriodSeconds, 0); got != step.want {
-			t.Fatalf("%s: deployment terminationGracePeriodSeconds = %d, want %d", step.name, got, step.want)
+		if got := ptr.Deref(dep.Spec.Template.Spec.TerminationGracePeriodSeconds, 0); got != want {
+			t.Fatalf("deployment terminationGracePeriodSeconds = %d, want %d", got, want)
 		}
 	}
+	reconcileAndExpect(90)
+
+	if err := c.Get(ctx, key, isvc); err != nil {
+		t.Fatalf("get isvc: %v", err)
+	}
+	isvc.Spec.TerminationGracePeriodSeconds = nil
+	if err := c.Update(ctx, isvc); err != nil {
+		t.Fatalf("clear the field: %v", err)
+	}
+	reconcileAndExpect(30)
 }
