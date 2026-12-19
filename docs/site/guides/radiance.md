@@ -107,6 +107,19 @@ until it is replaced. Old ConfigMaps are deleted once the Deployment has
 finished rolling out. If a ConfigMap the service does not own already has the
 name, the service is held with `RadianceConfigMapNameTaken`.
 
+**Keeping the prefix cache across restarts.** With `prefix-cache-save`,
+Radiance writes its host cache tier and checkpoints to a file on a graceful
+stop and loads them at the next start. Put the file on a writable volume
+(`spec.extraVolumes`), one file per model. A save that does not finish before
+the pod is killed leaves no file, and the next start is cold, so raise
+`spec.terminationGracePeriodSeconds` above the Kubernetes default of 30 for a
+large cache.
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 90
+```
+
 **Additional models.** `spec.radianceConfig.additionalModels` (up to 8) lists
 further Models, in the service's namespace, that the same process serves:
 

@@ -858,6 +858,19 @@ type InferenceServiceSpec struct {
 	// +optional
 	SchedulerName string `json:"schedulerName,omitempty"`
 
+	// TerminationGracePeriodSeconds is how long the kubelet waits after SIGTERM
+	// before it kills the inference container. Unset keeps the Kubernetes
+	// default of 30 and renders nothing, so an operator upgrade rolls no Pods.
+	// A stopping Pod holds its GPU, so a Recreate rollout or a ModelPool swap
+	// waits for it; keep the pool's spec.swapBudget longer than this.
+	//
+	// It is set on the serving Pod template, so spec.multiNode member Pods
+	// carry it too. It has no effect on a Metal service.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
+
 	// ContextSize sets the context window size for the llama.cpp server (-c flag).
 	// Larger values allow processing longer inputs but require more memory.
 	// If not specified, llama.cpp uses its default (typically 512 or 2048).

@@ -115,6 +115,7 @@ func fullyPopulatedInferenceService() *InferenceService {
 				ProtectStartup: ptrBool(true),
 				ProtectAlways:  ptrBool(false),
 			},
+			TerminationGracePeriodSeconds: ptrInt64(90),
 		},
 		Status: InferenceServiceStatus{
 			Phase:           "Ready",
@@ -183,10 +184,14 @@ func TestInferenceServiceDeepCopyIndependence(t *testing.T) {
 
 	// Mutate pointer fields on the clone.
 	*clone.Spec.Replicas = 0
+	*clone.Spec.TerminationGracePeriodSeconds = 1
 	clone.Spec.VLLMConfig.TensorParallelSize = ptrInt32(4)
 
 	if got := *orig.Spec.Replicas; got != 2 {
 		t.Errorf("original Spec.Replicas = %d; want 2", got)
+	}
+	if got := *orig.Spec.TerminationGracePeriodSeconds; got != 90 {
+		t.Errorf("original Spec.TerminationGracePeriodSeconds = %d; want 90", got)
 	}
 	if got := *orig.Spec.VLLMConfig.TensorParallelSize; got != 2 {
 		t.Errorf("original Spec.VLLMConfig.TensorParallelSize = %d; want 2", got)
