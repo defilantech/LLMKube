@@ -49,7 +49,6 @@ sections:
       - label: Runtime backends
         slug: concepts/runtime-backends
         file: concepts/runtime-backends.md
-        status: stub
       - label: Model Router
         slug: concepts/model-router
         file: concepts/model-router.md
