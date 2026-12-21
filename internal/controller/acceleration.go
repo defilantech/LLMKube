@@ -18,16 +18,41 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+)
+
+const (
+	// ConditionAcceleratorOffloaded reports whether a service that was given
+	// an accelerator actually offloaded model layers onto it, as the engine
+	// reported at load (status.acceleration). Diagnostic only: it never feeds
+	// phase or Available, because a CPU fallback still answers requests and
+	// failing the service outright is too aggressive (#1385). Absent when no
+	// accelerator was requested, since CPU serving by design must stay quiet,
+	// and when the offload result is unknown.
+	ConditionAcceleratorOffloaded = "AcceleratorOffloaded"
+
+	// ReasonNoLayersOffloaded is set when AcceleratorOffloaded=False: the pod
+	// was given an accelerator and the engine loaded every layer on CPU. Also
+	// the reason of the Warning event emitted on that transition, so one
+	// string serves kubectl field-selectors and condition queries alike.
+	ReasonNoLayersOffloaded = "NoLayersOffloaded"
+
+	// ReasonLayersOffloaded is set when AcceleratorOffloaded=True: the engine
+	// reported at least one layer on the accelerator.
+	ReasonLayersOffloaded = "LayersOffloaded"
 )
 
 // Surface actual GPU offload in InferenceService status (#1385). A service can
@@ -298,14 +323,19 @@ func hasEngineOutput(logText string) bool {
 // silence that hid the CPU fallback in #1572. A genuinely new load prints a new
 // summary line and overwrites the value; a restart that loses the accelerator
 // reports zero offloaded layers and overwrites it too.
-func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Context, isvc *inferencev1alpha1.InferenceService) {
+//
+// It returns the pod whose log produced status.acceleration on this pass, or
+// nil when the value was cleared or retained rather than freshly observed.
+// reconcileAcceleratorOffloadedCondition judges only a fresh observation, so a
+// retained value from a pod that has since gone never raises a diagnosis.
+func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Context, isvc *inferencev1alpha1.InferenceService) *corev1.Pod {
 	// Only llama.cpp reports the offload result in the format we parse. Other
 	// runtimes clear the field rather than keep a value they did not produce.
 	switch resolveBackend(isvc).(type) {
 	case *LlamaCppBackend, *LlamaCppRouterBackend:
 	default:
 		isvc.Status.Acceleration = nil
-		return
+		return nil
 	}
 
 	podList := &corev1.PodList{}
@@ -315,20 +345,20 @@ func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Con
 	}
 	if err := r.List(ctx, podList, client.InNamespace(isvc.Namespace), labels); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to list pods for offload read")
-		return
+		return nil
 	}
 
 	containerName := resolveBackend(isvc).ContainerName()
 	pod := readyRuntimePod(podList.Items, containerName)
 	if pod == nil {
-		return
+		return nil
 	}
 
 	logText, err := r.readPodLogs(ctx, isvc.Namespace, pod.Name, containerName)
 	if err != nil || logText == "" {
 		// Reading the log is advisory: a transient read failure or an empty log
 		// means "not known right now", not "no acceleration". Retain.
-		return
+		return nil
 	}
 
 	res, found := parseLlamaOffload(logText)
@@ -339,7 +369,7 @@ func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Con
 		// loaded without ever reporting an offload — a CPU-only build prints no
 		// summary line at all — which is precisely the fallback worth naming.
 		if !hasEngineOutput(logText) {
-			return
+			return nil
 		}
 		device := "CPU"
 		if devices := acceleratorDevicesFromDeviceInfo(logText); len(devices) == 1 {
@@ -349,7 +379,7 @@ func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Con
 			device = devices[0]
 		}
 		isvc.Status.Acceleration = &inferencev1alpha1.AccelerationStatus{Device: device}
-		return
+		return pod
 	}
 	off := clampInt32(res.layersOffloaded)
 	total := clampInt32(res.layersTotal)
@@ -358,22 +388,192 @@ func (r *InferenceServiceReconciler) reconcileAccelerationStatus(ctx context.Con
 		LayersOffloaded: &off,
 		LayersTotal:     &total,
 	}
+	return pod
 }
 
-// readyRuntimePod returns the first pod whose runtime container (the one named
-// containerName) is Ready, or nil. The offload read is keyed on readiness
-// because that is when the engine has finished loading and printed the
-// offload summary; a not-ready pod may be mid-load and its log would understate
-// the offload.
-func readyRuntimePod(pods []corev1.Pod, containerName string) *corev1.Pod {
-	for _, pod := range pods {
-		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == containerName && cs.Ready {
-				return &pod
+// reconcileAcceleratorOffloadedCondition turns status.acceleration into the
+// AcceleratorOffloaded condition, plus a Warning event when a service that was
+// given an accelerator loaded every layer on CPU (#1385). source is the pod
+// whose log reconcileAccelerationStatus read on this pass, or nil.
+//
+// The verdict is keyed on the pod that produced the log, not only on the spec.
+// status.acceleration outlives the pod it was read from, and during a rollout
+// the first ready pod can still be one built from an older spec. Adding a GPU
+// to a CPU service would otherwise judge the old CPU pod's "0 layers" against
+// the new GPU request and warn about a fallback that never happened. So:
+//   - nothing requested, or nothing known: no condition, since CPU serving by
+//     design stays quiet and a stale diagnosis must not outlive its premise;
+//   - no fresh read, or a read from a pod that was not given the accelerator:
+//     leave the condition as it stands;
+//   - otherwise judge that pod's load.
+func (r *InferenceServiceReconciler) reconcileAcceleratorOffloadedCondition(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, source *corev1.Pod) {
+	acc := isvc.Status.Acceleration
+	if acc == nil || !acceleratorRequested(isvc, model) {
+		meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionAcceleratorOffloaded)
+		return
+	}
+	if source == nil || !r.podGivenAccelerator(source, isvc, model) {
+		return
+	}
+
+	now := metav1.NewTime(time.Now())
+	if acc.LayersOffloaded != nil && *acc.LayersOffloaded > 0 {
+		meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
+			Type:               ConditionAcceleratorOffloaded,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: isvc.Generation,
+			LastTransitionTime: now,
+			Reason:             ReasonLayersOffloaded,
+			Message:            offloadedMessage(acc),
+		})
+		return
+	}
+	if acc.LayersOffloaded == nil {
+		// No summary line. On the single-model server that means the engine
+		// loaded the model without ever offloading (a CPU-only build prints no
+		// summary). Router mode reaches Ready before it loads any model, so
+		// there the same log means only "nothing loaded yet".
+		if _, router := resolveBackend(isvc).(*LlamaCppRouterBackend); router {
+			return
+		}
+	}
+
+	message := noOffloadMessage(acc)
+	transitioned := !meta.IsStatusConditionFalse(isvc.Status.Conditions, ConditionAcceleratorOffloaded)
+	meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
+		Type:               ConditionAcceleratorOffloaded,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: isvc.Generation,
+		LastTransitionTime: now,
+		Reason:             ReasonNoLayersOffloaded,
+		Message:            message,
+	})
+	// Warning event on transition only, so a service that stays on CPU emits
+	// one event per episode instead of one per reconcile.
+	if transitioned && r.Recorder != nil {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonNoLayersOffloaded, "Reconcile", "%s", message)
+	}
+}
+
+// acceleratorRequested reports whether the service asked for its layers to run
+// on an accelerator: it requests a GPU (device plugin or DRA claims) and does
+// not itself turn offload off with a zero GPU-layer count in extraArgs. The
+// controller's own --n-gpu-layers comes first on the command line and
+// extraArgs last, so the user's value is the one llama.cpp keeps.
+func acceleratorRequested(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) bool {
+	if model == nil || !hasGPUPresent(isvc, model) {
+		return false
+	}
+	return !extraArgsDisableOffload(isvc.Spec.ExtraArgs)
+}
+
+// gpuLayersFlags are the spellings llama.cpp accepts for the GPU layer count.
+var gpuLayersFlags = []string{"-ngl", "--gpu-layers", "--n-gpu-layers"}
+
+// extraArgsDisableOffload reports whether the last GPU-layer count extraArgs
+// sets, in either the "--flag value" or "--flag=value" form, is zero: the user
+// asked for CPU-only serving on a GPU pod, so zero offload is not a fallback.
+func extraArgsDisableOffload(args []string) bool {
+	value, found := "", false
+	for i, a := range args {
+		for _, flag := range gpuLayersFlags {
+			if v, ok := strings.CutPrefix(a, flag+"="); ok {
+				value, found = v, true
+			} else if a == flag && i+1 < len(args) {
+				value, found = args[i+1], true
 			}
 		}
 	}
-	return nil
+	return found && strings.TrimSpace(value) == "0"
+}
+
+// podGivenAccelerator reports whether pod was scheduled with the accelerator
+// the service requests: a DRA claim, or the GPU extended resource the
+// deployment builder puts on the runtime container (the same resolution,
+// including gpuSharing, so a shared or partitioned seat counts).
+func (r *InferenceServiceReconciler) podGivenAccelerator(pod *corev1.Pod, isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) bool {
+	if len(pod.Spec.ResourceClaims) > 0 {
+		return true
+	}
+	resourceName := gpuResourceNameForSpec(model)
+	if sharing, err := resolveGPUSharing(isvc, model, r.GPUSharingSharedPool); err == nil {
+		resourceName = sharing.resourceName
+	}
+	containerName := resolveBackend(isvc).ContainerName()
+	for _, c := range pod.Spec.Containers {
+		if c.Name != containerName {
+			continue
+		}
+		if q, ok := c.Resources.Limits[resourceName]; ok && !q.IsZero() {
+			return true
+		}
+		if q, ok := c.Resources.Requests[resourceName]; ok && !q.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+func offloadedMessage(acc *inferencev1alpha1.AccelerationStatus) string {
+	device := acc.Device
+	if device == "" {
+		device = "the accelerator"
+	}
+	if acc.LayersTotal != nil {
+		return fmt.Sprintf("Engine offloaded %d/%d layers to %s", *acc.LayersOffloaded, *acc.LayersTotal, device)
+	}
+	return fmt.Sprintf("Engine offloaded %d layers to %s", *acc.LayersOffloaded, device)
+}
+
+// noOffloadMessage names what the engine saw, because the two causes are fixed
+// in different places: a device the engine saw but put nothing on points at
+// the load (layer count, device memory), while no device at all points at the
+// pod (render group, device mount, an image without a GPU backend).
+func noOffloadMessage(acc *inferencev1alpha1.AccelerationStatus) string {
+	layers := "every layer is"
+	if acc.LayersTotal != nil {
+		layers = fmt.Sprintf("all %d layers are", *acc.LayersTotal)
+	}
+	if acc.Device != "" && acc.Device != "CPU" {
+		return fmt.Sprintf("The pod was given an accelerator and the engine saw %s, but it offloaded 0 layers; "+
+			"%s running on CPU. Check the GPU layer count and the device's free memory.", acc.Device, layers)
+	}
+	return fmt.Sprintf("The pod was given an accelerator but the engine found no usable GPU; %s running on CPU. "+
+		"Check that the container can open the device (for Vulkan or ROCm, podSecurityContext.supplementalGroups "+
+		"must include the host's render group) and that the runtime image has a GPU backend.", layers)
+}
+
+// readyRuntimePod returns the pod with the lowest name among those whose
+// runtime container (the one named containerName) is Ready, or nil. The offload
+// read is keyed on readiness because that is when the engine has finished
+// loading and printed the offload summary; a not-ready pod may be mid-load and
+// its log would understate the offload. The pick is by name, not list order,
+// because the cache lists in no fixed order: with replicas that loaded
+// differently, a first-in-list pick would flip status.acceleration and the
+// AcceleratorOffloaded condition between them, and warn on every flip.
+func readyRuntimePod(pods []corev1.Pod, containerName string) *corev1.Pod {
+	var picked *corev1.Pod
+	for i := range pods {
+		pod := &pods[i]
+		if !runtimeContainerIsReady(pod, containerName) {
+			continue
+		}
+		if picked == nil || pod.Name < picked.Name {
+			picked = pod
+		}
+	}
+	return picked
+}
+
+// runtimeContainerIsReady reports whether pod's container named containerName
+// is Ready.
+func runtimeContainerIsReady(pod *corev1.Pod, containerName string) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == containerName && cs.Ready {
+			return true
+		}
+	}
+	return false
 }
 
 // clampInt32 converts an int to int32, saturating at the int32 bounds. A layer
