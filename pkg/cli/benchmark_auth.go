@@ -32,11 +32,13 @@ import (
 // when --api-key-file is absent.
 const benchmarkAPIKeyEnv = "LLMKUBE_API_KEY" //nolint:gosec // G101: env var name, not a credential value
 
-// runtimeVLLM and vllmAPIKeyEnv mirror the controller's names; pkg/cli cannot
-// import internal/controller.
+// runtimeVLLM, vllmAPIKeyEnv, runtimeDluth and dluthAPIKeyEnv mirror the
+// controller's names; pkg/cli cannot import internal/controller.
 const (
-	runtimeVLLM   = "vllm"
-	vllmAPIKeyEnv = "VLLM_API_KEY" //nolint:gosec // G101: env var name, not a credential value
+	runtimeVLLM    = "vllm"
+	vllmAPIKeyEnv  = "VLLM_API_KEY" //nolint:gosec // G101: env var name, not a credential value
+	runtimeDluth   = "dluth"
+	dluthAPIKeyEnv = "DLUTH_API_KEY" //nolint:gosec // G101: env var name, not a credential value
 )
 
 // applyExplicitAPIKey loads the key from --api-key-file or LLMKUBE_API_KEY into
@@ -102,6 +104,8 @@ func unresolvableKeyReason(isvc *inferencev1alpha1.InferenceService) string {
 		return "--api-key in spec.args"
 	case isvc.Spec.Runtime == runtimeVLLM && hasEnv(isvc, vllmAPIKeyEnv):
 		return vllmAPIKeyEnv + " in spec.env"
+	case isvc.Spec.Runtime == runtimeDluth && hasEnv(isvc, dluthAPIKeyEnv):
+		return dluthAPIKeyEnv + " in spec.env"
 	}
 	return ""
 }

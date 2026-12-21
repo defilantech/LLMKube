@@ -2168,7 +2168,7 @@ func (r *InferenceServiceReconciler) emitSpecAdvisoryEvents(isvc *inferencev1alp
 	}
 	if shouldWarnDluthUnstagedRepo(model, isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonDluthModelNotStaged, "Reconcile",
-			"Model %s has no spec.files, so it is not staged as a checkpoint directory, and Dlúth reads a directory and never downloads. List the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors) for HuggingFace, s3:// or oci:// sources, or make the source itself a checkpoint directory for file://, http(s):// or absolute-path sources", model.Name)
+			"Model %s has no spec.files, so it is not staged as a checkpoint directory, and Dlúth reads a directory and never downloads. List the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors) for HuggingFace or s3:// sources; an oci:// artifact mounts whole at /model-source, so pass its checkpoint directory as --model in spec.extraArgs; for local or file:// paths, set spec.skipModelInit: true and mount the checkpoint directory into the serving container", model.Name)
 	}
 	if needsCPUOffloadNoopWarning(isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "CPUOffloadUnverified", "Reconcile",

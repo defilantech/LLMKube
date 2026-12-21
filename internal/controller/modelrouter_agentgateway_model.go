@@ -282,7 +282,7 @@ func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 			return nil, &agentGatewayRefusalError{
 				reason: modelRouterAgentGatewayReasonUnsupportedRuntime,
 				message: fmt.Sprintf("backend %q: InferenceService %q runs runtime %q, which agentGatewayRef.routing: "+
-					"Model has no agentgateway provider mapping for (supported: llamacpp, vllm, radiance in chat mode); use routing: "+
+					"Model has no agentgateway provider mapping for (supported: llamacpp and vllm in any mode; radiance and dluth in chat mode); use routing: "+
 					"InferencePool for it", b.Name, isvc.Name, runtimeNameLabel(isvc)),
 			}
 		}

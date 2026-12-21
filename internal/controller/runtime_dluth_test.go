@@ -643,3 +643,20 @@ func TestDluthUnstagedRepoWarnings(t *testing.T) {
 		t.Error("vLLM keeps MissingSkipModelInit and never gets the dluth warning")
 	}
 }
+
+// Dlúth reads a staged model directory and never reaches for the Hub, so
+// spec.hubOffline takes nothing from it: the HubOfflineRuntimeDownload warning
+// must not fire for a dluth service even with skipModelInit and an HF-repo
+// Model (the user mounts the checkpoint and passes --model in extraArgs).
+func TestDluthHubOfflineIsNotARuntimeDownload(t *testing.T) {
+	yes := true
+	isvc := dluthISvc(func(s *inferencev1alpha1.InferenceServiceSpec) {
+		s.HubOffline = &yes
+		s.SkipModelInit = &yes
+	})
+	model := &inferencev1alpha1.Model{}
+	model.Spec.Source = "defilantech/Qwen4-35B-A3B-BE-NVFP4"
+	if hubOfflineRuntimeDownload(isvc, model, &DluthBackend{}) {
+		t.Error("hubOfflineRuntimeDownload(dluth) = true, want false: the engine does not download")
+	}
+}

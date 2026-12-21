@@ -450,8 +450,11 @@ func (r *ModelRouterReconciler) localBackendServedModel(
 	case RuntimeDluth:
 		// Dlúth answers to its --name (the user's, else the modelRef), which
 		// DluthBackend.BuildArgs sets unless extraArgs already carries one.
+		// Dlúth's parser is last-flag-wins (the cli.rs --name arm keeps the
+		// latest value), so with several --name entries the last is what the
+		// engine serves, matching servedContextLength's precedence.
 		if names, ok := extraArgValues(isvc.Spec.ExtraArgs, "name"); ok && len(names) > 0 {
-			return names[0]
+			return names[len(names)-1]
 		}
 		return servedModelName(isvc, nil)
 	case RuntimeRadiance:
