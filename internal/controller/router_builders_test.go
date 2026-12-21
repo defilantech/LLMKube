@@ -2191,7 +2191,7 @@ func TestCompileRouterConfigConcurrencyLimit(t *testing.T) {
 		{
 			name:       "dluth --max-batch in extraArgs wins over parallelSlots",
 			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
-			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(128), ExtraArgs: []string{"--max-batch", "8"}},
+			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(8), ExtraArgs: []string{"--max-batch", "8"}},
 			want:       8,
 		},
 		{
@@ -2201,11 +2201,12 @@ func TestCompileRouterConfigConcurrencyLimit(t *testing.T) {
 			want:       4,
 		},
 		{
-			// Unset leaves Dlúth's own default, which the router reports as
-			// "the runtime picks its own": the key stays absent.
-			name:       "dluth without parallelSlots carries no limit",
+			// Neither flag set: Dlúth's own default of one conversation
+			// (cli.rs max_batch: 1), stated rather than left absent.
+			name:       "dluth without parallelSlots reports the engine default",
 			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
 			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth},
+			want:       1,
 		},
 		{
 			name: "a service backend carries no limit",

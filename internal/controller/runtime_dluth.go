@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -65,7 +64,8 @@ func (b *DluthBackend) DefaultPort() int32 { return 8080 }
 func (b *DluthBackend) NeedsModelInit() bool { return true }
 
 // SupportedArchitectures: the default image's kernels are built for the GB10's
-// arm64 host only. A user-supplied spec.image bypasses the constraint (#1479).
+// arm64 host only. An operator-chosen image bypasses the constraint, whether
+// it arrives as spec.image (#1479) or as a fleet runtimeImages.dluth override.
 func (b *DluthBackend) SupportedArchitectures() []string { return []string{"arm64"} }
 
 // DefaultHPAMetric: Dlúth exports the dluth_requests_waiting gauge on /metrics
@@ -247,16 +247,15 @@ func (b *DluthBackend) IdleProbe(_ *inferencev1alpha1.InferenceService, client *
 }
 
 // dluthUnstagedSource maps a Model source to a checkpoint directory Dlúth can
-// read when nothing is staged: an absolute path, or a file:// URL naming one,
-// resolves to its path. A scheme source that needs the operator's staging
-// (pvc://, s3://, hf://, a bare repo id) does not resolve, and the service's
-// --model in spec.extraArgs supplies the directory instead.
+// read when nothing is staged, reusing the repo's local-source classifier: an
+// absolute path, or a file:// URL in any case spelling, resolves to its path
+// (getLocalPath strips the scheme). A scheme source that needs the operator's
+// staging (pvc://, s3://, hf://, oci://, a bare repo id, a generic http(s)
+// URL) does not resolve, and the service's --model in spec.extraArgs supplies
+// the directory instead.
 func dluthUnstagedSource(source string) (string, bool) {
-	if stripped, ok := strings.CutPrefix(source, "file://"); ok {
-		source = stripped
-	}
-	if strings.HasPrefix(source, "/") {
-		return source, true
+	if isLocalSource(source) {
+		return getLocalPath(source), true
 	}
 	return "", false
 }

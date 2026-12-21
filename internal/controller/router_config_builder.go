@@ -962,15 +962,16 @@ func servedConcurrencyLimit(isvc *inferencev1alpha1.InferenceService, metal bool
 		// Dlúth serves --max-batch concurrent conversations. The backend has
 		// no CommandBuilder, so its rendered flags reach the container even
 		// with spec.command, and BuildArgs appends extraArgs last, so an
-		// extraArgs flag wins over parallelSlots. Unset leaves Dlúth's own
-		// default, reported as zero ("the runtime picks its own").
+		// extraArgs flag wins over parallelSlots. Neither set leaves Dlúth's
+		// own default of one conversation (dluth cli.rs max_batch: 1), which
+		// the router can state rather than guess.
 		if n, ok := extraArgInt(args, "max-batch"); ok {
 			return n
 		}
 		if slots > 0 {
 			return slots
 		}
-		return 0
+		return 1
 	case "", "llamacpp":
 		return llamaCppSlots(args, slots)
 	}

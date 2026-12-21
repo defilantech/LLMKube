@@ -172,6 +172,14 @@ func TestDluthBuildArgsUnstagedSource(t *testing.T) {
 		t.Errorf("BuildArgs(file:// source) = %q, want %q", got, want)
 	}
 
+	// The classifier folds the scheme's case: FILE:// resolves like file://.
+	upperFile := &inferencev1alpha1.Model{}
+	upperFile.Spec.Source = "FILE:///models/qwen4-weights"
+	got = (&DluthBackend{}).BuildArgs(dluthISvc(nil), upperFile, "", "", 8080)
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildArgs(FILE:// source) = %q, want %q", got, want)
+	}
+
 	scheme := &inferencev1alpha1.Model{}
 	scheme.Spec.Source = "pvc://models-pvc/Qwen4-35B-A3B-BE-NVFP4"
 	got = (&DluthBackend{}).BuildArgs(dluthISvc(nil), scheme, "", "", 8080)
