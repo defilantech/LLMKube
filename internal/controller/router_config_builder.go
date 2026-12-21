@@ -886,6 +886,25 @@ func servedContextLength(isvc *inferencev1alpha1.InferenceService) int64 {
 			n = padTo256(n / int64(*p))
 		}
 		return n
+	case RuntimeDluth:
+		// Dlúth's --context is one conversation's token budget, not a shared
+		// pool split across slots, so no per-slot division applies. An
+		// extraArgs flag wins over the rendered one; unset leaves Dlúth's
+		// per-model default, which the router cannot know.
+		if values, ok := extraArgValues(args, "context"); ok {
+			if len(values) == 0 {
+				return 0
+			}
+			n, err := strconv.ParseInt(values[len(values)-1], 10, 64)
+			if err != nil || n < 1 {
+				return 0
+			}
+			return n
+		}
+		if isvc.Spec.ContextSize != nil {
+			return int64(*isvc.Spec.ContextSize)
+		}
+		return 0
 	}
 	// llamacpp-router loads models on demand, each with its own context, so
 	// there is no single length to publish.
@@ -939,6 +958,19 @@ func servedConcurrencyLimit(isvc *inferencev1alpha1.InferenceService, metal bool
 		if cfg := isvc.Spec.SGLangConfig; cfg != nil && cfg.MaxRunningRequests != nil && !command {
 			return int64(*cfg.MaxRunningRequests)
 		}
+	case RuntimeDluth:
+		// Dlúth serves --max-batch concurrent conversations. The backend has
+		// no CommandBuilder, so its rendered flags reach the container even
+		// with spec.command, and BuildArgs appends extraArgs last, so an
+		// extraArgs flag wins over parallelSlots. Unset leaves Dlúth's own
+		// default, reported as zero ("the runtime picks its own").
+		if n, ok := extraArgInt(args, "max-batch"); ok {
+			return n
+		}
+		if slots > 0 {
+			return slots
+		}
+		return 0
 	case "", "llamacpp":
 		return llamaCppSlots(args, slots)
 	}

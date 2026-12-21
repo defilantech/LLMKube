@@ -1204,6 +1204,26 @@ func TestCompileRouterConfigModelInfo(t *testing.T) {
 			want: &router.ModelInfo{InputModalities: []string{"text"}, OutputModalities: []string{"text"}},
 		},
 		{
+			// Dlúth's --context is one conversation's budget, not a shared pool
+			// split across slots, so parallelSlots does not divide it.
+			name: "dluth publishes the whole contextSize regardless of parallelSlots",
+			info: &inferencev1alpha1.RouterBackendModelInfo{},
+			isvc: &inferencev1alpha1.InferenceServiceSpec{Runtime: "dluth", ContextSize: i32(32768), ParallelSlots: i32(4)},
+			want: &router.ModelInfo{InputModalities: []string{"text"}, OutputModalities: []string{"text"}, ContextLength: 32768},
+		},
+		{
+			name: "dluth --context in extraArgs wins over contextSize",
+			info: &inferencev1alpha1.RouterBackendModelInfo{},
+			isvc: &inferencev1alpha1.InferenceServiceSpec{Runtime: "dluth", ContextSize: i32(262144), ExtraArgs: []string{"--context", "131072"}},
+			want: &router.ModelInfo{InputModalities: []string{"text"}, OutputModalities: []string{"text"}, ContextLength: 131072},
+		},
+		{
+			name: "dluth without contextSize publishes no context length",
+			info: &inferencev1alpha1.RouterBackendModelInfo{},
+			isvc: &inferencev1alpha1.InferenceServiceSpec{Runtime: "dluth"},
+			want: &router.ModelInfo{InputModalities: []string{"text"}, OutputModalities: []string{"text"}},
+		},
+		{
 			name:         "no modelInfo compiles to nil even with vision",
 			capabilities: []string{"vision"},
 			isvc:         vllm(524288),
@@ -2167,6 +2187,25 @@ func TestCompileRouterConfigConcurrencyLimit(t *testing.T) {
 			resolution:  inferencev1alpha1.RouterBackendResolutionEndpoint,
 			isvc:        inferencev1alpha1.InferenceServiceSpec{ParallelSlots: i32(1)},
 			accelerator: "metal",
+		},
+		{
+			name:       "dluth --max-batch in extraArgs wins over parallelSlots",
+			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
+			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(128), ExtraArgs: []string{"--max-batch", "8"}},
+			want:       8,
+		},
+		{
+			name:       "dluth parallelSlots",
+			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
+			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(4)},
+			want:       4,
+		},
+		{
+			// Unset leaves Dlúth's own default, which the router reports as
+			// "the runtime picks its own": the key stays absent.
+			name:       "dluth without parallelSlots carries no limit",
+			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
+			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth},
 		},
 		{
 			name: "a service backend carries no limit",
