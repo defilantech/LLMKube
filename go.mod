@@ -5,9 +5,10 @@ go 1.27.5
 require (
 	github.com/defilantech/socair-verify v0.1.0
 	github.com/go-logr/logr v1.4.4
+	github.com/google/cel-go v0.29.2
 	github.com/google/go-containerregistry v0.22.1
 	github.com/onsi/ginkgo/v2 v2.36.0
-	github.com/onsi/gomega v1.44.0
+	github.com/onsi/gomega v1.46.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.74.0
@@ -18,8 +19,8 @@ require (
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.opentelemetry.io/proto/otlp v1.12.0
 	go.uber.org/zap v1.28.0
-	golang.org/x/net v0.64.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.86.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.4
@@ -65,7 +66,6 @@ require (
 	github.com/go-openapi/swag/typeutils v0.29.2 // indirect
 	github.com/go-openapi/swag/yamlutils v0.29.2 // indirect
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
-	github.com/google/cel-go v0.29.2 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/pprof v0.0.0-20261207092506-5fc685c84086 // indirect
@@ -100,8 +100,8 @@ require (
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.4.0 // indirect
