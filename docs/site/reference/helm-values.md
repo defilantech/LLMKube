@@ -403,6 +403,7 @@ Fleet-wide runtime image overrides (#1197). When set, a value replaces the opera
 | `runtimeImages.vllm` | `""` |  |
 | `runtimeImages.sglang` | `""` |  |
 | `runtimeImages.tgi` | `""` |  |
+| `runtimeImages.dluth` | `""` |  |
 
 ## platformFloors
 

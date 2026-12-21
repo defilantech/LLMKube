@@ -81,14 +81,14 @@ func TestDluthBuildArgs(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "minimal spec gets serve, the staged path, a reachable listen address and the served name",
+			name: "minimal spec gets serve, the staged path as --model, a reachable listen address and the served name",
 			mut:  nil,
-			want: []string{"serve", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"},
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"},
 		},
 		{
 			name: "bindAddress maps to --listen",
 			mut:  func(s *inferencev1alpha1.InferenceServiceSpec) { s.BindAddress = "10.0.0.1" },
-			want: []string{"serve", "/models/qwen4", "--listen", "10.0.0.1:8080", "--name", "qwen4-35b-a3b"},
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "10.0.0.1:8080", "--name", "qwen4-35b-a3b"},
 		},
 		{
 			name: "contextSize, parallelSlots and a draft path map to their flags",
@@ -96,13 +96,13 @@ func TestDluthBuildArgs(t *testing.T) {
 				s.ContextSize = ptrInt32(262144)
 				s.ParallelSlots = ptrInt32(4)
 			},
-			want: []string{"serve", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b",
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b",
 				"--context", "262144", "--max-batch", "4", "--draft", "/models/dflash2"},
 		},
 		{
 			name: "unset contextSize and parallelSlots leave Dlúth's own defaults",
 			mut:  nil,
-			want: []string{"serve", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"},
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"},
 		},
 		{
 			name: "every dluthConfig field maps to its flag",
@@ -115,7 +115,7 @@ func TestDluthBuildArgs(t *testing.T) {
 					Comm:           "rdma",
 				}
 			},
-			want: []string{"serve", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b",
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b",
 				"--cache-mb", "4096", "--queue", "16", "--effort", "high", "--thinking-budget", "2048", "--comm", "rdma"},
 		},
 		{
@@ -123,17 +123,17 @@ func TestDluthBuildArgs(t *testing.T) {
 			mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
 				s.DluthConfig = &inferencev1alpha1.DluthConfig{CacheMB: ptrInt32(0)}
 			},
-			want: []string{"serve", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b", "--cache-mb", "0"},
+			want: []string{"serve", "--model", "/models/qwen4", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b", "--cache-mb", "0"},
 		},
 		{
 			name: "extraArgs win: an operator flag already passed is skipped and extraArgs come last",
 			mut: func(s *inferencev1alpha1.InferenceServiceSpec) {
 				s.BindAddress = "10.0.0.1"
 				s.ContextSize = ptrInt32(4096)
-				s.ExtraArgs = []string{"--listen", "0.0.0.0:9099", "--context", "8192", "--guesses", "2"}
+				s.ExtraArgs = []string{"--model", "/mnt/custom", "--listen", "0.0.0.0:9099", "--context", "8192", "--guesses", "2"}
 			},
-			want: []string{"serve", "/models/qwen4", "--name", "qwen4-35b-a3b",
-				"--listen", "0.0.0.0:9099", "--context", "8192", "--guesses", "2"},
+			want: []string{"serve", "--name", "qwen4-35b-a3b",
+				"--model", "/mnt/custom", "--listen", "0.0.0.0:9099", "--context", "8192", "--guesses", "2"},
 		},
 	}
 	for _, tc := range tests {
@@ -148,6 +148,28 @@ func TestDluthBuildArgs(t *testing.T) {
 				t.Errorf("BuildArgs =\n%q\nwant\n%q", got, tc.want)
 			}
 		})
+	}
+}
+
+// With skipModelInit nothing is staged: a Model whose source is already an
+// absolute container path flows through as the --model directory. A scheme
+// source (pvc://, s3://, a bare repo id) does not, so --model stays out and
+// Dlúth answers "--model is needed" unless spec.extraArgs supplies it.
+func TestDluthBuildArgsUnstagedSource(t *testing.T) {
+	absolute := &inferencev1alpha1.Model{}
+	absolute.Spec.Source = "/models/qwen4-weights"
+	got := (&DluthBackend{}).BuildArgs(dluthISvc(nil), absolute, "", "", 8080)
+	want := []string{"serve", "--model", "/models/qwen4-weights", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"}
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildArgs(absolute source) = %q, want %q", got, want)
+	}
+
+	scheme := &inferencev1alpha1.Model{}
+	scheme.Spec.Source = "pvc://models-pvc/Qwen4-35B-A3B-BE-NVFP4"
+	got = (&DluthBackend{}).BuildArgs(dluthISvc(nil), scheme, "", "", 8080)
+	want = []string{"serve", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"}
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildArgs(scheme source) = %q, want %q", got, want)
 	}
 }
 
@@ -449,6 +471,70 @@ func TestDluthDropPageCacheBeforeBoot(t *testing.T) {
 	}
 }
 
+// A multi-node dluth service that asks for the drop through its own memory
+// block lets the group's multinode-memory-prep container own it, so a member
+// pod never carries two containers doing the same node-wide drop. The dluth
+// prep still owns the drop when the multi-node memory block does not ask.
+func TestDluthMemoryPrepSingleOwnerWithMultiNode(t *testing.T) {
+	model := placementModel("qwen4-35b", "cuda")
+	model.Spec.Format = "safetensors"
+	isvc := placementISvc("dl-mn", "qwen4-35b", RuntimeDluth)
+	isvc.Spec.Image = ""
+	isvc.Spec.DluthConfig = &inferencev1alpha1.DluthConfig{DropPageCacheBeforeBoot: true}
+	isvc.Spec.MultiNode = &inferencev1alpha1.MultiNodeSpec{
+		Members: []inferencev1alpha1.MultiNodeMember{
+			{Node: "spark-1", Fabric: &inferencev1alpha1.MultiNodeMemberFabric{Address: "192.168.1.28"}},
+			{Node: "spark-2"},
+		},
+		Memory: &inferencev1alpha1.MultiNodeMemory{DropPageCacheBeforeBoot: true},
+	}
+	r := &InferenceServiceReconciler{ModelCachePath: "/models", InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+	dep := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 1, "", "")
+	tmpl := dep.Spec.Template
+
+	countPrep := func(names []string) int {
+		n := 0
+		for _, name := range names {
+			if strings.HasSuffix(name, "-memory-prep") {
+				n++
+			}
+		}
+		return n
+	}
+	containerNames := func(containers []corev1.Container) []string {
+		names := make([]string, 0, len(containers))
+		for _, c := range containers {
+			names = append(names, c.Name)
+		}
+		return names
+	}
+
+	// The template itself carries no dluth prep: the multi-node memory block
+	// asks for the drop, so the group's prep owns it.
+	tmplNames := containerNames(tmpl.Spec.InitContainers)
+	if slices.Contains(tmplNames, dluthMemoryPrepContainer) {
+		t.Errorf("template init containers = %v, want %s suppressed while the multi-node memory block asks for the drop", tmplNames, dluthMemoryPrepContainer)
+	}
+
+	// The member pod gets exactly one prep container, the group's.
+	member := memberPodFromTemplate(tmpl, isvc, isvc.Spec.MultiNode.Members[1], 1, &DluthBackend{}, r.InitContainerImage)
+	memberNames := containerNames(member.Spec.InitContainers)
+	if countPrep(memberNames) != 1 || !slices.Contains(memberNames, multiNodeMemoryPrepContainer) {
+		t.Errorf("member init containers = %v, want exactly one *-memory-prep named %s", memberNames, multiNodeMemoryPrepContainer)
+	}
+
+	// Without the multi-node ask, the dluth prep owns the drop alone.
+	isvc.Spec.MultiNode.Memory = nil
+	dep2 := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 1, "", "")
+	names2 := containerNames(dep2.Spec.Template.Spec.InitContainers)
+	if !slices.Contains(names2, dluthMemoryPrepContainer) {
+		t.Errorf("init containers = %v, want %s to own the drop when the multi-node memory block does not ask", names2, dluthMemoryPrepContainer)
+	}
+	if countPrep(names2) != 1 {
+		t.Errorf("init containers = %v, want exactly one *-memory-prep container", names2)
+	}
+}
+
 // A draft Model referenced by spec.speculativeDecoding.draftModelRef is staged
 // into the same pod and its directory reaches --draft, like tensorfold.
 func TestDluthDeploymentPassesStagedDrafter(t *testing.T) {
@@ -469,13 +555,20 @@ func TestDluthDeploymentPassesStagedDrafter(t *testing.T) {
 	r := &InferenceServiceReconciler{ModelCachePath: "/models", InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
 	dep := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), draft, 1, "", "")
 	args := dep.Spec.Template.Spec.Containers[0].Args
+	m := slices.Index(args, "--model")
+	if m < 0 || m+1 >= len(args) || args[m+1] == "" {
+		t.Fatalf("args = %q, want --model <staged dir>", args)
+	}
 	i := slices.Index(args, "--draft")
 	if i < 0 || i+1 >= len(args) || args[i+1] == "" {
 		t.Fatalf("args = %q, want --draft <staged dir>", args)
 	}
+	if args[m+1] == args[i+1] {
+		t.Errorf("model dir %q and drafter dir %q must both be set and differ", args[m+1], args[i+1])
+	}
 	// The engine loads a checkpoint directory; a single-file path means the
 	// Model was not staged as a repository.
-	for _, p := range []string{args[1], args[i+1]} {
+	for _, p := range []string{args[m+1], args[i+1]} {
 		if strings.HasSuffix(p, ".gguf") || strings.HasSuffix(p, ".safetensors") {
 			t.Errorf("path %q is a file, want the staged checkpoint directory", p)
 		}

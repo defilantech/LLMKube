@@ -2178,7 +2178,9 @@ type DluthConfig struct {
 	// RdmaTrafficClass sets the RoCE v2 IP traffic class (DSCP) as Dlúth's
 	// DLUTH_RDMA_TC environment variable, for example 106. It must fit Dlúth's
 	// u8 bound (0-255); unset leaves Dlúth's default (106). Only read when the
-	// group communicates over RDMA (--comm auto or rdma).
+	// group communicates over RDMA (--comm auto or rdma), and emitted only on
+	// spec.multiNode members: a single-node service has no group to mark, so
+	// the field is inert there.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=255
 	// +optional

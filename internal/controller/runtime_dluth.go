@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -75,9 +76,24 @@ func (b *DluthBackend) DefaultHPAMetric() string { return "dluth_requests_waitin
 // extraArgs come last so user flags win.
 func (b *DluthBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
 	extra := isvc.Spec.ExtraArgs
-	args := []string{"serve", modelPath}
+	// Dlúth takes the checkpoint as --model <directory>. With skipModelInit
+	// nothing is staged: a Model whose source is already an absolute container
+	// path flows through as the directory; a scheme source (pvc://, s3://, a
+	// bare repo id) does not, and a --model in spec.extraArgs supplies the
+	// directory instead (it wins anyway). An empty source leaves --model out
+	// and Dlúth answers "--model is needed".
+	source := modelPath
+	if source == "" && model != nil && strings.HasPrefix(model.Spec.Source, "/") {
+		source = model.Spec.Source
+	}
+	args := []string{"serve"}
+	if source != "" && !hasMatchingExtraArg(extra, "model") {
+		args = append(args, "--model", source)
+	}
 	// Dlúth's own listen default is loopback (127.0.0.1:8080), which a Service
 	// cannot reach, so --listen is always emitted unless extraArgs carries it.
+	// spec.bindAddress overrides the host for nodes where the :: default does
+	// not fit (for example a kernel with IPv6 disabled).
 	if !hasMatchingExtraArg(extra, "listen") {
 		host := "::"
 		if isvc.Spec.BindAddress != "" {
@@ -227,10 +243,16 @@ const dluthMemoryPrepContainer = "dluth-memory-prep"
 
 // dluthMemoryPrepInitContainer is the multi-node memory prep (privileged,
 // root, read-only root filesystem, nothing mounted) asked to drop the page
-// cache, for a single dluth pod; false when the service does not ask.
+// cache, for a single dluth pod; false when the service does not ask. When
+// spec.multiNode also asks for the drop through its own memory block, the
+// group's multinode-memory-prep container owns it and this one stays out, so
+// a member pod never carries two containers doing the same node-wide drop.
 func dluthMemoryPrepInitContainer(isvc *inferencev1alpha1.InferenceService, image string) (corev1.Container, bool) {
 	cfg := isvc.Spec.DluthConfig
 	if isvc.Spec.Runtime != RuntimeDluth || cfg == nil || !cfg.DropPageCacheBeforeBoot {
+		return corev1.Container{}, false
+	}
+	if mn := isvc.Spec.MultiNode; mn != nil && mn.Memory != nil && mn.Memory.DropPageCacheBeforeBoot {
 		return corev1.Container{}, false
 	}
 	prep, ok := multiNodeMemoryPrepInitContainer(&inferencev1alpha1.MultiNodeMemory{DropPageCacheBeforeBoot: true}, image)

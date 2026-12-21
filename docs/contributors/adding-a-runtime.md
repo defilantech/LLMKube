@@ -82,7 +82,12 @@ through on non-Metal Models.
 
 ```bash
 make manifests generate
+make docs-reference
 ```
+
+`make docs-reference` regenerates the CLI, Helm values, metrics and CRD
+reference pages under `docs/site/reference`; CI's `make check-docs-reference`
+drift-check fails when a change lands without them.
 
 Sync CRDs to Helm chart (preserve `crds.install` and `crds.keep` guards):
 
