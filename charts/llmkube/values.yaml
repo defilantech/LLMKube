@@ -926,6 +926,7 @@ runtimeImages:
   vllm: ""
   sglang: ""
   tgi: ""
+  dluth: ""
 
 # Informational platform floors for NVIDIA Blackwell (B200-class) serving
 # (#1197). With show: true they render into NOTES.txt at install time so a

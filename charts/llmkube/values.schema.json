@@ -790,7 +790,8 @@
         "llamacpp": { "type": "string" },
         "vllm": { "type": "string" },
         "sglang": { "type": "string" },
-        "tgi": { "type": "string" }
+        "tgi": { "type": "string" },
+        "dluth": { "type": "string" }
       }
     },
     "platformFloors": {

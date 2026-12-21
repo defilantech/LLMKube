@@ -217,7 +217,7 @@ func main() {
 			"that binds on the serving node (opt-in escape hatch for multi-node clusters without RWX).")
 	flag.StringVar(&runtimeImages, "runtime-images", "",
 		"Fleet-wide runtime image overrides as runtime=image[,runtime=image] with runtimes "+
-			"llamacpp|vllm|sglang|tgi (chart value runtimeImages.*). Overrides the built-in "+
+			"llamacpp|vllm|sglang|tgi|dluth (chart value runtimeImages.*). Overrides the built-in "+
 			"defaults and vendor divergences for air-gapped/mirrored registries; an explicit "+
 			"InferenceService spec.image still wins.")
 	flag.StringVar(&allowedHostPathRoots, "allowed-host-path-roots", "",
