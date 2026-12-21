@@ -179,6 +179,7 @@ default for each runtime backend:
 | `vllm`    | `vllm:num_requests_running`   | Requests currently in flight on the vLLM pod.      |
 | `tgi`     | `tgi:queue_size`              | See the TGI caveat below.                          |
 | `sglang`  | `sglang:num_running_reqs`     | Requests currently in flight on the SGLang pod.    |
+| `dluth`   | `dluth_requests_waiting`      | Chat requests queued on the Dlúth pod; the request being answered is not waiting. |
 
 > **TGI caveat.** Unlike the other three, TGI does not publish a
 > `tgi:queue_size` series; its own gauge is `tgi_batch_current_size`

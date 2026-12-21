@@ -15,7 +15,7 @@ for any cluster where the weights only fit across machines. It is not a
 replacement for tensor parallel inside one chassis: a model that fits eight
 GPUs on one node stays a single pod with `tensorParallelSize: 8`.
 
-Supported runtime in this release: vLLM.
+Supported runtime in this release: vLLM and Dlúth.
 
 ## The spec
 

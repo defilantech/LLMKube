@@ -1409,6 +1409,7 @@ whatever `--model-downloader` says:
 |-----------|---------------|
 | `runtime-cache-prep` | the service requests a runtime cache (`spec.modelCache.runtimeCache`), unless `--model-cache-prep=never` |
 | `tensorfold-memory-prep` | `spec.runtime: tensorfold` with `spec.tensorFoldConfig.dropPageCacheBeforeBoot` |
+| `dluth-memory-prep` | `spec.runtime: dluth` with `spec.dluthConfig.dropPageCacheBeforeBoot` |
 | `multinode-memory-prep`, `multinode-memory-guard` | `spec.multiNode.memory` sets `dropPageCacheBeforeBoot`, `sysctls`, or a flush/suspend floor |
 | the `MetalNode` dial-back verifier | a `MetalNode` is verified |
 

@@ -349,10 +349,11 @@ One machine with two RTX 5060 Ti GPUs, 10 iterations of 256 max tokens per model
 - NVIDIA CUDA (T4, L4, A100, RTX)
 - AMD GPUs with llama.cpp Vulkan or ROCm images, including Strix Halo ([guide](docs/amd-rocm-quickstart.md))
 - AMD GPUs with Radiance serving `.rad` models ([guide](docs/site/guides/radiance.md))
+- NVIDIA GB10 with Dlúth's ahead-of-time-compiled CUDA engine, single-node or multi-node via `runtime: dluth` ([samples](config/samples/inferenceservice_dluth_qwen4_gb10.yaml))
 - Intel GPU (i915 or xe plugin resources) with llama.cpp SYCL backend
 - Apple Silicon (M-series) Metal via [Metal Agent](deployment/macos/)
 - Multi-GPU inference for 13B-70B+ models ([guide](https://llmkube.com/docs/guides/multi-gpu))
-- Multi-node inference: one model across several nodes with `spec.multiNode` (vLLM) ([guide](docs/site/guides/multi-node-inference.md))
+- Multi-node inference: one model across several nodes with `spec.multiNode` (vLLM, dluth) ([guide](docs/site/guides/multi-node-inference.md))
 - Automatic layer offloading and tensor splitting
 - GPU queue management with priority classes
 - DRA passthrough (resource.k8s.io/v1) for CRI-based device scheduling (Kubernetes 1.34+)
