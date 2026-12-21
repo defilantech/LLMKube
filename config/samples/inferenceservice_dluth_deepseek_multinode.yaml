@@ -51,8 +51,9 @@ spec:
     # RoCE v2 IP traffic class (DSCP); 106 is Dlúth's own default, set here to
     # make the fleet's QoS marking explicit.
     rdmaTrafficClass: 106
-  rolloutPolicy:
-    waitForIdle: true
+  # Drain-before-roll (rolloutPolicy.waitForIdle) is not applied to
+  # spec.multiNode groups yet: a group is recreated on spec-hash drift without
+  # idle probing. Set it on single-node dluth services instead.
   multiNode:
     rdmaResource: rdma/rdma_shared_device_a
     ibGIDIndex: 3

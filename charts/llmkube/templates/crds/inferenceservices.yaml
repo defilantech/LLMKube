@@ -1235,6 +1235,11 @@ spec:
                       privileged init container (the namespace's Pod Security level must allow
                       privileged pods), and the drop is node-wide, as with
                       spec.multiNode.memory.dropPageCacheBeforeBoot.
+                      On a spec.multiNode service the group's spec.multiNode.memory block is
+                      the recommended owner of the drop: when both ask for it, only the
+                      group's memory-prep container is added to each member pod. When this
+                      field is the only dropper asked on a multi-node service, its container
+                      runs before the group's sysctl container.
                     type: boolean
                   effort:
                     description: |-
@@ -1297,9 +1302,11 @@ spec:
                       All three runtimes leave /health and /metrics open, so probes keep working
                       (Dlúth also leaves /idle open).
                       Supported for runtime vllm, sglang and dluth. A key change takes effect when the
-                      pods restart. An --api-key already in extraArgs wins; LLMKube then adds
-                      nothing. Cannot be combined with gateway.enabled: the gateway does not
-                      forward the key. Not supported on ModelRouter.
+                      pods restart. An --api-key already in extraArgs wins for the runtimes that
+                      take the flag; LLMKube then adds nothing. Dlúth takes no command-line key:
+                      it reads only DLUTH_API_KEY, so an --api-key in extraArgs would be an
+                      unknown-argument error there. Cannot be combined with gateway.enabled: the
+                      gateway does not forward the key. Not supported on ModelRouter.
                     properties:
                       key:
                         description: The key of the secret to select from.  Must be
