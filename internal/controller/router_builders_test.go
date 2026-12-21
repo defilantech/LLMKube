@@ -2191,8 +2191,10 @@ func TestCompileRouterConfigConcurrencyLimit(t *testing.T) {
 		{
 			name:       "dluth --max-batch in extraArgs wins over parallelSlots",
 			resolution: inferencev1alpha1.RouterBackendResolutionEndpoint,
-			isvc:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(8), ExtraArgs: []string{"--max-batch", "8"}},
-			want:       8,
+			// Distinct values: dropping the extraArgs branch would report the
+			// slot count (16) instead, so this row proves the precedence.
+			isvc: inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, ParallelSlots: i32(16), ExtraArgs: []string{"--max-batch", "8"}},
+			want: 8,
 		},
 		{
 			name:       "dluth parallelSlots",

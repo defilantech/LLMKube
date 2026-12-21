@@ -64,8 +64,8 @@ func (b *DluthBackend) DefaultPort() int32 { return 8080 }
 func (b *DluthBackend) NeedsModelInit() bool { return true }
 
 // SupportedArchitectures: the default image's kernels are built for the GB10's
-// arm64 host only. An operator-chosen image bypasses the constraint, whether
-// it arrives as spec.image (#1479) or as a fleet runtimeImages.dluth override.
+// arm64 host only. A user-chosen image bypasses the constraint, whether it
+// arrives as spec.image (#1479) or as a fleet runtimeImages.dluth override.
 func (b *DluthBackend) SupportedArchitectures() []string { return []string{"arm64"} }
 
 // DefaultHPAMetric: Dlúth exports the dluth_requests_waiting gauge on /metrics
@@ -252,7 +252,9 @@ func (b *DluthBackend) IdleProbe(_ *inferencev1alpha1.InferenceService, client *
 // (getLocalPath strips the scheme). A scheme source that needs the operator's
 // staging (pvc://, s3://, hf://, oci://, a bare repo id, a generic http(s)
 // URL) does not resolve, and the service's --model in spec.extraArgs supplies
-// the directory instead.
+// the directory instead. A relative file:// path resolves as a relative
+// directory, which Dlúth accepts; a real Model's local sources are absolute
+// anyway (validateLocalSourceAllowed requires it).
 func dluthUnstagedSource(source string) (string, bool) {
 	if isLocalSource(source) {
 		return getLocalPath(source), true
