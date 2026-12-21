@@ -959,19 +959,20 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 		deployment.Spec.Template.Spec.Affinity = isvc.Spec.Affinity
 	}
 
-	applyArchAffinity(deployment, backend, isvc)
+	applyArchAffinity(deployment, backend, isvc, r.RuntimeImageOverrides)
 
 	return deployment, radianceConfig, nil
 }
 
 // applyArchAffinity applies architecture-aware placement (#1479). When the
-// operator chose the image (no user-supplied spec.image) and the backend
-// declares a non-empty set of supported architectures, it constrains the pod to
-// nodes of those architectures via a kubernetes.io/arch nodeAffinity. A
-// user-supplied image bypasses this entirely, since the operator cannot know
-// what a custom image supports and must not guess.
-func applyArchAffinity(deployment *appsv1.Deployment, backend RuntimeBackend, isvc *inferencev1alpha1.InferenceService) {
-	if isvc.Spec.Image != "" {
+// user chose the image (no spec.image, no fleet runtimeImages override for the
+// backend) and the backend declares a non-empty set of supported
+// architectures, it constrains the pod to nodes of those architectures via a
+// kubernetes.io/arch nodeAffinity. A user-chosen image bypasses this entirely,
+// whether it arrives as spec.image or as a fleet-wide override: the operator
+// cannot know what either supports and must not guess.
+func applyArchAffinity(deployment *appsv1.Deployment, backend RuntimeBackend, isvc *inferencev1alpha1.InferenceService, overrides map[string]string) {
+	if isvc.Spec.Image != "" || overrides[runtimeImageOverrideKey(backend)] != "" {
 		return
 	}
 	if archs := backend.SupportedArchitectures(); len(archs) > 0 {

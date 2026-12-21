@@ -1340,6 +1340,39 @@ func TestConstructDeployment_ArchAffinity(t *testing.T) {
 				isvc.Spec.Affinity, want)
 		}
 	})
+
+	// Dlúth's default image is GB10/arm64-only, so the operator-chosen image
+	// gets the arm64 constraint.
+	t.Run("dluth default image gets arm64 affinity", func(t *testing.T) {
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+			Spec:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth},
+		}
+		r := &InferenceServiceReconciler{ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService}
+		pod := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 1, "", "").Spec.Template.Spec
+		if got := archAffinityTerms(pod); !equalStrings(got, []string{"arm64"}) {
+			t.Errorf("arch affinity values = %v, want [arm64]", got)
+		}
+	})
+
+	// A fleet-wide runtimeImages override is a user-chosen image like
+	// spec.image, so it bypasses the architecture constraint: an amd64 image
+	// behind runtimeImages.dluth must not be pinned to arm64 nodes.
+	t.Run("fleet runtimeImages override bypasses arch affinity", func(t *testing.T) {
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+			Spec:       inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth},
+		}
+		r := &InferenceServiceReconciler{
+			ModelCachePath:        "/models",
+			ModelCacheMode:        ModelCacheModePerService,
+			RuntimeImageOverrides: map[string]string{"dluth": "example.com/dluth:custom"},
+		}
+		pod := r.deploymentFor(isvc, model, resolveEffectiveModelCache(isvc, model), nil, 1, "", "").Spec.Template.Spec
+		if got := archAffinityTerms(pod); got != nil {
+			t.Errorf("arch affinity values = %v, want none for a fleet runtimeImages override", got)
+		}
+	})
 }
 
 // TestInferPodSecurityContext_VulkanDRIRenderGID pins the #1560 fix at the
