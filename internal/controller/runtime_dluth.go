@@ -77,14 +77,17 @@ func (b *DluthBackend) DefaultHPAMetric() string { return "dluth_requests_waitin
 func (b *DluthBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
 	extra := isvc.Spec.ExtraArgs
 	// Dlúth takes the checkpoint as --model <directory>. With skipModelInit
-	// nothing is staged: a Model whose source is already an absolute container
-	// path flows through as the directory; a scheme source (pvc://, s3://, a
-	// bare repo id) does not, and a --model in spec.extraArgs supplies the
-	// directory instead (it wins anyway). An empty source leaves --model out
-	// and Dlúth answers "--model is needed".
+	// nothing is staged: a Model whose source is an absolute container path,
+	// or a file:// URL naming one, flows through as the directory; a scheme
+	// source that needs the operator's staging (pvc://, s3://, a bare repo id)
+	// does not, and a --model in spec.extraArgs supplies the directory instead
+	// (it wins anyway). An empty source leaves --model out and Dlúth answers
+	// "--model is needed".
 	source := modelPath
-	if source == "" && model != nil && strings.HasPrefix(model.Spec.Source, "/") {
-		source = model.Spec.Source
+	if source == "" && model != nil {
+		if dir, ok := dluthUnstagedSource(model.Spec.Source); ok {
+			source = dir
+		}
 	}
 	args := []string{"serve"}
 	if source != "" && !hasMatchingExtraArg(extra, "model") {
@@ -237,6 +240,21 @@ func (b *DluthBackend) IdleProbe(_ *inferencev1alpha1.InferenceService, client *
 	}
 }
 
+// dluthUnstagedSource maps a Model source to a checkpoint directory Dlúth can
+// read when nothing is staged: an absolute path, or a file:// URL naming one,
+// resolves to its path. A scheme source that needs the operator's staging
+// (pvc://, s3://, hf://, a bare repo id) does not resolve, and the service's
+// --model in spec.extraArgs supplies the directory instead.
+func dluthUnstagedSource(source string) (string, bool) {
+	if stripped, ok := strings.CutPrefix(source, "file://"); ok {
+		source = stripped
+	}
+	if strings.HasPrefix(source, "/") {
+		return source, true
+	}
+	return "", false
+}
+
 // dluthMemoryPrepContainer names the init container for
 // spec.dluthConfig.dropPageCacheBeforeBoot.
 const dluthMemoryPrepContainer = "dluth-memory-prep"
@@ -260,13 +278,14 @@ func dluthMemoryPrepInitContainer(isvc *inferencev1alpha1.InferenceService, imag
 	return prep, ok
 }
 
-// shouldWarnDluthUnstagedRepo reports a Ready Hub repo-id Model with no
-// spec.files under runtime dluth with staging on. Such a Model is not staged
-// as a checkpoint directory, and Dlúth never downloads: it reads the staged
-// files and refuses a bare repo id it cannot resolve.
+// shouldWarnDluthUnstagedRepo reports a Ready Model under runtime dluth with
+// staging on whose staged form is not a checkpoint directory: Dlúth reads a
+// directory and never downloads, so a Model with no spec.files (a bare repo
+// id, or a single-file pvc://, file:// or http(s) source) needs its files
+// listed so the operator stages a directory for it.
 func shouldWarnDluthUnstagedRepo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService) bool {
 	return isvc.Spec.Runtime == RuntimeDluth &&
 		model.Status.Phase == PhaseReady &&
-		isHFRepoSource(model.Spec.Source) && !hasMultiFileStaging(model) &&
+		!hasMultiFileStaging(model) &&
 		!needsSkipModelInit(isvc)
 }

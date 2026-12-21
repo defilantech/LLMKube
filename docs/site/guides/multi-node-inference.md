@@ -90,6 +90,10 @@ a device plugin that advertises the HCA as an extended resource, and
 plugin's resource name and the operator requests one per member and adds
 the capability. Members run with `hostNetwork` and `hostIPC`.
 
+A Dlúth group's rank 0 serves its HTTP endpoint on that host network:
+LLMKube passes `--listen [::]:<port>` by default (dual-stack), so on a node
+with IPv6 disabled set `spec.bindAddress: 0.0.0.0`.
+
 Check the head's log after startup. This line means RDMA is in use:
 
 ```

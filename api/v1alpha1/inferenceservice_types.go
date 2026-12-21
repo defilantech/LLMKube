@@ -1330,6 +1330,8 @@ type InferenceServiceSpec struct {
 	//   - vLLM: Prometheus metrics scrape (vllm:num_requests_running)
 	//   - TGI: Prometheus metrics scrape (tgi_batch_current_size)
 	//   - SGLang: Prometheus metrics scrape (sglang:num_running_reqs)
+	//   - radiance: Prometheus metrics scrape (vllm:num_requests_running)
+	//   - dluth: native /idle endpoint (200 idle, 503 busy)
 	//   - generic: optional AnnotationIdleEndpoint annotation for custom probe
 	// +optional
 	RolloutPolicy *RolloutPolicySpec `json:"rolloutPolicy,omitempty"`

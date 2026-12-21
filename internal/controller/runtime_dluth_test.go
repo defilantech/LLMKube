@@ -151,10 +151,11 @@ func TestDluthBuildArgs(t *testing.T) {
 	}
 }
 
-// With skipModelInit nothing is staged: a Model whose source is already an
-// absolute container path flows through as the --model directory. A scheme
-// source (pvc://, s3://, a bare repo id) does not, so --model stays out and
-// Dlúth answers "--model is needed" unless spec.extraArgs supplies it.
+// With skipModelInit nothing is staged: a Model whose source is an absolute
+// container path, or a file:// URL naming one, flows through as the --model
+// directory. A scheme source (pvc://, s3://, a bare repo id) does not, so
+// --model stays out and Dlúth answers "--model is needed" unless
+// spec.extraArgs supplies it.
 func TestDluthBuildArgsUnstagedSource(t *testing.T) {
 	absolute := &inferencev1alpha1.Model{}
 	absolute.Spec.Source = "/models/qwen4-weights"
@@ -162,6 +163,13 @@ func TestDluthBuildArgsUnstagedSource(t *testing.T) {
 	want := []string{"serve", "--model", "/models/qwen4-weights", "--listen", "[::]:8080", "--name", "qwen4-35b-a3b"}
 	if !slices.Equal(got, want) {
 		t.Errorf("BuildArgs(absolute source) = %q, want %q", got, want)
+	}
+
+	fileURL := &inferencev1alpha1.Model{}
+	fileURL.Spec.Source = "file:///models/qwen4-weights"
+	got = (&DluthBackend{}).BuildArgs(dluthISvc(nil), fileURL, "", "", 8080)
+	if !slices.Equal(got, want) {
+		t.Errorf("BuildArgs(file:// source) = %q, want %q", got, want)
 	}
 
 	scheme := &inferencev1alpha1.Model{}
@@ -593,6 +601,14 @@ func TestDluthUnstagedRepoWarnings(t *testing.T) {
 	}
 	if shouldWarnDluthUnstagedRepo(readyRepo("*.json", "*.safetensors"), dl) {
 		t.Error("dluth warning fires although spec.files stages the repo")
+	}
+	// The warning is not HF-only: any Ready Model whose staged form is a single
+	// file gets the same advice, because Dlúth reads a checkpoint directory.
+	pvcSingle := &inferencev1alpha1.Model{}
+	pvcSingle.Spec.Source = "pvc://models-pvc/qwen4-35b.gguf"
+	pvcSingle.Status.Phase = PhaseReady
+	if !shouldWarnDluthUnstagedRepo(pvcSingle, dl) {
+		t.Error("no dluth warning for a single-file pvc:// Model with no spec.files")
 	}
 	if shouldWarnDluthUnstagedRepo(readyRepo(), dluthISvc(func(s *inferencev1alpha1.InferenceServiceSpec) { s.SkipModelInit = &yes })) {
 		t.Error("dluth warning fires with skipModelInit, where the user mounts the cache")
