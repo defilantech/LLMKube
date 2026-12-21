@@ -86,6 +86,19 @@ func TestCompileRouterConfigBackendModelID(t *testing.T) {
 			wantServed: "glm",
 		},
 		{
+			// Dlúth answers the --name DluthBackend.BuildArgs emits: the
+			// modelRef unless the user passes one.
+			name:       "dluth without an override serves its modelRef",
+			runtime:    RuntimeDluth,
+			wantServed: "glm",
+		},
+		{
+			name:       "dluth --name override wins over the modelRef",
+			runtime:    RuntimeDluth,
+			extraArgs:  []string{"--name", "qwen4-served"},
+			wantServed: "qwen4-served",
+		},
+		{
 			// An additional model is reached by naming it in backendModelID.
 			name:       "radiance override names an additional model",
 			runtime:    RuntimeRadiance,

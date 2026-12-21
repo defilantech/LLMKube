@@ -2104,6 +2104,11 @@ func shouldWarnMissingSkipModelInit(model *inferencev1alpha1.Model, isvc *infere
 	if isvc.Spec.Runtime == inferencev1alpha1.RuntimeTensorFold {
 		return false
 	}
+	// Dlúth reads a staged model directory and never downloads either;
+	// shouldWarnDluthUnstagedRepo gives it the advice that does.
+	if isvc.Spec.Runtime == RuntimeDluth {
+		return false
+	}
 	return !needsSkipModelInit(isvc)
 }
 
@@ -2111,6 +2116,10 @@ func shouldWarnMissingSkipModelInit(model *inferencev1alpha1.Model, isvc *infere
 // service whose Model is a bare Hub repo id; see
 // shouldWarnTensorFoldUnstagedRepo.
 const ReasonTensorFoldModelNotStaged = "TensorFoldModelNotStaged"
+
+// ReasonDluthModelNotStaged is the Warning Event reason for a dluth service
+// whose Model is a bare Hub repo id; see shouldWarnDluthUnstagedRepo.
+const ReasonDluthModelNotStaged = "DluthModelNotStaged"
 
 // ReasonMetalReplicasAboveOne is the Warning Event reason for a Metal
 // InferenceService whose spec.replicas is above 1; see metalReplicas.
@@ -2155,6 +2164,10 @@ func (r *InferenceServiceReconciler) emitSpecAdvisoryEvents(isvc *inferencev1alp
 	if shouldWarnTensorFoldUnstagedRepo(model, isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonTensorFoldModelNotStaged, "Reconcile",
 			"Model %s is a Hugging Face repo id with no spec.files, so it is not staged as a checkpoint directory, and TensorFold does not download; list the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors)", model.Name)
+	}
+	if shouldWarnDluthUnstagedRepo(model, isvc) {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonDluthModelNotStaged, "Reconcile",
+			"Model %s is a Hugging Face repo id with no spec.files, so it is not staged as a checkpoint directory, and Dlúth does not download; list the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors)", model.Name)
 	}
 	if needsCPUOffloadNoopWarning(isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "CPUOffloadUnverified", "Reconcile",

@@ -52,7 +52,7 @@ import (
 // it matters. Resolution order:
 //
 //  1. A fleet-level override for the backend (--runtime-images, chart value
-//     runtimeImages.{llamacpp,vllm,sglang,tgi}) wins over every built-in
+//     runtimeImages.{llamacpp,vllm,sglang,tgi,dluth}) wins over every built-in
 //     choice below: it exists for air-gapped/mirrored fleets, which must be
 //     able to redirect the registry unconditionally.
 //  2. Built-in vendor/runtime divergences:
@@ -107,6 +107,8 @@ func runtimeImageOverrideKey(backend RuntimeBackend) string {
 		return "sglang"
 	case *TGIBackend:
 		return "tgi"
+	case *DluthBackend:
+		return "dluth"
 	default:
 		return ""
 	}
@@ -879,6 +881,9 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	if prep, ok := tensorFoldMemoryPrepInitContainer(isvc, r.InitContainerImage); ok {
 		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, prep)
 	}
+	if prep, ok := dluthMemoryPrepInitContainer(isvc, r.InitContainerImage); ok {
+		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, prep)
+	}
 
 	// GPU-only scheduling: the device taint toleration and the shared-pool
 	// selector. Both are meaningless without a GPU request, so they stay gated.
@@ -1148,7 +1153,7 @@ func ParseRuntimeImageOverrides(flagValue string) (map[string]string, error) {
 	if flagValue == "" {
 		return nil, nil
 	}
-	valid := map[string]bool{"llamacpp": true, "vllm": true, "sglang": true, "tgi": true}
+	valid := map[string]bool{"llamacpp": true, "vllm": true, "sglang": true, "tgi": true, "dluth": true}
 	overrides := map[string]string{}
 	for _, pair := range strings.Split(flagValue, ",") {
 		key, img, found := strings.Cut(strings.TrimSpace(pair), "=")
@@ -1158,7 +1163,7 @@ func ParseRuntimeImageOverrides(flagValue string) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid --runtime-images entry %q (expected runtime=image)", pair)
 		}
 		if !valid[key] {
-			return nil, fmt.Errorf("invalid --runtime-images runtime %q (valid: llamacpp, vllm, sglang, tgi)", key)
+			return nil, fmt.Errorf("invalid --runtime-images runtime %q (valid: llamacpp, vllm, sglang, tgi, dluth)", key)
 		}
 		overrides[key] = img
 	}

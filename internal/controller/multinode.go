@@ -159,7 +159,7 @@ func validateMultiNode(isvc *inferencev1alpha1.InferenceService) error {
 		return fmt.Errorf("multiNode.members[0].fabric.address is required: it is the rendezvous address every other rank dials")
 	}
 	if _, ok := resolveBackend(isvc).(MultiNodeArgsBuilder); !ok {
-		return fmt.Errorf("runtime %q does not support multiNode; supported: vllm", runtimeNameLabel(isvc))
+		return fmt.Errorf("runtime %q does not support multiNode; supported: vllm, dluth", runtimeNameLabel(isvc))
 	}
 	return validateMultiNodeMemory(mn.Memory)
 }
@@ -503,8 +503,9 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	}
 	pinned.Spec.VLLMConfig.TensorParallelSize = &tp
 	pinned.Spec.VLLMConfig.PipelineParallelSize = &pp
-	// No additional Models and no radiance config here: only vllm runs
-	// multiNode.
+	// No additional Models and no radiance config here: only vllm and dluth
+	// run multiNode today. The vLLMConfig pinning above is a no-op for any
+	// other backend, whose BuildArgs ignores VLLMConfig (dluth included).
 	dep, _, err := r.constructDeploymentForCache(pinned, model, cache, draftModel, nil, 1, hfEndpoint, draftHFEndpoint, runtimeCache)
 	if err != nil {
 		return nil, "", err

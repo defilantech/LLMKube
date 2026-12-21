@@ -32,8 +32,8 @@ import (
 // ModelRouterReasonBackendAPIKeyUnsupported marks a router with a backend
 // InferenceService that requires an API key: spec.endpoint.apiKeySecretRef,
 // --api-key in spec.extraArgs, --api-key in spec.args with spec.command set,
-// or VLLM_API_KEY in spec.env (vLLM). No data plane forwards that key yet, so
-// every request to it would get 401.
+// VLLM_API_KEY in spec.env (vLLM), or DLUTH_API_KEY in spec.env (dluth). No
+// data plane forwards that key yet, so every request to it would get 401.
 //
 //nolint:gosec // G101: condition reason string, not a credential value
 const ModelRouterReasonBackendAPIKeyUnsupported = "BackendAPIKeyUnsupported"
@@ -73,14 +73,14 @@ func keyedBackends(
 }
 
 // keyedBackendsMessage names the backends and all three keying forms; tests
-// pin the apiKeySecretRef and VLLM_API_KEY substrings.
+// pin the apiKeySecretRef, VLLM_API_KEY and DLUTH_API_KEY substrings.
 func keyedBackendsMessage(names []string) string {
 	quoted := make([]string, len(names))
 	for i, n := range names {
 		quoted[i] = fmt.Sprintf("%q", n)
 	}
 	return fmt.Sprintf("backend(s) %s point at an InferenceService that requires an API key "+
-		"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY in spec.env (vLLM)); ModelRouter does not forward that key yet, "+
+		"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY / DLUTH_API_KEY in spec.env); ModelRouter does not forward that key yet, "+
 		"so requests would get 401. Remove the key "+
 		"from the InferenceService or route to it directly", strings.Join(quoted, ", "))
 }
@@ -138,15 +138,15 @@ func keyedVerdictMessage(names, poolNames []string) string {
 	var cause string
 	switch {
 	case len(names) > 0 && len(poolNames) > 0:
-		cause = fmt.Sprintf("backend(s) %s point at an InferenceService that requires an API key "+
-			"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY in spec.env (vLLM)), and backend(s) %s front a pool containing one",
-			quoted(names), quoted(poolNames))
+		cause = "backend(s) " + quoted(names) + " point at an InferenceService that requires an API key " +
+			"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY / DLUTH_API_KEY in spec.env), and backend(s) " +
+			quoted(poolNames) + " front a pool containing one"
 	case len(poolNames) > 0:
-		cause = fmt.Sprintf("backend(s) %s front a ModelPool containing a member whose InferenceService "+
-			"requires an API key (spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY in spec.env (vLLM))", quoted(poolNames))
+		cause = "backend(s) " + quoted(poolNames) + " front a ModelPool containing a member whose InferenceService " +
+			"requires an API key (spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY / DLUTH_API_KEY in spec.env)"
 	default:
-		cause = fmt.Sprintf("backend(s) %s point at an InferenceService that requires an API key "+
-			"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY in spec.env (vLLM))", quoted(names))
+		cause = "backend(s) " + quoted(names) + " point at an InferenceService that requires an API key " +
+			"(spec.endpoint.apiKeySecretRef, --api-key, or VLLM_API_KEY / DLUTH_API_KEY in spec.env)"
 	}
 	return cause + "; ModelRouter does not forward that key yet, so requests would get 401. " +
 		"Remove the key from the InferenceService or route to it directly"

@@ -1,0 +1,82 @@
+# Dlúth serving DeepSeek-V4.1-Flash across three NVIDIA GB10 nodes as one
+# serving group, over RoCE v2 RDMA.
+#
+# - spec.multiNode names the nodes; the operator runs one `dluth-cuda serve`
+#   process per member and appends --world-size, --rank and --master-addr
+#   (rank 0's fabric address and the rendezvous port) to every rank's argv.
+#   Rank 0 serves the HTTP endpoint; the workers follow its lockstep commands.
+# - Each member's fabric.ibHCA becomes that rank's DLUTH_RDMA_DEVS, the group's
+#   ibGIDIndex becomes DLUTH_RDMA_GID_INDEX, and dluthConfig.rdmaTrafficClass
+#   becomes DLUTH_RDMA_TC. A user env entry of the same name in spec.env wins.
+# - rdmaResource makes every member request one RDMA device and take
+#   CAP_IPC_LOCK, which Dlúth's libibverbs collectives need to pin registered
+#   memory. The namespace must advertise the extended resource (an RDMA device
+#   plugin does).
+# - Worker pods carry no probes: Dlúth's rank 0 drops its rendezvous listener
+#   once every worker has connected, so a repeating TCP probe on that port
+#   would restart healthy workers. A worker whose rank 0 dies exits instead,
+#   and the operator recreates the whole group (bounded retries, then Failed).
+# - --max-batch stays unset: DeepSeek-V4.1 refuses values above 1.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: deepseek-v41-flash-1214
+  namespace: default
+spec:
+  source: defilantech/DeepSeek-V4.1-Flash-1214
+  format: safetensors
+  # The checkpoint is large (tens of safetensors shards staged on each node);
+  # stage it once per member's cache claim.
+  files: ["config.json", "*.json", "*.safetensors"]
+  hardware:
+    accelerator: cuda
+    gpu:
+      enabled: true
+      count: 1
+      vendor: nvidia
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: deepseek-v41-flash-dluth
+  namespace: default
+spec:
+  modelRef: deepseek-v41-flash-1214
+  runtime: dluth
+  contextSize: 524288
+  dluthConfig:
+    # Prefer RoCE v2 RDMA for the multi-node collectives; "auto" would fall
+    # back to pure-Rust TCP over the rendezvous address when no HCA is active.
+    comm: rdma
+    # RoCE v2 IP traffic class (DSCP); 106 is Dlúth's own default, set here to
+    # make the fleet's QoS marking explicit.
+    rdmaTrafficClass: 106
+  rolloutPolicy:
+    waitForIdle: true
+  multiNode:
+    rdmaResource: rdma/rdma_shared_device_a
+    ibGIDIndex: 3
+    rendezvousPort: 29500
+    memory:
+      # On the GB10 the GPU shares host memory: drop the page cache the
+      # staging filled right before each member's engine starts (a privileged
+      # init container per member pod).
+      dropPageCacheBeforeBoot: true
+    members:
+      # Rank 0 serves the endpoint and dials here by the other ranks.
+      - node: spark-1
+        fabric:
+          address: 192.168.1.28
+          ibHCA: rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1
+      - node: spark-2
+        fabric:
+          ibHCA: rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1
+      - node: spark-3
+        fabric:
+          ibHCA: rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1
+  resources:
+    gpu: 1
+    cpu: "16"
+    # No memory limit here: on the GB10 unified-memory weights are charged
+    # outside the pod's host memory figure. Leave room on each node for the
+    # member's shard of the weights plus its KV cache at 524288 context.

@@ -203,6 +203,15 @@ func TestInferenceServiceRequiresAPIKey(t *testing.T) {
 		{"SGLang ignores the vLLM env var", withEnv(RuntimeSGLANG, corev1.EnvVar{Name: vllmAPIKeyEnv, Value: "sk"}), false},
 		{"llama.cpp (empty runtime) ignores the vLLM env var", withEnv("", corev1.EnvVar{Name: vllmAPIKeyEnv, Value: "sk"}), false},
 		{"vLLM with an unrelated env var", withEnv(RuntimeVLLM, corev1.EnvVar{Name: "FOO", Value: "bar"}), false},
+		{"dluth apiKeySecretRef", keyedISvc(RuntimeDluth), true},
+		{"dluth env var literal", withEnv(RuntimeDluth, corev1.EnvVar{Name: dluthAPIKeyEnv, Value: "sk"}), true},
+		{"dluth env var from a Secret", withEnv(RuntimeDluth, corev1.EnvVar{Name: dluthAPIKeyEnv,
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "k"}, Key: "key",
+			}}}), true},
+		// Presence is the verdict: the Dlúth docs do not pin empty-value behavior.
+		{"dluth env var present but empty", withEnv(RuntimeDluth, corev1.EnvVar{Name: dluthAPIKeyEnv}), true},
+		{"dluth ignores the vLLM env var", withEnv(RuntimeDluth, corev1.EnvVar{Name: vllmAPIKeyEnv, Value: "sk"}), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := inferenceServiceRequiresAPIKey(tc.isvc); got != tc.want {
