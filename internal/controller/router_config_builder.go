@@ -422,7 +422,9 @@ func (r *ModelRouterReconciler) resolveInferenceServiceAddress(
 // also pulls by: the tag of a hailo:// source, else the Model name mapped
 // through the catalog table (#2586). TensorFold answers to its --name, which
 // the agent and TensorFoldBackend both set to the modelRef unless the user
-// passes one (tensorFoldServedName). Radiance serves the primary model under
+// passes one (tensorFoldServedName). Dlúth does the same under runtime dluth
+// (DluthBackend.BuildArgs emits --name from the user's flag or the modelRef).
+// Radiance serves the primary model under
 // spec.modelRef, the models: key LLMKube writes (radianceServedID); a backend
 // for an additional model sets backendModelID to that model's name. llama.cpp
 // ignores the field. A missing InferenceService or Model, or an empty
@@ -445,6 +447,16 @@ func (r *ModelRouterReconciler) localBackendServedModel(
 		return ""
 	case inferencev1alpha1.RuntimeTensorFold:
 		return tensorFoldServedName(isvc)
+	case RuntimeDluth:
+		// Dlúth answers to its --name (the user's, else the modelRef), which
+		// DluthBackend.BuildArgs sets unless extraArgs already carries one.
+		// Dlúth's parser is last-flag-wins (the cli.rs --name arm keeps the
+		// latest value), so with several --name entries the last is what the
+		// engine serves, matching servedContextLength's precedence.
+		if names, ok := extraArgValues(isvc.Spec.ExtraArgs, "name"); ok && len(names) > 0 {
+			return names[len(names)-1]
+		}
+		return servedModelName(isvc, nil)
 	case RuntimeRadiance:
 		return radianceServedID(isvc)
 	case inferencev1alpha1.RuntimeOMLX, inferencev1alpha1.RuntimeOllama:
@@ -877,6 +889,25 @@ func servedContextLength(isvc *inferencev1alpha1.InferenceService) int64 {
 			n = padTo256(n / int64(*p))
 		}
 		return n
+	case RuntimeDluth:
+		// Dlúth's --context is one conversation's token budget, not a shared
+		// pool split across slots, so no per-slot division applies. An
+		// extraArgs flag wins over the rendered one; unset leaves Dlúth's
+		// per-model default, which the router cannot know.
+		if values, ok := extraArgValues(args, "context"); ok {
+			if len(values) == 0 {
+				return 0
+			}
+			n, err := strconv.ParseInt(values[len(values)-1], 10, 64)
+			if err != nil || n < 1 {
+				return 0
+			}
+			return n
+		}
+		if isvc.Spec.ContextSize != nil {
+			return int64(*isvc.Spec.ContextSize)
+		}
+		return 0
 	}
 	// llamacpp-router loads models on demand, each with its own context, so
 	// there is no single length to publish.
@@ -930,6 +961,20 @@ func servedConcurrencyLimit(isvc *inferencev1alpha1.InferenceService, metal bool
 		if cfg := isvc.Spec.SGLangConfig; cfg != nil && cfg.MaxRunningRequests != nil && !command {
 			return int64(*cfg.MaxRunningRequests)
 		}
+	case RuntimeDluth:
+		// Dlúth serves --max-batch concurrent conversations. The backend has
+		// no CommandBuilder, so its rendered flags reach the container even
+		// with spec.command, and BuildArgs appends extraArgs last, so an
+		// extraArgs flag wins over parallelSlots. Neither set leaves Dlúth's
+		// own default of one conversation (dluth cli.rs max_batch: 1), which
+		// the router can state rather than guess.
+		if n, ok := extraArgInt(args, "max-batch"); ok {
+			return n
+		}
+		if slots > 0 {
+			return slots
+		}
+		return 1
 	case "", "llamacpp":
 		return llamaCppSlots(args, slots)
 	}

@@ -52,7 +52,7 @@ import (
 // it matters. Resolution order:
 //
 //  1. A fleet-level override for the backend (--runtime-images, chart value
-//     runtimeImages.{llamacpp,vllm,sglang,tgi}) wins over every built-in
+//     runtimeImages.{llamacpp,vllm,sglang,tgi,dluth}) wins over every built-in
 //     choice below: it exists for air-gapped/mirrored fleets, which must be
 //     able to redirect the registry unconditionally.
 //  2. Built-in vendor/runtime divergences:
@@ -107,6 +107,8 @@ func runtimeImageOverrideKey(backend RuntimeBackend) string {
 		return "sglang"
 	case *TGIBackend:
 		return "tgi"
+	case *DluthBackend:
+		return "dluth"
 	default:
 		return ""
 	}
@@ -879,6 +881,9 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 	if prep, ok := tensorFoldMemoryPrepInitContainer(isvc, r.InitContainerImage); ok {
 		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, prep)
 	}
+	if prep, ok := dluthMemoryPrepInitContainer(isvc, r.InitContainerImage); ok {
+		deployment.Spec.Template.Spec.InitContainers = append(deployment.Spec.Template.Spec.InitContainers, prep)
+	}
 
 	// GPU-only scheduling: the device taint toleration and the shared-pool
 	// selector. Both are meaningless without a GPU request, so they stay gated.
@@ -954,19 +959,20 @@ func (r *InferenceServiceReconciler) constructDeploymentForCache(
 		deployment.Spec.Template.Spec.Affinity = isvc.Spec.Affinity
 	}
 
-	applyArchAffinity(deployment, backend, isvc)
+	applyArchAffinity(deployment, backend, isvc, r.RuntimeImageOverrides)
 
 	return deployment, radianceConfig, nil
 }
 
 // applyArchAffinity applies architecture-aware placement (#1479). When the
-// operator chose the image (no user-supplied spec.image) and the backend
-// declares a non-empty set of supported architectures, it constrains the pod to
-// nodes of those architectures via a kubernetes.io/arch nodeAffinity. A
-// user-supplied image bypasses this entirely, since the operator cannot know
-// what a custom image supports and must not guess.
-func applyArchAffinity(deployment *appsv1.Deployment, backend RuntimeBackend, isvc *inferencev1alpha1.InferenceService) {
-	if isvc.Spec.Image != "" {
+// operator chose the image (neither spec.image nor a fleet runtimeImages
+// override for the backend is set) and the backend declares a non-empty set of
+// supported architectures, it constrains the pod to nodes of those
+// architectures via a kubernetes.io/arch nodeAffinity. A user-chosen image
+// bypasses this entirely, whether it arrives as spec.image or as a fleet-wide
+// override: LLMKube cannot know what either supports and must not guess.
+func applyArchAffinity(deployment *appsv1.Deployment, backend RuntimeBackend, isvc *inferencev1alpha1.InferenceService, overrides map[string]string) {
+	if isvc.Spec.Image != "" || overrides[runtimeImageOverrideKey(backend)] != "" {
 		return
 	}
 	if archs := backend.SupportedArchitectures(); len(archs) > 0 {
@@ -1148,7 +1154,7 @@ func ParseRuntimeImageOverrides(flagValue string) (map[string]string, error) {
 	if flagValue == "" {
 		return nil, nil
 	}
-	valid := map[string]bool{"llamacpp": true, "vllm": true, "sglang": true, "tgi": true}
+	valid := map[string]bool{"llamacpp": true, "vllm": true, "sglang": true, "tgi": true, "dluth": true}
 	overrides := map[string]string{}
 	for _, pair := range strings.Split(flagValue, ",") {
 		key, img, found := strings.Cut(strings.TrimSpace(pair), "=")
@@ -1158,7 +1164,7 @@ func ParseRuntimeImageOverrides(flagValue string) (map[string]string, error) {
 			return nil, fmt.Errorf("invalid --runtime-images entry %q (expected runtime=image)", pair)
 		}
 		if !valid[key] {
-			return nil, fmt.Errorf("invalid --runtime-images runtime %q (valid: llamacpp, vllm, sglang, tgi)", key)
+			return nil, fmt.Errorf("invalid --runtime-images runtime %q (valid: llamacpp, vllm, sglang, tgi, dluth)", key)
 		}
 		overrides[key] = img
 	}

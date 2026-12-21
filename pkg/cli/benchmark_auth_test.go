@@ -835,6 +835,14 @@ func TestBenchmarkUnresolvableKeyPrintsHint(t *testing.T) {
 			},
 			want: "VLLM_API_KEY in spec.env",
 		},
+		{
+			name: "DLUTH_API_KEY env on dluth",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.Runtime = "dluth"
+				isvc.Spec.Env = []corev1.EnvVar{{Name: "DLUTH_API_KEY", Value: "literal"}}
+			},
+			want: "DLUTH_API_KEY in spec.env",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

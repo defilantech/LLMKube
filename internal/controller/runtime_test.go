@@ -519,6 +519,7 @@ func TestIdleDetectorConformance(t *testing.T) {
 		{"sglang", &SGLangBackend{}},
 		{"generic", &GenericBackend{}},
 		{"radiance", &RadianceBackend{}},
+		{"dluth", &DluthBackend{}},
 	}
 	for _, tc := range backends {
 		t.Run(tc.name, func(t *testing.T) {
@@ -752,6 +753,8 @@ func TestIdleProbeRequestCreationError(t *testing.T) {
 		{"vllm", &VLLMBackend{}, nil},
 		{"tgi", &TGIBackend{}, nil},
 		{"sglang", &SGLangBackend{}, nil},
+		{"radiance", &RadianceBackend{}, nil},
+		{"dluth", &DluthBackend{}, nil},
 		{"generic", &GenericBackend{}, &inferencev1alpha1.InferenceService{
 			ObjectMeta: metav1.ObjectMeta{
 				Annotations: map[string]string{
@@ -1095,6 +1098,8 @@ func TestExtraArgsAppendedExactlyOnce(t *testing.T) {
 		{"vllm", &VLLMBackend{}},
 		{"tgi", &TGIBackend{}},
 		{"sglang", &SGLangBackend{}},
+		{"tensorfold", &TensorFoldBackend{}},
+		{"dluth", &DluthBackend{}},
 	}
 
 	for _, tc := range backends {
@@ -1140,6 +1145,8 @@ func TestBackendDefaultHPAMetric(t *testing.T) {
 		{"vllm", &VLLMBackend{}, "vllm:num_requests_running"},
 		{"tgi", &TGIBackend{}, "tgi:queue_size"},
 		{"sglang", &SGLangBackend{}, "sglang:num_running_reqs"},
+		{"radiance", &RadianceBackend{}, "vllm:num_requests_running"},
+		{"dluth", &DluthBackend{}, "dluth_requests_waiting"},
 		{"generic", &GenericBackend{}, ""},
 		{"personaplex", &PersonaPlexBackend{}, ""},
 	}
@@ -1157,23 +1164,31 @@ func TestBackendDefaultHPAMetric(t *testing.T) {
 }
 
 // TestBackendSupportedArchitectures covers SupportedArchitectures for every
-// backend. All built-in backends return nil (no architecture constraint)
+// backend. Most built-in backends return nil (no architecture constraint)
 // because their operator-chosen images are genuinely multi-arch or cannot be
-// verified across every variant the operator may pick (#1479).
+// verified across every variant the operator may pick (#1479). Dlúth is the
+// exception: its pinned default image is built for the GB10's arm64 host only.
 func TestBackendSupportedArchitectures(t *testing.T) {
-	backends := []RuntimeBackend{
-		&LlamaCppBackend{},
-		&LlamaCppRouterBackend{},
-		&VLLMBackend{},
-		&TGIBackend{},
-		&SGLangBackend{},
-		&GenericBackend{},
-		&PersonaPlexBackend{},
-		&RadianceBackend{},
+	backends := []struct {
+		name    string
+		backend RuntimeBackend
+		want    []string
+	}{
+		{"llamacpp", &LlamaCppBackend{}, nil},
+		{"llamacpp-router", &LlamaCppRouterBackend{}, nil},
+		{"vllm", &VLLMBackend{}, nil},
+		{"tgi", &TGIBackend{}, nil},
+		{"sglang", &SGLangBackend{}, nil},
+		{"generic", &GenericBackend{}, nil},
+		{"personaplex", &PersonaPlexBackend{}, nil},
+		{"radiance", &RadianceBackend{}, nil},
+		{"tensorfold", &TensorFoldBackend{}, nil},
+		// Dlúth's default image is built for the GB10's arm64 host only.
+		{"dluth", &DluthBackend{}, []string{"arm64"}},
 	}
-	for _, b := range backends {
-		if got := b.SupportedArchitectures(); got != nil {
-			t.Errorf("%T.SupportedArchitectures() = %v, want nil", b, got)
+	for _, tc := range backends {
+		if got := tc.backend.SupportedArchitectures(); !equalStrings(got, tc.want) {
+			t.Errorf("%s: SupportedArchitectures() = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

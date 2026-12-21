@@ -63,6 +63,12 @@ func TestAgentGatewayModelProvider(t *testing.T) {
 		// Radiance's embedding and rerank paths are unverified, so only chat maps.
 		{"radiance embedding is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance, Mode: "embedding"}, "", nil, false},
 		{"radiance rerank is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeRadiance, Mode: "rerank"}, "", nil, false},
+		// Dlúth serves /v1/chat/completions and /v1/models only; its embedding
+		// and rerank paths are unverified, so only chat maps, and with the one
+		// format Dlúth answers.
+		{"dluth chat", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth}, "vllm", []string{"Completions"}, true},
+		{"dluth embedding is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, Mode: "embedding"}, "", nil, false},
+		{"dluth rerank is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeDluth, Mode: "rerank"}, "", nil, false},
 		{"sglang is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeSGLANG}, "", nil, false},
 		{"tgi is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: "tgi"}, "", nil, false},
 		{"llamacpp-router is unmapped", inferencev1alpha1.InferenceServiceSpec{Runtime: RuntimeLlamaCppRouter}, "", nil, false},

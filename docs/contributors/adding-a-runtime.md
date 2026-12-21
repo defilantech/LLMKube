@@ -82,7 +82,12 @@ through on non-Metal Models.
 
 ```bash
 make manifests generate
+make docs-reference
 ```
+
+`make docs-reference` regenerates the CLI, Helm values, metrics and CRD
+reference pages under `docs/site/reference`; CI's `make check-docs-reference`
+drift-check fails when a change lands without them.
 
 Sync CRDs to Helm chart (preserve `crds.install` and `crds.keep` guards):
 
@@ -141,6 +146,7 @@ Add `--runtime yourengine` handling in `pkg/cli/deploy.go`.
 | `radiance` | Radiance (AMD GPUs, `.rad` files; needs `spec.image`; config file in an operator-owned ConfigMap) | 8000 | HTTP /health | Yes | vllm:num_requests_running |
 | `generic` | Any container | 8080 | TCP socket | No (opt in with `spec.stageModel`) | — |
 | `tensorfold` | TensorFold native (non-Metal Models) | 8080 | HTTP /health | Yes | none |
+| `dluth` | Dlúth AOT-kernel CUDA (NVIDIA GB10; single-node or `spec.multiNode`; no Metal backend yet) | 8080 | HTTP /health | Yes | dluth_requests_waiting |
 
 The metal-agent runtimes `mlx-server`, `omlx`, `vllm-swift`, `ollama`, and
 `tensorfold` are served through the out-of-cluster `metal-agent` rather than

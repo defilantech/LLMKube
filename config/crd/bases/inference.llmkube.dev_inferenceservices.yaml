@@ -1197,6 +1197,89 @@ spec:
                       removes it. Defaults to true.
                     type: boolean
                 type: object
+              dluthConfig:
+                description: |-
+                  DluthConfig holds configuration for the Dlúth runtime.
+                  Only used when Runtime is "dluth".
+                properties:
+                  cacheMB:
+                    description: |-
+                      CacheMB is the host-memory budget in MiB for prefix snapshots, mapped to
+                      Dlúth's --cache-mb. 0 disables the cache; unset leaves Dlúth's default.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  comm:
+                    description: |-
+                      Comm selects the multi-node collective transport, mapped to Dlúth's
+                      --comm. "auto" prefers RoCE v2 RDMA and falls back to TCP, "rdma"
+                      requires it, "tcp" uses pure-Rust TCP collectives over the rendezvous
+                      address. Only meaningful with spec.multiNode; unset leaves Dlúth's
+                      default (auto).
+                    enum:
+                    - auto
+                    - rdma
+                    - tcp
+                    type: string
+                  dropPageCacheBeforeBoot:
+                    description: |-
+                      DropPageCacheBeforeBoot syncs and drops the node's page cache after the
+                      pod has staged its weights and right before the engine starts. On a GPU
+                      that shares host memory (GB10), staged weights stay in the page cache,
+                      which the engine's memory estimate does not count, so the start can be
+                      refused on a node with plenty available but little free. It adds one
+                      privileged init container (the namespace's Pod Security level must allow
+                      privileged pods), and the drop is node-wide, as with
+                      spec.multiNode.memory.dropPageCacheBeforeBoot.
+                      On a spec.multiNode service the group's spec.multiNode.memory block is
+                      the recommended owner of the drop: when both ask for it, only the
+                      group's memory-prep container is added to each member pod. When this
+                      field is the only dropper asked on a multi-node service, its container
+                      runs before the group's sysctl container.
+                    type: boolean
+                  effort:
+                    description: |-
+                      Effort is the default reasoning effort applied when a request omits
+                      reasoning_effort, mapped to Dlúth's --effort. "off" and "none" both mean
+                      no thinking; the rest are Dlúth's own scale.
+                    enum:
+                    - "off"
+                    - none
+                    - minimal
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    - max
+                    type: string
+                  queue:
+                    description: |-
+                      Queue is the maximum number of requests that may wait before a further
+                      request is refused with a 503, mapped to Dlúth's --queue. It must be at
+                      least 1; unset leaves Dlúth's default.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  rdmaTrafficClass:
+                    description: |-
+                      RdmaTrafficClass sets the RoCE v2 IP traffic class (DSCP) as Dlúth's
+                      DLUTH_RDMA_TC environment variable, for example 106. It must fit Dlúth's
+                      u8 bound (0-255); unset leaves Dlúth's default (106). Only read when the
+                      group communicates over RDMA (--comm auto or rdma), and emitted only on
+                      spec.multiNode members: a single-node service has no group to mark, so
+                      the field is inert there.
+                    format: int32
+                    maximum: 255
+                    minimum: 0
+                    type: integer
+                  thinkingBudget:
+                    description: |-
+                      ThinkingBudget caps the tokens one reply may spend thinking, mapped to
+                      Dlúth's --thinking-budget. 0 leaves Dlúth's own default.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               endpoint:
                 description: Endpoint defines the service endpoint configuration
                 properties:
@@ -1204,18 +1287,22 @@ spec:
                     description: |-
                       APIKeySecretRef names a Secret key holding the API key callers must
                       present as "Authorization: Bearer <key>". vLLM reads it as VLLM_API_KEY;
-                      SGLang's launcher writes LLMKUBE_API_KEY to a private, memory-backed
-                      config file and unsets the variable before starting SGLang. kubectl exec
-                      sessions still receive LLMKUBE_API_KEY from the container's Secret reference.
+                      Dlúth reads it as DLUTH_API_KEY; SGLang's launcher writes LLMKUBE_API_KEY
+                      to a private, memory-backed config file and unsets the variable before
+                      starting SGLang. kubectl exec sessions still receive the variable from the
+                      container's Secret reference.
                       The key stays out of the pod spec and OS process arguments, but SGLang may still print
                       api_key in its startup log (verified on v0.5.19). Treat pod logs and any
                       downstream log storage as credentials until upstream redacts api_key
                       and admin_api_key. vLLM does not have this command-line/log exposure.
-                      Both runtimes leave /health and /metrics open, so probes keep working.
-                      Supported for runtime vllm and sglang. A key change takes effect when the
-                      pods restart. An --api-key already in extraArgs wins; LLMKube then adds
-                      nothing. Cannot be combined with gateway.enabled: the gateway does not
-                      forward the key. Not supported on ModelRouter.
+                      All three runtimes leave /health and /metrics open, so probes keep working
+                      (Dlúth also leaves /idle open).
+                      Supported for runtime vllm, sglang and dluth. A key change takes effect when the
+                      pods restart. An --api-key already in extraArgs wins for the runtimes that
+                      take the flag; LLMKube then adds nothing. Dlúth takes no command-line key:
+                      it reads only DLUTH_API_KEY, so an --api-key in extraArgs would be an
+                      unknown-argument error there. Cannot be combined with gateway.enabled: the
+                      gateway does not forward the key. Not supported on ModelRouter.
                     properties:
                       key:
                         description: The key of the secret to select from.  Must be
@@ -4116,8 +4203,9 @@ spec:
                 properties:
                   ibGIDIndex:
                     description: |-
-                      IBGIDIndex sets NCCL_IB_GID_INDEX for every member (3 is RoCE v2 on the
-                      ConnectX-7 parts we run). Unset leaves NCCL's default.
+                      IBGIDIndex sets the RoCE v2 GID table index for every member (3 is RoCE
+                      v2 on the ConnectX-7 parts we run): NCCL_IB_GID_INDEX for vLLM,
+                      DLUTH_RDMA_GID_INDEX for dluth. Unset leaves the runtime's default.
                     format: int32
                     minimum: 0
                     type: integer
@@ -4133,18 +4221,21 @@ spec:
                             address:
                               description: |-
                                 Address is the member's IP on the fabric. Rank 0's address is the
-                                rendezvous address every other rank dials; for other ranks it seeds the
-                                runtime's own host IP (vLLM: VLLM_HOST_IP). Optional on ranks >= 1.
+                                rendezvous address every other rank dials (dluth: --master-addr); for
+                                other ranks it seeds the runtime's own host IP (vLLM: VLLM_HOST_IP).
+                                Optional on ranks >= 1.
                               type: string
                             ibHCA:
                               description: |-
-                                IBHCA is the RDMA device NCCL may use (NCCL_IB_HCA). An exact device
-                                name (rocep1s0f0) or a prefix (mlx5). Unset lets NCCL enumerate.
+                                IBHCA is the RDMA device the runtime may use (NCCL_IB_HCA for vLLM,
+                                DLUTH_RDMA_DEVS for dluth). An exact device name (rocep1s0f0) or a
+                                prefix (mlx5). Unset lets the runtime enumerate.
                               type: string
                             socketInterface:
                               description: |-
                                 SocketInterface is the NIC that carries the bootstrap traffic
-                                (NCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME, TP_SOCKET_IFNAME).
+                                (NCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME, TP_SOCKET_IFNAME). Dlúth reads
+                                no socket-interface setting and ignores it.
                               type: string
                           type: object
                         modelCache:
@@ -4252,11 +4343,13 @@ spec:
                     description: |-
                       RDMAResource is an extended resource name advertised by an RDMA device
                       plugin (e.g. rdma/rdma_shared_device_a). When set, every member requests
-                      one and gets CAP_IPC_LOCK, which NCCL needs to pin registered memory.
+                      one and gets CAP_IPC_LOCK, which the runtime's RDMA stack needs to pin
+                      registered memory (NCCL for vLLM, libibverbs for dluth).
                     type: string
                   rendezvousPort:
                     description: |-
-                      RendezvousPort is the port rank 0 listens on for torch.distributed.
+                      RendezvousPort is the port rank 0 listens on for the group's rendezvous
+                      (torch.distributed for vLLM, the TCP bootstrap for dluth).
                       Defaults to 29500.
                     format: int32
                     maximum: 65535
@@ -5732,6 +5825,8 @@ spec:
                     - vLLM: Prometheus metrics scrape (vllm:num_requests_running)
                     - TGI: Prometheus metrics scrape (tgi_batch_current_size)
                     - SGLang: Prometheus metrics scrape (sglang:num_running_reqs)
+                    - radiance: Prometheus metrics scrape (vllm:num_requests_running)
+                    - dluth: native /idle endpoint (200 idle, 503 busy)
                     - generic: optional AnnotationIdleEndpoint annotation for custom probe
                 properties:
                   force:
@@ -5777,9 +5872,10 @@ spec:
                       before applying a Deployment pod-template update. When true, the controller
                       probes each replica and defers the rollout until all replicas are idle or the
                       idleTimeoutSeconds expires. Idle detection is runtime-specific: llama.cpp uses
-                      /slots, vLLM/TGI/SGLang scrape Prometheus gauges, and generic runtimes may set
-                      AnnotationIdleEndpoint for a custom HTTP probe. Runtimes without idle detection
-                      support proceed immediately with ReasonIdleCheckUnsupported.
+                      /slots, vLLM/TGI/SGLang scrape Prometheus gauges, dluth probes /idle, and
+                      generic runtimes may set AnnotationIdleEndpoint for a custom HTTP probe.
+                      Runtimes without idle detection support proceed immediately with
+                      ReasonIdleCheckUnsupported.
                     type: boolean
                 type: object
               ropeScaling:
@@ -5830,6 +5926,8 @@ spec:
                   "tgi": HuggingFace Text Generation Inference server.
                   "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching.
                   "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig.
+                  "dluth": Dlúth AOT-kernel CUDA engine (github.com/defilantech/dluth), OpenAI-compatible;
+                  single-node or multi-node on NVIDIA GB10, configured through spec.dluthConfig.
                   Metal-agent only (the Model must set hardware.accelerator: metal):
                   "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
                   exact speculative decoding on MLX; serves an MLX model directory). The
@@ -5850,6 +5948,7 @@ spec:
                 - vllm-swift
                 - ollama
                 - tensorfold
+                - dluth
                 type: string
               runtimeClassName:
                 description: |-
@@ -6539,9 +6638,10 @@ spec:
                   SpeculativeDecoding configures speculative decoding for the llama.cpp
                   runtime using MTP (Multi-Token Prediction) or draft-model decoding.
                   Maps to llama.cpp --spec-type and --spec-draft-n-max flags. The
-                  "tensorfold" runtime reads only draftModelRef (with a draft type such as
-                  draft-dflash): the operator stages that Model and passes its directory
-                  to --drafter; draftModel and numSpeculativeTokens are not used there.
+                  "tensorfold" and "dluth" runtimes read only draftModelRef (with a draft
+                  type such as draft-dflash): the operator stages that Model and passes
+                  its directory to --drafter (tensorfold) or --draft (dluth); draftModel
+                  and numSpeculativeTokens are not used there.
                   Other runtimes must not set it.
                 properties:
                   draftModel:
@@ -7354,17 +7454,17 @@ spec:
             - message: 'multiNode serves one group: replicas must be 1 or unset'
               rule: '!has(self.multiNode) || !has(self.replicas) || self.replicas
                 <= 1'
-            - message: multiNode is supported for runtime vllm in this release
-              rule: '!has(self.multiNode) || (has(self.runtime) && self.runtime ==
-                ''vllm'')'
+            - message: multiNode is supported for runtime vllm and dluth in this release
+              rule: '!has(self.multiNode) || (has(self.runtime) && self.runtime in
+                [''vllm'',''dluth''])'
             - message: 'stageModel and skipModelInit cannot both be true: one asks
                 the operator to stage the Model, the other declines staging'
               rule: '!(has(self.stageModel) && self.stageModel && has(self.skipModelInit)
                 && self.skipModelInit)'
-            - message: endpoint.apiKeySecretRef is supported for runtime vllm and
-                sglang in this release
+            - message: endpoint.apiKeySecretRef is supported for runtime vllm, sglang
+                and dluth in this release
               rule: '!has(self.endpoint) || !has(self.endpoint.apiKeySecretRef) ||
-                (has(self.runtime) && self.runtime in [''vllm'',''sglang''])'
+                (has(self.runtime) && self.runtime in [''vllm'',''sglang'',''dluth''])'
             - message: with spec.command set, LLMKube cannot configure SGLang endpoint
                 authentication; drop spec.command, or remove endpoint.apiKeySecretRef
                 and configure authentication in your custom command
@@ -7374,6 +7474,9 @@ spec:
             - message: tensorFoldConfig is only used with runtime tensorfold
               rule: '!has(self.tensorFoldConfig) || (has(self.runtime) && self.runtime
                 == ''tensorfold'')'
+            - message: dluthConfig is only used with runtime dluth
+              rule: '!has(self.dluthConfig) || (has(self.runtime) && self.runtime
+                == ''dluth'')'
             - message: 'tensorFoldConfig.unifiedMemory needs resources.memory or resources.hostMemory:
                 the engine''s CUDA cap is derived from the pod''s memory limit'
               rule: '!has(self.tensorFoldConfig) || !has(self.tensorFoldConfig.unifiedMemory)

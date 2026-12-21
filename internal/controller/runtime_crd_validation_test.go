@@ -26,6 +26,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	corev1 "k8s.io/api/core/v1"
+
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
@@ -469,6 +471,142 @@ var _ = Describe("InferenceService spec.radianceConfig CRD validation", func() {
 	} {
 		It("rejects "+tc.desc, func() {
 			err := k8sClient.Create(ctx, newRadISvc(tc.name, tc.mutate))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(tc.want))
+		})
+	}
+})
+
+// These specs run runtime dluth and spec.dluthConfig through the envtest
+// apiserver, so they pin the generated CRD schema: the enum value, the CEL
+// rules on the spec (dluthConfig gating, multiNode and apiKeySecretRef
+// widening) and the bounds on DluthConfig.
+var _ = Describe("InferenceService spec.dluthConfig CRD validation", func() {
+	ctx := context.Background()
+
+	newDluthISvc := func(name string, mutate func(*inferencev1alpha1.InferenceServiceSpec)) *inferencev1alpha1.InferenceService {
+		isvc := &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				ModelRef: "dl-crd-model",
+				Runtime:  "dluth",
+			},
+		}
+		mutate(&isvc.Spec)
+		return isvc
+	}
+
+	// The expected value is copied before Create, which overwrites isvc with
+	// the server's reply: comparing against isvc afterwards would compare the
+	// stored object with itself.
+	admitsRoundTrip := func(isvc *inferencev1alpha1.InferenceService) {
+		want := isvc.Spec.DluthConfig.DeepCopy()
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+
+		stored := &inferencev1alpha1.InferenceService{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: "default"}, stored)).To(Succeed())
+		Expect(stored.Spec.Runtime).To(Equal("dluth"))
+		Expect(stored.Spec.DluthConfig).To(Equal(want))
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	}
+
+	It("admits runtime dluth with a full dluthConfig", func() {
+		admitsRoundTrip(newDluthISvc("dl-full", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{
+				CacheMB:                 ptrInt32(4096),
+				Queue:                   ptrInt32(16),
+				Effort:                  "high",
+				ThinkingBudget:          ptrInt32(2048),
+				Comm:                    "rdma",
+				RdmaTrafficClass:        ptrInt32(106),
+				DropPageCacheBeforeBoot: true,
+			}
+		}))
+	})
+
+	It("admits an empty dluthConfig: every field lands on Dlúth's own default", func() {
+		admitsRoundTrip(newDluthISvc("dl-empty", func(*inferencev1alpha1.InferenceServiceSpec) {}))
+	})
+
+	It("admits dluth with a multiNode group", func() {
+		isvc := newDluthISvc("dl-multinode", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.MultiNode = &inferencev1alpha1.MultiNodeSpec{
+				Members: []inferencev1alpha1.MultiNodeMember{
+					{Node: "spark-1", Fabric: &inferencev1alpha1.MultiNodeMemberFabric{Address: "192.168.1.28", IBHCA: "rocep1s0f0"}},
+					{Node: "spark-2", Fabric: &inferencev1alpha1.MultiNodeMemberFabric{IBHCA: "rocep1s0f0"}},
+					{Node: "spark-3"},
+				},
+				RDMAResource:   "rdma/rdma_shared_device_a",
+				IBGIDIndex:     ptrInt32(3),
+				RendezvousPort: ptrInt32(29500),
+				Memory:         &inferencev1alpha1.MultiNodeMemory{DropPageCacheBeforeBoot: true},
+			}
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{Comm: "rdma", RdmaTrafficClass: ptrInt32(106)}
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	It("admits dluth with endpoint.apiKeySecretRef", func() {
+		isvc := newDluthISvc("dl-auth", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Endpoint = &inferencev1alpha1.EndpointSpec{
+				APIKeySecretRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "dluth-api-key"},
+					Key:                  "key",
+				},
+			}
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	It("admits dluth with a DFlash2 draft model reference", func() {
+		isvc := newDluthISvc("dl-draft", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.SpeculativeDecoding = &inferencev1alpha1.SpeculativeDecodingSpec{
+				Type:          "draft-dflash",
+				DraftModelRef: "qwen4-dflash2",
+			}
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	for _, tc := range []struct {
+		desc, name string
+		mutate     func(*inferencev1alpha1.InferenceServiceSpec)
+		want       string
+	}{
+		{"dluthConfig on another runtime", "dl-on-vllm", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Runtime = "vllm"
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{Queue: ptrInt32(8)}
+		}, "dluthConfig is only used with runtime dluth"},
+		{"multiNode on another runtime", "dl-multinode-generic", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Runtime = "generic"
+			s.MultiNode = &inferencev1alpha1.MultiNodeSpec{Members: []inferencev1alpha1.MultiNodeMember{
+				{Node: "a", Fabric: &inferencev1alpha1.MultiNodeMemberFabric{Address: "10.0.0.1"}}, {Node: "b"},
+			}}
+		}, "multiNode is supported for runtime vllm and dluth in this release"},
+		{"an effort outside Dlúth's scale", "dl-effort-bad", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{Effort: "extreme"}
+		}, "spec.dluthConfig.effort: Unsupported value"},
+		{"a queue below 1", "dl-queue-zero", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{Queue: ptrInt32(0)}
+		}, "spec.dluthConfig.queue"},
+		{"a traffic class over Dlúth's u8 bound", "dl-tc-over", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{RdmaTrafficClass: ptrInt32(256)}
+		}, "spec.dluthConfig.rdmaTrafficClass"},
+		{"a transport outside auto, rdma and tcp", "dl-comm-bad", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{Comm: "nccl"}
+		}, "spec.dluthConfig.comm: Unsupported value"},
+		{"a negative cache budget", "dl-cache-negative", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{CacheMB: ptrInt32(-1)}
+		}, "spec.dluthConfig.cacheMB"},
+		{"a negative thinking budget", "dl-think-negative", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.DluthConfig = &inferencev1alpha1.DluthConfig{ThinkingBudget: ptrInt32(-1)}
+		}, "spec.dluthConfig.thinkingBudget"},
+	} {
+		It("rejects "+tc.desc, func() {
+			err := k8sClient.Create(ctx, newDluthISvc(tc.name, tc.mutate))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(tc.want))
 		})

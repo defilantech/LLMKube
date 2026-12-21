@@ -169,6 +169,8 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 		return &TensorFoldBackend{}
 	case RuntimeRadiance:
 		return &RadianceBackend{}
+	case RuntimeDluth:
+		return &DluthBackend{}
 	case "generic":
 		return &GenericBackend{}
 	default:
@@ -182,7 +184,7 @@ var resolveBackend = func(isvc *inferencev1alpha1.InferenceService) RuntimeBacke
 // instead of the primary file (#1157).
 func directoryOrientedRuntime(runtime string) bool {
 	switch runtime {
-	case RuntimeVLLM, RuntimeSGLANG, inferencev1alpha1.RuntimeTensorFold:
+	case RuntimeVLLM, RuntimeSGLANG, inferencev1alpha1.RuntimeTensorFold, RuntimeDluth:
 		return true
 	default:
 		return false
@@ -221,7 +223,7 @@ func validateRuntimePlacement(isvc *inferencev1alpha1.InferenceService, model *i
 	return fmt.Errorf(
 		"spec.runtime %q is served only by the metal-agent, but Model %q has "+
 			"hardware.%s; set the Model's hardware.accelerator to metal, or choose an in-cluster "+
-			"runtime (llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic, tensorfold, radiance)",
+			"runtime (llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic, tensorfold, radiance, dluth)",
 		runtime, model.Name, accel)
 }
 

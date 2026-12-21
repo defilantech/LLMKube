@@ -15,7 +15,7 @@ for any cluster where the weights only fit across machines. It is not a
 replacement for tensor parallel inside one chassis: a model that fits eight
 GPUs on one node stays a single pod with `tensorParallelSize: 8`.
 
-Supported runtime in this release: vLLM.
+Supported runtime in this release: vLLM and Dlúth.
 
 ## The spec
 
@@ -89,6 +89,10 @@ a device plugin that advertises the HCA as an extended resource, and
 `CAP_IPC_LOCK` so NCCL can pin registered memory. Set `rdmaResource` to the
 plugin's resource name and the operator requests one per member and adds
 the capability. Members run with `hostNetwork` and `hostIPC`.
+
+A Dlúth group's rank 0 serves its HTTP endpoint on that host network:
+LLMKube passes `--listen [::]:<port>` by default (dual-stack), so on a node
+with IPv6 disabled set `spec.bindAddress: 0.0.0.0`.
 
 Check the head's log after startup. This line means RDMA is in use:
 

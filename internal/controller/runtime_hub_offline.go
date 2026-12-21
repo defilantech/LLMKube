@@ -55,9 +55,11 @@ func hubOfflineRuntimeDownload(isvc *inferencev1alpha1.InferenceService, model *
 	if operatorStagesModel(isvc, backend) {
 		return false
 	}
-	// TensorFold reads a mounted cache and never downloads, so going offline
-	// takes nothing from it.
-	if _, ok := backend.(*TensorFoldBackend); ok {
+	// TensorFold and Dlúth read a mounted cache or a staged model directory
+	// and never download from the Hub, so going offline takes nothing from
+	// them.
+	switch backend.(type) {
+	case *TensorFoldBackend, *DluthBackend:
 		return false
 	}
 	return isHFRepoSource(model.Spec.Source)

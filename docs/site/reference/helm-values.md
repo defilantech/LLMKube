@@ -395,7 +395,7 @@ GPU sharing configuration for the operator's gpuSharing feature (#1196). These v
 
 ## runtimeImages
 
-Fleet-wide runtime image overrides (#1197). When set, a value replaces the operator's built-in default image for that runtime backend, including its vendor-specific divergences. Intended for air-gapped or mirrored registries. An explicit InferenceService spec.image always wins over these. Empty values are ignored (stock defaults apply); the stock defaults are pinned in internal/controller/runtime\_\*.go and listed in docs/operations/ b200-validation-matrix.md.
+Fleet-wide runtime image overrides (#1197). When set, a value replaces the operator's built-in default image for that runtime backend, including its vendor-specific divergences. Intended for air-gapped or mirrored registries. An explicit InferenceService spec.image always wins over these. Empty values are ignored (stock defaults apply); the stock defaults are pinned in internal/controller/runtime\_\*.go and listed in docs/operations/ b200-validation-matrix.md. A fleet override also drops the architecture pinning the operator's default image carries (the kubernetes.io/arch nodeAffinity derived from it): when you mirror an arch-specific image (for example the arm64-only GB10 dluth image) onto a mixed-arch fleet, pin the architecture yourself with the InferenceService's spec.nodeSelector or spec.affinity.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -403,6 +403,7 @@ Fleet-wide runtime image overrides (#1197). When set, a value replaces the opera
 | `runtimeImages.vllm` | `""` |  |
 | `runtimeImages.sglang` | `""` |  |
 | `runtimeImages.tgi` | `""` |  |
+| `runtimeImages.dluth` | `""` |  |
 
 ## platformFloors
 

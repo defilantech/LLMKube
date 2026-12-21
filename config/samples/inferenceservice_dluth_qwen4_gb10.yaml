@@ -1,0 +1,90 @@
+# Dlúth's AOT-kernel CUDA engine (github.com/defilantech/dluth) serving
+# Qwen4-35B-A3B with an optional DFlash2 draft model on one NVIDIA GB10 node.
+#
+# - The operator stages both Models and passes their directories to
+#   `dluth-cuda serve` and --draft. spec.files is what makes it stage a
+#   repository as a directory: Dlúth reads a checkpoint directory and never
+#   downloads, so a bare repo id with no files cannot serve (the operator warns
+#   DluthModelNotStaged).
+# - The image's kernels are compiled ahead of time for the GB10 (compute
+#   capability 12.1) and the server refuses any other GPU architecture at
+#   startup, so the default image is pinned to ghcr.io/defilantech/dluth-cuda-gb10
+#   on arm64. Set spec.image (or runtimeImages.dluth) for another architecture.
+# - Dlúth answers /v1/chat/completions and /v1/models behind DLUTH_API_KEY when
+#   endpoint.apiKeySecretRef is set; /health, /metrics and /idle stay open, so
+#   the probes and the drain-before-roll check need no key.
+# - rolloutPolicy.waitForIdle probes GET /idle out of the box: 200 when no reply
+#   is being written and nothing waits, 503 when the model is busy.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen4-35b-a3b
+  namespace: default
+spec:
+  source: defilantech/Qwen4-35B-A3B-BE-NVFP4
+  format: safetensors
+  # The first entry is the primary and must match exactly one file.
+  files: ["config.json", "*.json", "*.jinja", "*.safetensors"]
+  hardware:
+    accelerator: cuda
+    gpu:
+      enabled: true
+      count: 1
+      vendor: nvidia
+---
+# The DFlash2 draft model: staged into the same pod and passed to --draft.
+# Only Qwen4 accepts --draft; Inkling and DeepSeek-V4.1 refuse it.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen4-35b-a3b-dflash2
+  namespace: default
+spec:
+  source: defilantech/Qwen4-35B-A3B-DFlash2
+  format: safetensors
+  files: ["config.json", "*.safetensors"]
+  hardware:
+    accelerator: cuda
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen4-35b-a3b-dluth
+  namespace: default
+spec:
+  modelRef: qwen4-35b-a3b
+  runtime: dluth
+  # Qwen4 is the one Dlúth model family with continuous batching: --max-batch
+  # above 1 is emitted only because parallelSlots is set explicitly (Inkling
+  # and DeepSeek-V4.1 refuse it). Unset leaves Dlúth's conservative default of 1.
+  parallelSlots: 4
+  speculativeDecoding:
+    type: draft-dflash
+    draftModelRef: qwen4-35b-a3b-dflash2
+  dluthConfig:
+    # Host-memory budget in MiB for prefix snapshots; 0 would disable it.
+    cacheMB: 4096
+    # On the GB10 the GPU shares host memory and the staged weights stay in the
+    # page cache, which the engine's memory estimate does not count: drop it
+    # before the engine starts (a privileged init container: the namespace's
+    # Pod Security level must allow it).
+    dropPageCacheBeforeBoot: true
+  # A roll waits for the replica to finish its reply before replacing the pod,
+  # for up to five minutes (idleTimeoutSeconds defaults to 300); after that the
+  # roll proceeds anyway.
+  rolloutPolicy:
+    waitForIdle: true
+  endpoint:
+    port: 8080
+    # Create the Secret first (kubectl create secret generic dluth-api-key
+    # --from-literal=key=...): Dlúth reads it as DLUTH_API_KEY and answers /v1/
+    # with 401 without it. /health, /metrics and /idle stay open.
+    apiKeySecretRef:
+      name: dluth-api-key
+      key: key
+  resources:
+    gpu: 1
+    cpu: "8"
+    # No memory limit here: on the GB10 unified-memory weights are charged
+    # outside the pod's host memory figure. Leave room on the node (~25 GB of
+    # device weights plus --cache-mb).

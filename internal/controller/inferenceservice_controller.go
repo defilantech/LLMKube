@@ -2104,6 +2104,11 @@ func shouldWarnMissingSkipModelInit(model *inferencev1alpha1.Model, isvc *infere
 	if isvc.Spec.Runtime == inferencev1alpha1.RuntimeTensorFold {
 		return false
 	}
+	// Dlúth reads a staged model directory and never downloads either;
+	// shouldWarnDluthUnstagedRepo gives it the advice that does.
+	if isvc.Spec.Runtime == RuntimeDluth {
+		return false
+	}
 	return !needsSkipModelInit(isvc)
 }
 
@@ -2111,6 +2116,11 @@ func shouldWarnMissingSkipModelInit(model *inferencev1alpha1.Model, isvc *infere
 // service whose Model is a bare Hub repo id; see
 // shouldWarnTensorFoldUnstagedRepo.
 const ReasonTensorFoldModelNotStaged = "TensorFoldModelNotStaged"
+
+// ReasonDluthModelNotStaged is the Warning Event reason for a dluth service
+// whose Model is not staged as a checkpoint directory; pvc:// sources are
+// exempt. See shouldWarnDluthUnstagedRepo.
+const ReasonDluthModelNotStaged = "DluthModelNotStaged"
 
 // ReasonMetalReplicasAboveOne is the Warning Event reason for a Metal
 // InferenceService whose spec.replicas is above 1; see metalReplicas.
@@ -2155,6 +2165,10 @@ func (r *InferenceServiceReconciler) emitSpecAdvisoryEvents(isvc *inferencev1alp
 	if shouldWarnTensorFoldUnstagedRepo(model, isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonTensorFoldModelNotStaged, "Reconcile",
 			"Model %s is a Hugging Face repo id with no spec.files, so it is not staged as a checkpoint directory, and TensorFold does not download; list the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors)", model.Name)
+	}
+	if shouldWarnDluthUnstagedRepo(model, isvc) {
+		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonDluthModelNotStaged, "Reconcile",
+			"Model %s has no spec.files, so it is not staged as a checkpoint directory, and Dlúth reads a directory and never downloads. List the checkpoint's files in the Model's spec.files (for example *.json, *.safetensors) for HuggingFace or s3:// sources; an oci:// artifact mounts whole at /model-source, so pass its checkpoint directory as --model in spec.extraArgs; for local or file:// paths, set spec.skipModelInit: true and mount the checkpoint directory into the serving container", model.Name)
 	}
 	if needsCPUOffloadNoopWarning(isvc) {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, "CPUOffloadUnverified", "Reconcile",

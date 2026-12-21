@@ -921,11 +921,17 @@ gpuSharing:
 # are ignored (stock defaults apply); the stock defaults are pinned in
 # internal/controller/runtime_*.go and listed in docs/operations/
 # b200-validation-matrix.md.
+# A fleet override also drops the architecture pinning the operator's default
+# image carries (the kubernetes.io/arch nodeAffinity derived from it): when you
+# mirror an arch-specific image (for example the arm64-only GB10 dluth image)
+# onto a mixed-arch fleet, pin the architecture yourself with the
+# InferenceService's spec.nodeSelector or spec.affinity.
 runtimeImages:
   llamacpp: ""
   vllm: ""
   sglang: ""
   tgi: ""
+  dluth: ""
 
 # Informational platform floors for NVIDIA Blackwell (B200-class) serving
 # (#1197). With show: true they render into NOTES.txt at install time so a

@@ -88,8 +88,8 @@ func agentGatewayModelName(mr *inferencev1alpha1.ModelRouter, backend string) st
 
 // agentGatewayModelProvider maps an InferenceService's runtime and serving mode
 // to agentgateway's provider identity and API formats. ok is false for other
-// runtimes, and for radiance outside chat mode: a guessed format would fail
-// every request.
+// runtimes, and for radiance or dluth outside chat mode: a guessed format would
+// fail every request.
 func agentGatewayModelProvider(isvc *inferencev1alpha1.InferenceService) (provider string, formats []string, ok bool) {
 	var chat []string
 	switch runtimeNameLabel(isvc) {
@@ -106,6 +106,14 @@ func agentGatewayModelProvider(isvc *inferencev1alpha1.InferenceService) (provid
 	case RuntimeVLLM:
 		// vLLM serves Messages and Responses itself.
 		provider, chat = "vllm", []string{"Completions", "Messages", "AnthropicTokenCount", "Responses"}
+	case RuntimeDluth:
+		// Dlúth answers the OpenAI chat-completions surface only
+		// (/v1/chat/completions, /v1/models). Its embedding and rerank paths
+		// are unverified, so those modes stay unmapped.
+		if resolveServingMode(isvc) != servingModeChat {
+			return "", nil, false
+		}
+		provider, chat = "vllm", []string{"Completions"}
 	default:
 		return "", nil, false
 	}
@@ -274,7 +282,7 @@ func (r *ModelRouterAgentGatewayReconciler) resolveAgentGatewayModelBackends(
 			return nil, &agentGatewayRefusalError{
 				reason: modelRouterAgentGatewayReasonUnsupportedRuntime,
 				message: fmt.Sprintf("backend %q: InferenceService %q runs runtime %q, which agentGatewayRef.routing: "+
-					"Model has no agentgateway provider mapping for (supported: llamacpp, vllm, radiance in chat mode); use routing: "+
+					"Model has no agentgateway provider mapping for (supported: llamacpp and vllm in any mode; radiance and dluth in chat mode); use routing: "+
 					"InferencePool for it", b.Name, isvc.Name, runtimeNameLabel(isvc)),
 			}
 		}

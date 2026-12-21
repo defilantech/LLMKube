@@ -54,7 +54,7 @@ var _ = Describe("InferenceService endpoint auth CRD validation", func() {
 		Expect(err.Error()).To(ContainSubstring(substr))
 	}
 
-	for _, rt := range []string{"vllm", "sglang"} {
+	for _, rt := range []string{"vllm", "sglang", "dluth"} {
 		It("admits apiKeySecretRef on "+rt, func() {
 			admit(newISvc(rt, &inferencev1alpha1.EndpointSpec{APIKeySecretRef: keyRef}))
 		})
@@ -62,7 +62,7 @@ var _ = Describe("InferenceService endpoint auth CRD validation", func() {
 	for _, rt := range []string{"", "llamacpp", "tgi", "generic"} {
 		It("rejects apiKeySecretRef on runtime "+rt, func() {
 			reject(newISvc(rt, &inferencev1alpha1.EndpointSpec{APIKeySecretRef: keyRef}),
-				"apiKeySecretRef is supported for runtime vllm and sglang")
+				"apiKeySecretRef is supported for runtime vllm, sglang and dluth")
 		})
 	}
 	It("rejects apiKeySecretRef with spec.command on sglang", func() {
