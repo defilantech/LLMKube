@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -228,7 +229,12 @@ func (b *DluthBackend) IdleProbe(_ *inferencev1alpha1.InferenceService, client *
 		if err != nil {
 			return false, err
 		}
-		defer func() { _ = resp.Body.Close() }()
+		// Drain a bounded slice of the JSON body so the transport can reuse the
+		// keep-alive connection, then close.
+		defer func() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}()
 		switch resp.StatusCode {
 		case http.StatusOK:
 			return true, nil
@@ -265,6 +271,9 @@ const dluthMemoryPrepContainer = "dluth-memory-prep"
 // spec.multiNode also asks for the drop through its own memory block, the
 // group's multinode-memory-prep container owns it and this one stays out, so
 // a member pod never carries two containers doing the same node-wide drop.
+// When the group's block carries sysctls but no drop of its own, this
+// container runs first: its drop precedes the group's sysctl writes, which
+// the group's own container would otherwise order (sysctls, then drop).
 func dluthMemoryPrepInitContainer(isvc *inferencev1alpha1.InferenceService, image string) (corev1.Container, bool) {
 	cfg := isvc.Spec.DluthConfig
 	if isvc.Spec.Runtime != RuntimeDluth || cfg == nil || !cfg.DropPageCacheBeforeBoot {
@@ -281,11 +290,18 @@ func dluthMemoryPrepInitContainer(isvc *inferencev1alpha1.InferenceService, imag
 // shouldWarnDluthUnstagedRepo reports a Ready Model under runtime dluth with
 // staging on whose staged form is not a checkpoint directory: Dlúth reads a
 // directory and never downloads, so a Model with no spec.files (a bare repo
-// id, or a single-file pvc://, file:// or http(s) source) needs its files
-// listed so the operator stages a directory for it.
+// id, or a single-file file:// or http(s):// source) needs its files listed so
+// the operator stages a directory for it. A pvc:// source is exempt: the
+// operator mounts the claim at /model-source and passes /model-source/<path>
+// to --model, so the source path can already name a pre-staged checkpoint
+// directory, and the Model controller rejects spec.files on pvc:// sources
+// anyway (multi-file staging requires HF, s3:// or oci://).
 func shouldWarnDluthUnstagedRepo(model *inferencev1alpha1.Model, isvc *inferencev1alpha1.InferenceService) bool {
-	return isvc.Spec.Runtime == RuntimeDluth &&
-		model.Status.Phase == PhaseReady &&
-		!hasMultiFileStaging(model) &&
-		!needsSkipModelInit(isvc)
+	if isvc.Spec.Runtime != RuntimeDluth || model.Status.Phase != PhaseReady {
+		return false
+	}
+	if hasMultiFileStaging(model) || needsSkipModelInit(isvc) {
+		return false
+	}
+	return !isPVCSource(model.Spec.Source)
 }

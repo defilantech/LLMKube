@@ -602,13 +602,30 @@ func TestDluthUnstagedRepoWarnings(t *testing.T) {
 	if shouldWarnDluthUnstagedRepo(readyRepo("*.json", "*.safetensors"), dl) {
 		t.Error("dluth warning fires although spec.files stages the repo")
 	}
-	// The warning is not HF-only: any Ready Model whose staged form is a single
-	// file gets the same advice, because Dlúth reads a checkpoint directory.
+	// The warning is not HF-only: any Ready Model whose staged form is not a
+	// checkpoint directory gets the same advice, because Dlúth reads a directory.
+	// pvc:// is exempt: the claim is mounted at /model-source and the source
+	// path itself can already name a pre-staged directory, and the Model
+	// controller rejects spec.files on pvc:// sources anyway.
+	for _, source := range []string{
+		"s3://bucket/qwen4-checkpoint",
+		"oci://registry.example.com/qwen4-checkpoint",
+		"file:///models/qwen4-checkpoint",
+		"https://example.com/qwen4-checkpoint.tar",
+		"/mnt/models/qwen4-checkpoint",
+	} {
+		m := &inferencev1alpha1.Model{}
+		m.Spec.Source = source
+		m.Status.Phase = PhaseReady
+		if !shouldWarnDluthUnstagedRepo(m, dl) {
+			t.Errorf("no dluth warning for source %q without spec.files", source)
+		}
+	}
 	pvcSingle := &inferencev1alpha1.Model{}
-	pvcSingle.Spec.Source = "pvc://models-pvc/qwen4-35b.gguf"
+	pvcSingle.Spec.Source = "pvc://models-pvc/qwen4-35b"
 	pvcSingle.Status.Phase = PhaseReady
-	if !shouldWarnDluthUnstagedRepo(pvcSingle, dl) {
-		t.Error("no dluth warning for a single-file pvc:// Model with no spec.files")
+	if shouldWarnDluthUnstagedRepo(pvcSingle, dl) {
+		t.Error("dluth warning fires for a pvc:// source, whose path already names the mounted directory")
 	}
 	if shouldWarnDluthUnstagedRepo(readyRepo(), dluthISvc(func(s *inferencev1alpha1.InferenceServiceSpec) { s.SkipModelInit = &yes })) {
 		t.Error("dluth warning fires with skipModelInit, where the user mounts the cache")
