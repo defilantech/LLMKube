@@ -100,16 +100,14 @@ func issue2647Pool(t *testing.T, onSliceList issue2647SliceHook) client.Client {
 }
 
 // issue2647RouteOn makes service's EndpointSlice list a ready pod at its nth
-// List, starting the pod's listener first when member is non-nil.
+// List, starting the member first when member is non-nil.
 func issue2647RouteOn(service string, nth int, member *reviveBackend) issue2647SliceHook {
 	return func(ctx context.Context, cl client.WithWatch, svc string, n int) error {
 		if svc != service || n != nth {
 			return nil
 		}
 		if member != nil {
-			if err := member.start(); err != nil {
-				return err
-			}
+			member.start()
 		}
 		return cl.Create(ctx, memberSlice(service+"-slice", service, ptr.To(true)))
 	}
@@ -172,6 +170,7 @@ func newIssue2647Router(t *testing.T, mc MemberController, cfg *Config, member *
 	p.memberRedialInterval = 5 * time.Millisecond
 	// A member that never routes fails its test in 100 ms, not 5 s.
 	p.memberRouteGrace = 100 * time.Millisecond
+	member.gateDispatcher(t, p.Dispatcher())
 	dials := &issue2647Dials{next: p.disp.client.Transport, host: member.addr, onDial: onDial, byTag: map[string]int{}}
 	p.disp.client.Transport = dials
 	r := &issue2647Router{t: t, p: p, act: act, mux: http.NewServeMux(), dials: dials}
@@ -335,9 +334,7 @@ func TestIssue2647HeldUntilServiceRoutes(t *testing.T) {
 // scales the member back down.
 func TestIssue2647HoldBudgetWhileServiceNeverRoutes(t *testing.T) {
 	rb := newReviveBackend(t)
-	if err := rb.start(); err != nil {
-		t.Fatalf("start member: %v", err)
-	}
+	rb.start()
 	judge := newFakeBackend(t)
 	c := issue2647Pool(t, nil)
 	r := newIssue2647Router(t, NewKubeMemberController(c, time.Millisecond),
@@ -390,9 +387,7 @@ func TestIssue2647EndpointSlicesForbidden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rb := newReviveBackend(t)
-			if err := rb.start(); err != nil {
-				t.Fatalf("start member: %v", err)
-			}
+			rb.start()
 			c, cfg := tc.setup(t, rb)
 			r := newIssue2647Router(t, NewKubeMemberController(c, time.Millisecond), cfg, rb, nil)
 
@@ -418,9 +413,7 @@ func TestIssue2647RedialsWhileServiceLagsSlice(t *testing.T) {
 		issue2579Config(false, rb.url(), judge.URL(), 10*time.Second), rb,
 		func(_ string, _, total int) {
 			if total == 7 {
-				if err := rb.start(); err != nil {
-					t.Errorf("start member: %v", err)
-				}
+				rb.start()
 			}
 		})
 
@@ -442,9 +435,7 @@ func TestIssue2647NewcomerDuringLagServed(t *testing.T) {
 			case tag == "first" && n == 3:
 				close(redialing)
 			case tag == "newcomer" && n == 3:
-				if err := rb.start(); err != nil {
-					t.Errorf("start member: %v", err)
-				}
+				rb.start()
 			}
 		})
 	r.p.memberRouteGrace = 5 * time.Second
@@ -639,9 +630,7 @@ func TestIssue2647RetryKeepsPoolSlot(t *testing.T) {
 	mc := &slotKeepingMemberController{fakeMemberController: fmc, coder: rb, judgeActivated: make(chan int64, 1)}
 	r := issue2647SlotRouter(t, mc, rb, func(tag string, n, _ int) {
 		if tag == "coder" && n == 3 {
-			if err := rb.start(); err != nil {
-				t.Errorf("start member: %v", err)
-			}
+			rb.start()
 		}
 	})
 	reached, proceed := make(chan struct{}), make(chan struct{})
@@ -722,8 +711,6 @@ func TestIssue2647RedialKeepsPoolSlot(t *testing.T) {
 		t.Fatalf("coder request answered %d (%s) before it redialed", res.code, res.body)
 	}
 	other := r.queueJudge(mc)
-	if err := rb.start(); err != nil {
-		t.Fatalf("start member: %v", err)
-	}
+	rb.start()
 	assertJudgeAfterCoder(t, mc, coder, other)
 }
