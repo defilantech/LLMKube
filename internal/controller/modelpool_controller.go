@@ -204,8 +204,12 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// so the drain below takes every member, the resident included, to zero.
 	unreclaimedOwner := owner
 	owner, reclaimRequeue := r.applyReclaimOwner(ctx, pool, members, owner)
+	// spec.residentSets (#2669): the residents that share a set with the owner
+	// stay, and only the rest is drained below.
+	keep := r.keptResidents(ctx, pool, members, owner)
 
-	// Drain every non-owner unit. A non-owner that reports Ready could still be
+	// Drain every unit that neither owns the slot nor is kept beside the owner.
+	// A non-owner that reports Ready could still be
 	// serving, so it is the incumbent being displaced: idle-gate it through
 	// memberIdleVerdict, which asks the shared /slots probe first and reads the
 	// member's Pods only when the probe is refused, so an in-flight request
@@ -228,7 +232,7 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var deferred []string
 	othersClear := true
 	for _, unit := range slotUnits(pool) {
-		if unit == owner {
+		if unit == owner || slices.Contains(keep, unit) {
 			continue
 		}
 		reason, podsLeft, err := r.drainUnit(ctx, pool, members, unit)
@@ -279,7 +283,17 @@ func (r *ModelPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	result.RequeueAfter = soonerRequeue(result.RequeueAfter, externalScaleRequeue)
 	result.RequeueAfter = soonerRequeue(result.RequeueAfter, pullRetry)
 	statusOwner := reportedOwner(owner, unreclaimedOwner, deferReason)
-	if err := r.updateStatus(ctx, pool, statusBefore, members, statusOwner, ownerHeld, swapping, deferReason, pullCond); err != nil {
+	// A resident whose drain deferred still holds the slot, so status keeps
+	// recording it: recorded nowhere, the next pass would read it, still scaled
+	// up, as a fresh activation that outranks the owner it is waiting for.
+	statusKeep := slices.Clone(keep)
+	live := liveResidents(pool, members, "")
+	for _, unit := range deferred {
+		if slices.Contains(live, unit) && !slices.Contains(statusKeep, unit) {
+			statusKeep = append(statusKeep, unit)
+		}
+	}
+	if err := r.updateStatus(ctx, pool, statusBefore, members, statusOwner, statusKeep, ownerHeld, swapping, deferReason, pullCond); err != nil {
 		if apierrors.IsConflict(err) {
 			//nolint:staticcheck // SA1019: keep the rate-limited retry on a write conflict; RequeueAfter would swap backoff for a fixed delay.
 			return ctrl.Result{Requeue: true}, nil
@@ -378,6 +392,10 @@ func validateMembers(
 	if conflicts := groupNameConflicts(pool); len(conflicts) > 0 {
 		return conflicts, "GroupNameConflict", "ModelPool member groups must not share a name with a member: %v"
 	}
+	if invalid := invalidResidentSetNames(pool); len(invalid) > 0 {
+		return invalid, "InvalidResidentSet",
+			"ModelPool residentSets must name members without a group, or member groups: %v"
+	}
 	return nil, "", ""
 }
 
@@ -436,14 +454,17 @@ func resolveSlotOwner(pool *inferencev1alpha1.ModelPool, members map[string]*inf
 			requested = append(requested, unit)
 		}
 	}
-	// newly = scaled-up units other than the current resident: a fresh proxy
-	// activation that wants the slot. The resident counts too once this
+	// newly = scaled-up units other than the current residents: a fresh proxy
+	// activation that wants the slot. The residents are the recorded owner and
+	// the units kept beside it under spec.residentSets (#2669), which stay at
+	// replicas 1 without asking for anything. A resident counts too once this
 	// reconciler has drained it and something scaled it back up: at replicas 1
 	// it otherwise looks like steady state, and a pending swap away from it
 	// (a reclaim) would strand the request that re-activated it (#1942).
+	recorded := recordedResidents(pool)
 	var newly []string
 	for _, unit := range requested {
-		if unit != resident || unitReactivated(pool, members, unit) {
+		if !recorded[unit] || unitReactivated(pool, members, unit) {
 			newly = append(newly, unit)
 		}
 	}
@@ -654,18 +675,32 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 		pool.Status.ResidentIdleSince = nil
 		return owner, 0
 	}
+	// #2669: spec.default may already be resident beside the owner.
+	if !toZero && slices.Contains(liveResidents(pool, members, resident), def) {
+		pool.Status.ResidentIdleSince = nil
+		return owner, 0
+	}
 
 	// A group is idle only while every member of it is: one busy member resets
-	// the clock, and one whose probe fails holds it.
+	// the clock, and one whose probe fails holds it. Only the residents the
+	// reclaim would unload are timed: a resident that spec.residentSets lets
+	// stay beside the default keeps serving through it.
 	busy, probeFailed := false, false
-	for _, name := range unitMembers(pool, resident) {
-		idle, err := r.memberIdle(ctx, members[name])
-		switch {
-		case err != nil:
-			log.Info("reclaim idle check failed; holding idle clock", "member", name, "error", err)
-			probeFailed = true
-		case !idle:
-			busy = true
+	for _, unit := range r.reclaimUnloads(ctx, pool, members, resident, def, toZero) {
+		for _, name := range unitMembers(pool, unit) {
+			// The owner is Ready (checked above); a kept resident's member
+			// that is not serves nothing and is not probed.
+			if unit != resident && !memberReady(members[name]) {
+				continue
+			}
+			idle, err := r.memberIdle(ctx, members[name])
+			switch {
+			case err != nil:
+				log.Info("reclaim idle check failed; holding idle clock", "member", name, "error", err)
+				probeFailed = true
+			case !idle:
+				busy = true
+			}
 		}
 	}
 	if busy {
@@ -710,6 +745,31 @@ func (r *ModelPoolReconciler) applyReclaimOwner(
 		return def, 0
 	}
 	return owner, pollWithin(reclaimAfter)
+}
+
+// reclaimUnloads returns the residents a reclaim from resident would unload:
+// under reclaim-down every live resident, and under reclaim those that
+// spec.residentSets does not let stay beside def (#2669). Without sets that is
+// resident alone, as it always was.
+func (r *ModelPoolReconciler) reclaimUnloads(
+	ctx context.Context,
+	pool *inferencev1alpha1.ModelPool,
+	members map[string]*inferencev1alpha1.InferenceService,
+	resident, def string,
+	toZero bool,
+) []string {
+	residents := append([]string{resident}, liveResidents(pool, members, resident)...)
+	if toZero {
+		return residents
+	}
+	keep := r.residentSetKeep(ctx, pool, members, def)
+	var unloads []string
+	for _, unit := range residents {
+		if !slices.Contains(keep, unit) {
+			unloads = append(unloads, unit)
+		}
+	}
+	return unloads
 }
 
 // countRelease counts a reclaim-down release in llmkube_modelpool_reclaims_total
@@ -1040,14 +1100,20 @@ func (r *ModelPoolReconciler) markMetalUnsupported(ctx context.Context, pool *in
 // whatever its own status still reports from before a drain, so the pool
 // reports it pending rather than resident, and the activation the hold
 // deferred stays recorded (#2578).
-func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, owner string, ownerHeld, swapping bool, deferReason string, pullCond *metav1.Condition) error {
+//
+// keep names the residents kept beside the owner under spec.residentSets
+// (#2669). They serve whatever state the owner is in, so a Ready member of one
+// is reported resident, and they are recorded in status.coResident.
+func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *inferencev1alpha1.ModelPool, members map[string]*inferencev1alpha1.InferenceService, owner string, keep []string, ownerHeld, swapping bool, deferReason string, pullCond *metav1.Condition) error {
 	memberStatuses := make([]inferencev1alpha1.ModelPoolMemberStatus, 0, len(pool.Spec.Members))
 	for _, m := range pool.Spec.Members {
 		name := m.InferenceServiceRef.Name
 		ms := inferencev1alpha1.ModelPoolMemberStatus{Name: name}
 		if isvc, ok := members[name]; ok {
 			ms.Phase = isvc.Status.Phase
-			ms.Resident = owner != "" && unitOf(pool, name) == owner && !ownerHeld && memberReady(isvc)
+			unit := unitOf(pool, name)
+			ownerServes := owner != "" && unit == owner && !ownerHeld
+			ms.Resident = (ownerServes || slices.Contains(keep, unit)) && memberReady(isvc)
 		}
 		memberStatuses = append(memberStatuses, ms)
 	}
@@ -1071,6 +1137,7 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		setResidentUnit(pool, "")
 		setPendingUnit(pool, "")
 	}
+	pool.Status.CoResident = coResidentStatus(keep, residentUnit(pool))
 
 	slotStatus := metav1.ConditionFalse
 	slotReason := "Swapping"
@@ -1081,6 +1148,9 @@ func (r *ModelPoolReconciler) updateStatus(ctx context.Context, pool, before *in
 		slotMsg = fmt.Sprintf("Member %q owns the shared GPU slot", owner)
 		if isGroup(pool, owner) {
 			slotMsg = fmt.Sprintf("Group %q owns the shared GPU slot", owner)
+		}
+		if co := pool.Status.CoResident; len(co) > 0 {
+			slotMsg += fmt.Sprintf(", with %v resident beside it", co)
 		}
 	}
 	apimeta.SetStatusCondition(&pool.Status.Conditions, metav1.Condition{
@@ -1207,9 +1277,18 @@ func (r *ModelPoolReconciler) holdOwnerUntilOthersClear(
 	// Skip exactly the owner's members. This path also runs for a pool whose
 	// group is named like a member, where unitOf cannot tell the two apart.
 	ownerMembers := unitMembers(pool, owner)
+	// A running owner keeps the slot beside the units recorded resident with it
+	// under spec.residentSets (#2669): their Pods are not an incumbent it waits
+	// for, and holding it would unload it with no idle check.
+	running := residentUnit(pool) == owner &&
+		unitReady(pool, members, owner) && !unitDrained(pool, members, owner)
+	var beside []string
+	if running {
+		beside = liveResidents(pool, members, owner)
+	}
 	desired := int32(1)
 	for _, name := range memberNames(pool) {
-		if slices.Contains(ownerMembers, name) {
+		if slices.Contains(ownerMembers, name) || slices.Contains(beside, unitOf(pool, name)) {
 			continue
 		}
 		member, ok := members[name]
@@ -1394,10 +1473,21 @@ func (r *ModelPoolReconciler) drainedPodsGone(ctx context.Context, isvc *inferen
 }
 
 func (r *ModelPoolReconciler) observeResidency(pool *inferencev1alpha1.ModelPool, owner string) {
+	// A member kept beside the owner (#2669) serves while the owner loads, so it
+	// counts as resident whenever status reports it so.
+	kept := map[string]bool{}
+	for _, ms := range pool.Status.Members {
+		if ms.Resident && unitOf(pool, ms.Name) != owner {
+			kept[ms.Name] = true
+		}
+	}
 	for _, m := range pool.Spec.Members {
 		name := m.InferenceServiceRef.Name
 		val := 0.0
 		if owner != "" && unitOf(pool, name) == owner && pool.Status.Phase == inferencev1alpha1.ModelPoolPhaseReady {
+			val = 1.0
+		}
+		if kept[name] {
 			val = 1.0
 		}
 		llmkubemetrics.ModelPoolResident.WithLabelValues(pool.Namespace, pool.Name, name).Set(val)

@@ -563,6 +563,9 @@ func (r *ModelRouterReconciler) resolveBackendPool(
 			Services:  services,
 			Groups:    groups,
 		}
+		for _, set := range pool.Spec.ResidentSets {
+			bp.ResidentSets = append(bp.ResidentSets, slices.Clone(set.Names))
+		}
 		if pool.Spec.SwapBudget != nil {
 			bp.SwapBudget = pool.Spec.SwapBudget.Duration
 		}
