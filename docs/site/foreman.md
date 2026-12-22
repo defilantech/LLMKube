@@ -22,11 +22,12 @@ Published Foreman artifacts stay where they are. Every tag of the
 (at `oci://ghcr.io/defilantech/charts/foreman` and in the chart repository
 index), and every GitHub release and tag remain published, so an existing
 install keeps running on its current images. The last Foreman images and chart
-are the ones from the last LLMKube release before the move. New releases come
+are 0.10.19, from the last LLMKube release before the move. New releases come
 from the Meitheal repository.
 
-Meitheal's first release, 0.1.0, is still pending: until it ships, stay on
-the last Foreman release LLMKube published.
+Meitheal has shipped: its chart and images are published from 0.1.1 on, and
+its [releases page](https://github.com/defilantech/meitheal/releases) lists
+the current version.
 
 ## Old names and new names
 
@@ -37,7 +38,7 @@ the last Foreman release LLMKube published.
 | Image `ghcr.io/defilantech/llmkube-foreman-operator` | `ghcr.io/defilantech/meitheal-operator` |
 | Image `ghcr.io/defilantech/llmkube-foreman-agent` | `ghcr.io/defilantech/meitheal-agent` |
 | Image `ghcr.io/defilantech/llmkube-foreman-agent-coder` | `ghcr.io/defilantech/meitheal-agent-coder` |
-| Chart `oci://ghcr.io/defilantech/charts/foreman` | `oci://ghcr.io/defilantech/charts/meitheal`, with versions starting at 0.1.0 |
+| Chart `oci://ghcr.io/defilantech/charts/foreman` | `oci://ghcr.io/defilantech/charts/meitheal`, with versions starting at 0.1.1 |
 | CLI `llmkube foreman dispatch`, `slice`, `run` and `decisions` | `meitheal dispatch`, `slice`, `run` and `decisions` |
 | CLI `llmkube audit export` | `meitheal audit export` |
 | Metrics `foreman_*` | `meitheal_*` |
