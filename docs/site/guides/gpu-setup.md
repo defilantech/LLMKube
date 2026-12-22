@@ -307,6 +307,38 @@ kubectl logs $POD -c llama-server | grep -i cuda
 # If not: Image may not have CUDA support, check image tag
 ```
 
+### Ready, but serving from CPU
+
+A service can reach `Ready` and answer requests correctly while every layer runs
+on CPU, at a fraction of its GPU throughput. For llama.cpp services the operator
+reads the engine's own load result into `status.acceleration`, and when the pod
+was given an accelerator but the engine offloaded zero layers it sets
+`AcceleratorOffloaded=False` and emits a Warning event:
+
+```bash
+kubectl get inferenceservice $NAME -o jsonpath='{.status.acceleration}'
+# {"device":"Vulkan0 (Radeon 8060S Graphics)","layersOffloaded":63,"layersTotal":63}
+kubectl get inferenceservice $NAME -o jsonpath='{.status.conditions[?(@.type=="AcceleratorOffloaded")]}'
+kubectl get events --field-selector reason=NoLayersOffloaded
+```
+
+The condition is diagnostic only: it never changes the phase, since CPU serving
+still works. It is absent when the service requests no GPU, when `extraArgs`
+sets the GPU layer count to `0`, and until the engine's load result is known.
+The message says which of two cases you are in:
+
+- **The engine found no usable GPU.** The device never reached the engine. For
+  Vulkan or ROCm, check that `podSecurityContext.supplementalGroups` includes the
+  host's render group, so the container can open `/dev/dri/renderD128`. Also
+  check that the runtime image has a GPU backend.
+- **The engine saw the device but offloaded 0 layers.** Check the GPU layer
+  count (`hardware.gpu.layers`, or `-ngl` in `extraArgs`) and the device's free
+  memory.
+
+A service that is missing `hardware.gpu.count` on its Model and
+`resources.gpu` on the InferenceService requests no GPU, so the operator treats
+CPU serving as intended and stays quiet.
+
 ### Crash at startup: "driver on your system is too old" / "CUDA driver version is insufficient"
 
 The image's CUDA userspace is newer than what the node's kernel driver supports.

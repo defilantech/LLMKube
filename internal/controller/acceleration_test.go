@@ -24,8 +24,11 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -680,5 +683,283 @@ func TestReadyRuntimePod(t *testing.T) {
 	wrong.Status.ContainerStatuses[0].Name = "other"
 	if got := readyRuntimePod([]corev1.Pod{wrong}, "llama-server"); got != nil {
 		t.Errorf("wrong container: got %v, want nil", got.Name)
+	}
+	// Several ready replicas: the same one whatever order the cache lists them
+	// in, so the offload read does not flip between replicas across reconciles.
+	x, y := *readyLlamaPod("svc-x", "default"), *readyLlamaPod("svc-y", "default")
+	for _, order := range [][]corev1.Pod{{x, y}, {y, x}} {
+		got := readyRuntimePod(order, "llama-server")
+		if got == nil {
+			t.Errorf("ready pods %s,%s: got nil, want svc-x", order[0].Name, order[1].Name)
+		} else if got.Name != "svc-x" {
+			t.Errorf("ready pods %s,%s: got %s, want svc-x", order[0].Name, order[1].Name, got.Name)
+		}
+	}
+}
+
+// vulkanModel is a Model that asks for one AMD GPU through the Vulkan runtime,
+// which the deployment builder requests as devic.es/dri-render: the Strix Halo
+// setup #1385 was reported against.
+func vulkanModel() *inferencev1alpha1.Model {
+	return &inferencev1alpha1.Model{
+		ObjectMeta: metav1.ObjectMeta{Name: "some-model", Namespace: "default"},
+		Spec: inferencev1alpha1.ModelSpec{
+			Hardware: &inferencev1alpha1.HardwareSpec{
+				Accelerator: "vulkan",
+				GPU:         &inferencev1alpha1.GPUSpec{Vendor: "amd", Runtime: "vulkan", Count: 1},
+			},
+		},
+	}
+}
+
+// gpuLlamaPod is a ready llama-server pod for the service "svc" whose runtime
+// container holds the Vulkan render-node resource vulkanModel resolves to, as
+// the deployment builder renders it.
+func gpuLlamaPod() *corev1.Pod {
+	p := readyLlamaPod("svc", "default")
+	p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{vulkanDRIResourceName: resource.MustParse("1")}
+	return p
+}
+
+// newOffloadConditionReconciler is newOffloadReconciler with a FakeRecorder, so
+// the Warning event is asserted alongside the condition.
+func newOffloadConditionReconciler(t *testing.T, reader PodLogReader, pods ...client.Object) (*InferenceServiceReconciler, *events.FakeRecorder) {
+	t.Helper()
+	r := newOffloadReconciler(t, reader, pods...)
+	rec := events.NewFakeRecorder(16)
+	r.Recorder = rec
+	return r, rec
+}
+
+// reconcileOffload runs the two steps the Deployment path runs, in order: read
+// the ready pod's log into status.acceleration, then judge it.
+func reconcileOffload(r *InferenceServiceReconciler, isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) {
+	source := r.reconcileAccelerationStatus(context.Background(), isvc)
+	r.reconcileAcceleratorOffloadedCondition(isvc, model, source)
+}
+
+// TestAcceleratorOffloadedCondition is the #1385 diagnosis end to end, from
+// captured llama.cpp logs: a service that was given an accelerator and loaded
+// every layer on CPU carries AcceleratorOffloaded=False and a Warning event,
+// while CPU serving by design, an explicit zero layer count, and router mode
+// before its first load all stay quiet.
+func TestAcceleratorOffloadedCondition(t *testing.T) {
+	zeroOnVulkan := `0.00.025.228 I device_info:
+0.00.025.305 I   - Vulkan0 : Radeon 8060S Graphics (RADV STRIX_HALO) (133120 MiB, 132954 MiB free)
+0.02.114.008 I llama_model_load_from_file_impl: using device Vulkan0 (Radeon 8060S Graphics) (0000:c5:00.0) - 125029 MiB free
+0.05.998.410 I load_tensors: offloaded 0/63 layers to GPU
+`
+	cases := []struct {
+		name   string
+		log    string
+		pod    *corev1.Pod
+		isvc   func(*inferencev1alpha1.InferenceService)
+		model  func(*inferencev1alpha1.Model)
+		want   metav1.ConditionStatus // "" means no condition
+		reason string
+		msg    string // substring of the condition and event message
+	}{
+		{
+			name:   "render node unreadable: zero layers, no GPU seen",
+			log:    cpuZeroOffloadLog,
+			pod:    gpuLlamaPod(),
+			want:   metav1.ConditionFalse,
+			reason: ReasonNoLayersOffloaded,
+			msg:    "supplementalGroups",
+		},
+		{
+			name:   "GPU seen but nothing offloaded onto it",
+			log:    zeroOnVulkan,
+			pod:    gpuLlamaPod(),
+			want:   metav1.ConditionFalse,
+			reason: ReasonNoLayersOffloaded,
+			msg:    "Vulkan0 (Radeon 8060S Graphics), but it offloaded 0 layers",
+		},
+		{
+			name:   "CPU-only image prints no summary",
+			log:    cpuOnlyLoadLog,
+			pod:    gpuLlamaPod(),
+			want:   metav1.ConditionFalse,
+			reason: ReasonNoLayersOffloaded,
+			msg:    "no usable GPU",
+		},
+		{
+			name:   "healthy Vulkan offload",
+			log:    vulkanLoadLogTensors,
+			pod:    gpuLlamaPod(),
+			want:   metav1.ConditionTrue,
+			reason: ReasonLayersOffloaded,
+			msg:    "63/63 layers to Vulkan0",
+		},
+		{
+			name: "DRA claim counts as the accelerator",
+			log:  cpuZeroOffloadLog,
+			pod: func() *corev1.Pod {
+				p := readyLlamaPod("svc", "default")
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu"}}
+				return p
+			}(),
+			model: func(m *inferencev1alpha1.Model) {
+				m.Spec.Hardware.GPU.Count = 0
+				m.Spec.Hardware.GPU.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu"}}
+			},
+			want:   metav1.ConditionFalse,
+			reason: ReasonNoLayersOffloaded,
+		},
+		{
+			name: "no GPU requested: CPU serving is legitimate",
+			log:  cpuZeroOffloadLog,
+			pod:  readyLlamaPod("svc", "default"),
+			isvc: func(i *inferencev1alpha1.InferenceService) { i.Spec.Resources = nil },
+			model: func(m *inferencev1alpha1.Model) {
+				m.Spec.Hardware = nil
+			},
+		},
+		{
+			name: "extraArgs turn offload off",
+			log:  cpuZeroOffloadLog,
+			pod:  gpuLlamaPod(),
+			isvc: func(i *inferencev1alpha1.InferenceService) { i.Spec.ExtraArgs = []string{"-ngl", "0"} },
+		},
+		{
+			name: "pod from an older spec without the GPU",
+			log:  cpuZeroOffloadLog,
+			pod:  readyLlamaPod("svc", "default"),
+		},
+		{
+			name: "router mode before its first load",
+			log:  cpuOnlyLoadLog,
+			pod:  gpuLlamaPod(),
+			isvc: func(i *inferencev1alpha1.InferenceService) { i.Spec.Runtime = RuntimeLlamaCppRouter },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rec := newOffloadConditionReconciler(t, &headLogReader{text: tc.log}, tc.pod)
+			isvc := offloadIsvc("svc")
+			if tc.isvc != nil {
+				tc.isvc(isvc)
+			}
+			model := vulkanModel()
+			if tc.model != nil {
+				tc.model(model)
+			}
+
+			reconcileOffload(r, isvc, model)
+
+			cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionAcceleratorOffloaded)
+			evs := drainEvents(rec)
+			if tc.want == "" {
+				if cond != nil {
+					t.Fatalf("condition = %s/%s %q, want none", cond.Status, cond.Reason, cond.Message)
+				}
+				if len(evs) != 0 {
+					t.Fatalf("events = %q, want none", evs)
+				}
+				return
+			}
+			if cond == nil {
+				t.Fatalf("no %s condition; status.acceleration = %+v", ConditionAcceleratorOffloaded, isvc.Status.Acceleration)
+			}
+			if cond.Status != tc.want || cond.Reason != tc.reason {
+				t.Errorf("condition = %s/%s, want %s/%s", cond.Status, cond.Reason, tc.want, tc.reason)
+			}
+			if !strings.Contains(cond.Message, tc.msg) {
+				t.Errorf("message = %q, want it to contain %q", cond.Message, tc.msg)
+			}
+			if cond.ObservedGeneration != isvc.Generation {
+				t.Errorf("observedGeneration = %d, want %d", cond.ObservedGeneration, isvc.Generation)
+			}
+			if tc.want == metav1.ConditionTrue {
+				if len(evs) != 0 {
+					t.Errorf("events = %q, want none for a healthy offload", evs)
+				}
+				return
+			}
+			if len(evs) != 1 || !strings.Contains(evs[0], "Warning "+ReasonNoLayersOffloaded) || !strings.Contains(evs[0], tc.msg) {
+				t.Errorf("events = %q, want one Warning %s carrying %q", evs, ReasonNoLayersOffloaded, tc.msg)
+			}
+		})
+	}
+}
+
+// TestAcceleratorOffloadedConditionLifecycle walks one service through the
+// episodes the condition has to get right across reconciles: the Warning fires
+// once per fallback, not once per pass; a reload onto the GPU flips it True; and
+// dropping the GPU request removes a diagnosis whose premise is gone.
+func TestAcceleratorOffloadedConditionLifecycle(t *testing.T) {
+	reader := &headLogReader{text: cpuZeroOffloadLog}
+	r, rec := newOffloadConditionReconciler(t, reader, gpuLlamaPod())
+	isvc := offloadIsvc("svc")
+	model := vulkanModel()
+
+	reconcileOffload(r, isvc, model)
+	reconcileOffload(r, isvc, model)
+	if evs := drainEvents(rec); len(evs) != 1 {
+		t.Fatalf("events after two passes on CPU = %q, want exactly one", evs)
+	}
+	if !meta.IsStatusConditionFalse(isvc.Status.Conditions, ConditionAcceleratorOffloaded) {
+		t.Fatal("condition is not False after a zero-layer load")
+	}
+
+	reader.text = vulkanLoadLogTensors
+	reconcileOffload(r, isvc, model)
+	if !meta.IsStatusConditionTrue(isvc.Status.Conditions, ConditionAcceleratorOffloaded) {
+		t.Fatal("condition did not flip True after a 63/63 load")
+	}
+
+	reader.text = cpuZeroOffloadLog
+	reconcileOffload(r, isvc, model)
+	if evs := drainEvents(rec); len(evs) != 1 {
+		t.Fatalf("events after falling back again = %q, want one new Warning", evs)
+	}
+
+	isvc.Spec.Resources = nil
+	model.Spec.Hardware = nil
+	reconcileOffload(r, isvc, model)
+	if cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionAcceleratorOffloaded); cond != nil {
+		t.Fatalf("condition = %s/%s on a service that no longer requests a GPU, want removed", cond.Status, cond.Reason)
+	}
+}
+
+// TestAcceleratorOffloadedConditionIgnoresRetainedValue pins why the verdict is
+// keyed on a fresh read: status.acceleration retains a zero-layer result from a
+// CPU pod, and a spec that now asks for a GPU must not be judged against it
+// while no ready pod has loaded under the new spec.
+func TestAcceleratorOffloadedConditionIgnoresRetainedValue(t *testing.T) {
+	r, rec := newOffloadConditionReconciler(t, &headLogReader{text: cpuZeroOffloadLog}, notReadyLlamaPod("svc", "default"))
+	isvc := offloadIsvc("svc")
+	off, total := int32(0), int32(63)
+	isvc.Status.Acceleration = &inferencev1alpha1.AccelerationStatus{Device: "CPU", LayersOffloaded: &off, LayersTotal: &total}
+
+	reconcileOffload(r, isvc, vulkanModel())
+
+	if cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionAcceleratorOffloaded); cond != nil {
+		t.Fatalf("condition = %s/%s judged from a retained value, want none", cond.Status, cond.Reason)
+	}
+	if evs := drainEvents(rec); len(evs) != 0 {
+		t.Fatalf("events = %q, want none", evs)
+	}
+}
+
+func TestExtraArgsDisableOffload(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"-ngl", "0"}, true},
+		{[]string{"--n-gpu-layers=0"}, true},
+		{[]string{"--gpu-layers", "0"}, true},
+		{[]string{"-ngl", "99"}, false},
+		{[]string{"-ngl", "0", "--n-gpu-layers", "40"}, false}, // last wins
+		{[]string{"--n-gpu-layers=40", "-ngl", "0"}, true},
+		{[]string{"-ngl"}, false},
+		{[]string{"--ctx-size", "0"}, false},
+	}
+	for _, tc := range cases {
+		if got := extraArgsDisableOffload(tc.args); got != tc.want {
+			t.Errorf("extraArgsDisableOffload(%q) = %v, want %v", tc.args, got, tc.want)
+		}
 	}
 }

@@ -387,7 +387,8 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// with the phase. Deployment path only: the metal path runs the engine
 	// natively with no serving pod to read.
 	if !isMetal {
-		r.reconcileAccelerationStatus(ctx, inferenceService)
+		source := r.reconcileAccelerationStatus(ctx, inferenceService)
+		r.reconcileAcceleratorOffloadedCondition(inferenceService, model, source)
 	}
 
 	// Clear the scheduling diagnosis this controller wrote once the service is
