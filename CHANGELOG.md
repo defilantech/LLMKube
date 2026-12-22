@@ -5,6 +5,27 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.4](https://github.com/defilantech/LLMKube/compare/v0.11.3...v0.11.4) (2026-12-22)
+
+
+### Features
+
+* **api:** set terminationGracePeriodSeconds on InferenceService pods ([#2710](https://github.com/defilantech/LLMKube/issues/2710)) ([e1ba9f1](https://github.com/defilantech/LLMKube/commit/e1ba9f1f4cdbb16807b54fb2a7c723c0be633a78))
+* **controller:** warn when a GPU service loads every layer on CPU ([#2713](https://github.com/defilantech/LLMKube/issues/2713)) ([2ba2edd](https://github.com/defilantech/LLMKube/commit/2ba2edd6e40bb2594a80c4fe2dbc2cf42f6f1b2f))
+* **modelpool:** let members stay resident side by side with resident Sets ([#2705](https://github.com/defilantech/LLMKube/issues/2705)) ([ce2ae1b](https://github.com/defilantech/LLMKube/commit/ce2ae1b84f2e84cf8ba28251c4271ac6ae69f669))
+* **network-isolation:** auto-prefetch remote models under Strict and support s3:// prefetch ([#2706](https://github.com/defilantech/LLMKube/issues/2706)) ([f2b34cb](https://github.com/defilantech/LLMKube/commit/f2b34cb4dee8f392bd56fb3a11ce10607fe8ac35))
+* **runtime:** add Dlúth as a native in-cluster inference backend ([#2714](https://github.com/defilantech/LLMKube/issues/2714)) ([8542a63](https://github.com/defilantech/LLMKube/commit/8542a63a28ed08701bf9fab7201de31917842473))
+
+
+### Bug Fixes
+
+* **router:** route multipart/form-data requests on their model field ([#2704](https://github.com/defilantech/LLMKube/issues/2704)) ([6ccc25c](https://github.com/defilantech/LLMKube/commit/6ccc25c521c62e14fdc13d8267fd960c60b50b2c))
+
+
+### Documentation
+
+* **foreman:** say Meitheal has shipped and name the last Foreman release ([#2645](https://github.com/defilantech/LLMKube/issues/2645)) ([d5081b2](https://github.com/defilantech/LLMKube/commit/d5081b2a924f3970c4042a9fb069ac96f2c21639))
+
 ## [0.11.3](https://github.com/defilantech/LLMKube/compare/v0.11.2...v0.11.3) (2026-12-15)
 
 
