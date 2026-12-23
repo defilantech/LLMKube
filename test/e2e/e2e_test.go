@@ -2404,9 +2404,17 @@ spec:
 			// The scheduler enforces ReadWriteOncePod for any volume (its
 			// VolumeRestrictions plugin reads the claim's access mode), so the
 			// default kind class reproduces the exclusion and the drain, though
-			// it has no attach step. The Longhorn job runs this spec on a CSI
-			// driver, which adds the detach and the reattach. The spec checks
-			// that the claim is enforced before it relies on that.
+			// it has no attach step. The spec checks that the claim is enforced
+			// before it relies on that.
+			//
+			// It does not run in the Longhorn job: no other spec there mounts
+			// a Longhorn claim in a pod, and the first one this spec made, a
+			// lone seed pod with no contender, never attached (the CSI
+			// ControllerPublish timed out with DeadlineExceeded, PR #2707).
+			// That is the single-node kind setup failing to attach, not the
+			// ReadWriteOncePod exclusion, which the scheduler applies before
+			// any attach. A CSI detach and reattach needs a job whose driver
+			// attaches volumes.
 			const (
 				rwopNs        = "e2e-cache-rwop"
 				claim         = "rwop-model-cache"
@@ -2472,6 +2480,9 @@ spec:
 			var createdPriorityClass bool
 
 			BeforeEach(func() {
+				if os.Getenv("LLMKUBE_E2E_LONGHORN") == "true" {
+					Skip("Longhorn on single-node kind does not attach a fresh claim; see the comment above")
+				}
 				// The serving pod names the PriorityClass the Helm chart ships;
 				// the kustomize deploy installs it under its name prefix, and a
 				// ReplicaSet cannot create a pod that names a missing class.
