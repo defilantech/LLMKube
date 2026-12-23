@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -710,6 +711,24 @@ func TestResolveDownloadLimits(t *testing.T) {
 		"--download-free-space-headroom": {MaxDownloadSize: "0", DownloadFreeSpaceHeadroom: "lots"},
 	} {
 		if _, _, err := resolveDownloadLimits(cfg, mem); err == nil || !strings.Contains(err.Error(), flagName) {
+			t.Errorf("error for a bad %s = %v, want it to name the flag", flagName, err)
+		}
+	}
+}
+
+// TestValidateModelStoreCleanup: a mistyped --model-store-cleanup or a
+// negative grace period is refused, naming the flag.
+func TestValidateModelStoreCleanup(t *testing.T) {
+	for _, mode := range []string{"off", "dry-run", "delete"} {
+		if err := validateModelStoreCleanup(&AgentConfig{ModelStoreCleanup: mode}); err != nil {
+			t.Errorf("mode %q: %v", mode, err)
+		}
+	}
+	for flagName, cfg := range map[string]*AgentConfig{
+		"--model-store-cleanup ":      {ModelStoreCleanup: "on"},
+		"--model-store-cleanup-grace": {ModelStoreCleanup: "delete", ModelStoreCleanupGrace: -time.Hour},
+	} {
+		if err := validateModelStoreCleanup(cfg); err == nil || !strings.Contains(err.Error(), flagName) {
 			t.Errorf("error for a bad %s = %v, want it to name the flag", flagName, err)
 		}
 	}

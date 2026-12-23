@@ -258,6 +258,9 @@ type MetalExecutor struct {
 	// space; nil means filesystemFreeBytes. Tests set it.
 	freeSpaceHeadroom int64
 	freeBytes         func(path string) (uint64, error)
+	// downloadRecords notes which Model each download is for, so the model
+	// store cleanup can tell when none is left (#2409). Nil records nothing.
+	downloadRecords *downloadRecords
 
 	// helpProbe returns llama-server's --help output, run with env; a seam so
 	// tests can fake the binary. loadMode caches the result of probing it
@@ -362,7 +365,7 @@ func (e *MetalExecutor) SetPort(port int) {
 }
 
 func (e *MetalExecutor) StartProcess(ctx context.Context, config ExecutorConfig) (*ManagedProcess, error) {
-	modelPath, err := e.ensureModel(ctx, config.ModelSource, config.ModelName, config.SourceSecret, config.SHA256)
+	modelPath, err := e.ensureRecordedModel(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to ensure model: %w", err)
 	}
@@ -448,6 +451,23 @@ func (e *MetalExecutor) StopProcess(pid int) error {
 // stdout/stderr, named like the mlx-server and vllm-swift logs beside it.
 func (e *MetalExecutor) processLogPath(namespace, name string) string {
 	return filepath.Join(e.modelStorePath, fmt.Sprintf("llama-server-%s-%s.log", namespace, name))
+}
+
+// ensureRecordedModel is ensureModel plus the download records the model store
+// cleanup works from. The claim comes first, so a cleanup pass that already
+// found the Model unreferenced does not delete the file under this start.
+func (e *MetalExecutor) ensureRecordedModel(ctx context.Context, config ExecutorConfig) (string, error) {
+	record := e.downloadRecords != nil && !isLocalModelSource(config.ModelSource)
+	slot := modelCacheSlot(e.modelStorePath, config.ModelName, config.ModelSource)
+	var before os.FileInfo
+	if record {
+		before, record = e.downloadRecords.claim(slot, config.Namespace, config.ModelName)
+	}
+	path, err := e.ensureModel(ctx, config.ModelSource, config.ModelName, config.SourceSecret, config.SHA256)
+	if err == nil && record {
+		e.downloadRecords.published(slot, config.Namespace, config.ModelName, before)
+	}
+	return path, err
 }
 
 func (e *MetalExecutor) ensureModel(
