@@ -88,6 +88,11 @@ const (
 	// router previously went Ready against a missing Gateway; nothing it
 	// generates would serve traffic.
 	modelRouterAgentGatewayReasonGatewayNotFound = "GatewayNotFound"
+	// modelRouterAgentGatewayReasonNamespaceNotWatched marks an agentGatewayRef
+	// whose namespace is outside the operator's --watch-namespaces list. The
+	// Gateway may well exist: the operator holds no Role there to read it, so
+	// GatewayNotFound would send the user looking for the wrong problem (#2673).
+	modelRouterAgentGatewayReasonNamespaceNotWatched = "GatewayNamespaceNotWatched"
 	// modelRouterAgentGatewayReasonNotAllowed marks a Gateway whose listeners
 	// do not admit the ModelRouter's namespace via allowedRoutes. This is the
 	// Gateway API consent mechanism: writing a Gateway-wide PreRouting policy
@@ -173,7 +178,9 @@ type ModelRouterAgentGatewayReconciler struct {
 	// WatchNamespaces is the operator's --watch-namespaces list (#1600). The
 	// AgentgatewayPolicy sweep reads unstructured objects, which bypass the
 	// manager cache, so under per-namespace Roles it must list each watched
-	// namespace in turn instead of the whole cluster. Empty means cluster-wide.
+	// namespace in turn instead of the whole cluster. A router whose Gateway is
+	// in a namespace outside the list is refused (#2673). Empty means
+	// cluster-wide. Must be sorted, as watchscope.Parse returns it.
 	WatchNamespaces []string
 
 	// detector is the shared CRD-presence gate, lazily initialized on first
@@ -348,6 +355,28 @@ func (r *ModelRouterAgentGatewayReconciler) Reconcile(ctx context.Context, req c
 		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonCRDsMissing,
 			"Gateway API Inference Extension and agentgateway CRDs are not installed; agentgateway exposure is disabled; missing: "+
 				strings.Join(names, ", "))
+	}
+
+	// Under per-namespace Roles the Gateway read below is forbidden outside the
+	// watch list, and that error would return before any status write, leaving
+	// the router with no condition or a stale Ready one. Checked against the
+	// list rather than on the Forbidden error because the list also bounds the
+	// policy sweep: where the grants are wider than the list, a policy written
+	// outside it would never be cleaned up.
+	if gatewayNS := agentGatewayPolicyNamespace(mr); !watchscope.Watched(r.WatchNamespaces, gatewayNS) {
+		if err := r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonNamespaceNotWatched,
+			fmt.Sprintf("agentGatewayRef targets Gateway %s/%s, but this operator does not watch namespace %q; "+
+				"add %q to the chart's controllerManager.watchNamespaces (the controller's --watch-namespaces flag), "+
+				"or reference a Gateway in a watched namespace; agentgateway exposure is disabled",
+				gatewayNS, mr.Spec.AgentGatewayRef.Name, gatewayNS, gatewayNS)); err != nil {
+			return ctrl.Result{}, err
+		}
+		// Withdraw the policy a previous, watched Gateway still carries. The
+		// finalizer stays, unlike in withdrawAgentGatewayPolicy: when the
+		// namespace was dropped from the list, a policy can remain where this
+		// sweep cannot look. No requeue: changing the list restarts the
+		// operator, and changing the ref is an event.
+		return ctrl.Result{}, r.cleanupExtractionPolicies(ctx, mr, "")
 	}
 
 	// The consent check and the conflict check both need the referenced

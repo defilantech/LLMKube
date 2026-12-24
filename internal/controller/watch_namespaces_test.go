@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -33,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -294,6 +298,141 @@ func TestAgentGatewayPolicyCleanupUnderNamespacedRoles(t *testing.T) {
 	}
 	if err := admin.Get(ctx, client.ObjectKeyFromObject(policy), policy.DeepCopy()); !apierrors.IsNotFound(err) {
 		t.Errorf("the stale AgentgatewayPolicy is still there after the scoped sweep: %v", err)
+	}
+}
+
+// TestAgentGatewayNamespaceOutsideWatchList pins what a router reports when its
+// Gateway is in a namespace the operator does not watch (#2673). The Gateway
+// exists, but the operator has no Role there, so reading it is forbidden, and
+// that error used to return before any status write: the router showed no
+// condition, or kept a stale Ready one after its Gateway's namespace left the
+// list. The router now names the namespace and the setting to change.
+//
+// Falsification: drop the watchscope.Watched check from Reconcile. The scoped
+// reconcile then returns the same Forbidden error as the control case.
+func TestAgentGatewayNamespaceOutsideWatchList(t *testing.T) {
+	inferenceGroup := inferencev1alpha1.GroupVersion.Group
+	admin, restricted, watched, unwatched := namespacedOperatorWith(t,
+		[]string{baseCRDPath, inferenceExtensionTestCRDDir},
+		rbacv1.PolicyRule{APIGroups: []string{inferenceGroup}, Resources: []string{"modelrouters", "modelrouters/status", "inferenceservices"}, Verbs: []string{"*"}},
+		rbacv1.PolicyRule{APIGroups: []string{agentGatewayPolicyGroup}, Resources: []string{"agentgatewaypolicies"}, Verbs: []string{"*"}},
+		rbacv1.PolicyRule{APIGroups: []string{gatewayBackendRefGroupAPI}, Resources: []string{"gateways"}, Verbs: []string{"get"}},
+	)
+	ctx := context.Background()
+	makeBackendISvcInNamespace(t, admin, watched, "scoped-gw-cuda")
+	makeGateway(t, admin, unwatched, "ai-gateway", nil, []interface{}{gatewayListenerAllowingAll()})
+	mr := crossNamespaceRouterFixture(watched, "scoped-gw-router", unwatched, "scoped-gw-cuda")
+	if err := admin.Create(ctx, mr); err != nil {
+		t.Fatalf("create modelrouter: %v", err)
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(mr)}
+	getRouter := func() *inferencev1alpha1.ModelRouter {
+		t.Helper()
+		got := &inferencev1alpha1.ModelRouter{}
+		if err := admin.Get(ctx, req.NamespacedName, got); err != nil {
+			t.Fatalf("get modelrouter: %v", err)
+		}
+		return got
+	}
+	assertNotWatched := func(got *inferencev1alpha1.ModelRouter) {
+		t.Helper()
+		cond := apimeta.FindStatusCondition(got.Status.Conditions, ModelRouterAgentGatewayConditionReady)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != modelRouterAgentGatewayReasonNamespaceNotWatched {
+			t.Fatalf("expected AgentGatewayReady=False/%s, got %+v", modelRouterAgentGatewayReasonNamespaceNotWatched, cond)
+		}
+		for _, want := range []string{unwatched + "/ai-gateway", "controllerManager.watchNamespaces", "--watch-namespaces"} {
+			if !strings.Contains(cond.Message, want) {
+				t.Errorf("condition message %q does not mention %q", cond.Message, want)
+			}
+		}
+	}
+
+	noList := newModelRouterAgentGatewayReconciler(t, restricted)
+	if _, err := noList.Reconcile(ctx, req); !apierrors.IsForbidden(err) {
+		t.Fatalf("reconcile without the watch list returned %v, want Forbidden; the fixture is not restricting anything", err)
+	}
+
+	scoped := newModelRouterAgentGatewayReconciler(t, restricted)
+	scoped.WatchNamespaces = []string{watched}
+	if _, err := scoped.Reconcile(ctx, req); err != nil {
+		t.Fatalf("scoped reconcile: %v", err)
+	}
+	refused := getRouter()
+	assertNotWatched(refused)
+	if controllerutil.ContainsFinalizer(refused, modelRouterAgentGatewayFinalizer) {
+		t.Errorf("finalizer present on a refused router; nothing was generated")
+	}
+	_, policyName := agentGatewayPolicyIdentity(mr)
+	assertNotExistsInNamespace(t, admin, inferencePoolGVK(), watched, "scoped-gw-cuda")
+	assertNotExistsInNamespace(t, admin, gatewayHTTPRouteGVK(), watched, mr.Name)
+	assertNotExistsInNamespace(t, admin, agentGatewayPolicyGVK(), unwatched, policyName)
+
+	// Adding the namespace, as the message says, makes the router Ready. The
+	// chart would grant a Role there too; the admin identity stands in for it.
+	adminCfg := rest.CopyConfig(restricted)
+	adminCfg.Impersonate = rest.ImpersonationConfig{}
+	both := newModelRouterAgentGatewayReconciler(t, adminCfg)
+	both.WatchNamespaces = []string{watched, unwatched}
+	slices.Sort(both.WatchNamespaces)
+	reconcileAgentGatewayRouter(t, both, mr)
+	if !apimeta.IsStatusConditionTrue(getRouter().Status.Conditions, ModelRouterAgentGatewayConditionReady) {
+		t.Fatalf("router is not Ready with its Gateway's namespace on the list: %+v", getRouter().Status.Conditions)
+	}
+	getPolicyInNamespace(t, admin, unwatched, policyName)
+
+	// Taking it off the list again must not leave the stale Ready condition.
+	// The policy is now out of reach, so the finalizer guarding it stays.
+	if _, err := scoped.Reconcile(ctx, req); err != nil {
+		t.Fatalf("scoped reconcile after the namespace left the list: %v", err)
+	}
+	dropped := getRouter()
+	assertNotWatched(dropped)
+	if !controllerutil.ContainsFinalizer(dropped, modelRouterAgentGatewayFinalizer) {
+		t.Errorf("finalizer dropped while the policy in %s still exists", unwatched)
+	}
+}
+
+// TestAgentGatewayMoveOutsideWatchListWithdrawsPolicy covers a Ready router
+// repointed from a watched Gateway namespace to an unwatched one: the refusal
+// must take the Gateway-wide extraction policy off the Gateway it left.
+//
+// Falsification: return without cleanupExtractionPolicies from the
+// GatewayNamespaceNotWatched refusal. The policy on the old Gateway survives.
+func TestAgentGatewayMoveOutsideWatchListWithdrawsPolicy(t *testing.T) {
+	c, cfg, stop := startAgentGatewayTestEnv(t, true)
+	defer stop()
+	ctx := context.Background()
+	ns, oldNS, unwatched := newTestNamespace(t, c), newTestNamespace(t, c), newTestNamespace(t, c)
+	makeBackendISvcInNamespace(t, c, ns, "moved-gw-cuda")
+	makeGateway(t, c, oldNS, "ai-gateway", nil, []interface{}{gatewayListenerAllowingAll()})
+	mr := crossNamespaceRouterFixture(ns, "moved-gw-router", oldNS, "moved-gw-cuda")
+	if err := c.Create(ctx, mr); err != nil {
+		t.Fatalf("create modelrouter: %v", err)
+	}
+	r := newModelRouterAgentGatewayReconciler(t, cfg)
+	r.WatchNamespaces = []string{ns, oldNS}
+	slices.Sort(r.WatchNamespaces)
+	reconcileAgentGatewayRouter(t, r, mr)
+	_, policyName := agentGatewayPolicyIdentity(mr)
+	getPolicyInNamespace(t, c, oldNS, policyName)
+
+	moved := &inferencev1alpha1.ModelRouter{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(mr), moved); err != nil {
+		t.Fatalf("get modelrouter: %v", err)
+	}
+	moved.Spec.AgentGatewayRef.Namespace = unwatched
+	if err := c.Update(ctx, moved); err != nil {
+		t.Fatalf("repoint modelrouter: %v", err)
+	}
+	reconcileAgentGatewayRouter(t, r, mr)
+
+	assertNoPolicyInNamespace(t, c, oldNS, policyName)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(mr), moved); err != nil {
+		t.Fatalf("get modelrouter: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(moved.Status.Conditions, ModelRouterAgentGatewayConditionReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != modelRouterAgentGatewayReasonNamespaceNotWatched {
+		t.Errorf("expected AgentGatewayReady=False/%s, got %+v", modelRouterAgentGatewayReasonNamespaceNotWatched, cond)
 	}
 }
 
