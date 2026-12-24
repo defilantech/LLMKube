@@ -990,7 +990,8 @@ func main() {
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorder("modelrouter-agentgateway"),
 		// Lists AgentgatewayPolicies outside the cache, so it needs the same
-		// namespaces under per-namespace Roles (#1600).
+		// namespaces under per-namespace Roles (#1600). It also refuses a
+		// router whose Gateway is outside them (#2673).
 		WatchNamespaces: watchNamespaceList,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ModelRouterAgentGateway")
