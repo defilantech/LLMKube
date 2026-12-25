@@ -79,9 +79,10 @@ helm install llmkube charts/llmkube \
 helm uninstall llmkube --namespace llmkube-system
 ```
 
-**Note:** By default, CRDs are kept after uninstallation to prevent data loss (`crds.keep`). The chart installs eight. Deleting a CRD deletes every object of that kind in the cluster. To remove them:
+**Note:** By default, CRDs are kept after uninstallation to prevent data loss (`crds.keep`). The chart installs eight. Deleting a CRD deletes every object of that kind in the cluster. To find and remove them:
 
 ```bash
+kubectl get crds | grep llmkube
 kubectl delete crd \
   models.inference.llmkube.dev \
   inferenceservices.inference.llmkube.dev \
@@ -98,6 +99,8 @@ kubectl delete crd \
 ```bash
 kubectl get pvc -A -l app.kubernetes.io/component=model-cache,app.kubernetes.io/managed-by=llmkube-controller
 kubectl delete pvc -A -l app.kubernetes.io/component=model-cache,app.kubernetes.io/managed-by=llmkube-controller
+# Or remove a single namespace's leftover cache PVC:
+kubectl delete pvc -n <namespace> llmkube-model-cache
 ```
 
 ## Configuration

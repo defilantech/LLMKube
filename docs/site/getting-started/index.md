@@ -134,9 +134,11 @@ kubectl wait --for=condition=available --timeout=10m "inferenceservice/$MODEL"
 
 The pod's `model-downloader` init container downloads the model into the
 namespace's model cache, then the server loads it and serves an
-OpenAI-compatible HTTP endpoint behind a Service of the same name. The Model
-reports `Ready` once its source checks out, before the download, so wait on the
-InferenceService, not the Model.
+OpenAI-compatible HTTP endpoint behind a Service of the same name. On the first
+deployment in a namespace, the operator also creates a `llmkube-model-cache` PVC
+(default size `100Gi`, from `modelCache.size`). The Model reports `Ready` once
+its source checks out, before the download, so wait on the InferenceService, not
+the Model.
 
 ## 4. Test the API
 
