@@ -789,6 +789,8 @@ slow?" needs upstream metrics, not the proxy log.
 - `fail_closed_runtime`: every backend of a fail-closed rule failed (`503`).
 - `pool_activation_timeout` or `pool_incumbent_busy`: a ModelPool member
   was not resident in time (`503` with `Retry-After`).
+- `pool_pinned`: the ModelPool's `spec.activeMember` forces another member
+  into the slot (`503` with `Retry-After`).
 - `budget_exceeded`: a token budget was exhausted (`429`).
 - `path_local_only`: a request on a `/v1` path the router does not name
   had no local-tier backend to go to (`404`).

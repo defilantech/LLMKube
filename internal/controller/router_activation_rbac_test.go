@@ -95,6 +95,11 @@ func TestReconcileRouterActivationRBACProvisions(t *testing.T) {
 		t.Errorf("Role endpointslices verbs = %v, want exactly [list] for a pooled router", got)
 	}
 
+	// The proxy reads its pool's spec.activeMember (#2533).
+	if got := modelPoolVerbs(role); !reflect.DeepEqual(got, []string{"get"}) {
+		t.Errorf("Role modelpools verbs = %v, want exactly [get] for a pooled router", got)
+	}
+
 	binding := &rbacv1.RoleBinding{}
 	if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: mr.Namespace}, binding); err != nil {
 		t.Fatalf("RoleBinding not created: %v", err)
@@ -122,6 +127,18 @@ func endpointSliceVerbs(role *rbacv1.Role) []string {
 	for _, rule := range role.Rules {
 		if reflect.DeepEqual(rule.APIGroups, []string{"discovery.k8s.io"}) &&
 			reflect.DeepEqual(rule.Resources, []string{"endpointslices"}) {
+			return rule.Verbs
+		}
+	}
+	return nil
+}
+
+// modelPoolVerbs returns the verbs of the Role's one modelpools rule, or nil
+// when it has none.
+func modelPoolVerbs(role *rbacv1.Role) []string {
+	for _, rule := range role.Rules {
+		if reflect.DeepEqual(rule.APIGroups, []string{"inference.llmkube.dev"}) &&
+			reflect.DeepEqual(rule.Resources, []string{"modelpools"}) {
 			return rule.Verbs
 		}
 	}
@@ -194,7 +211,7 @@ func TestReconcileRouterActivationRBACEndpointWatch(t *testing.T) {
 			}
 			wantRules := 1
 			if tc.wantWrite {
-				wantRules = 3
+				wantRules = 4
 			}
 			if len(role.Rules) != wantRules {
 				t.Errorf("Role has %d rules, want exactly %d: %+v", len(role.Rules), wantRules, role.Rules)
@@ -228,8 +245,8 @@ func TestReconcileRouterActivationRBACAddsEndpointRuleOnTransition(t *testing.T)
 	if err := c.Get(ctx, key, role); err != nil {
 		t.Fatalf("Role: %v", err)
 	}
-	if len(role.Rules) != 3 || !reflect.DeepEqual(endpointSliceVerbs(role), []string{"list"}) || !roleGrantsISVCWrite(role) {
-		t.Fatalf("pools-only Role rules = %+v, want the two InferenceService rules plus list on endpointslices", role.Rules)
+	if len(role.Rules) != 4 || !reflect.DeepEqual(endpointSliceVerbs(role), []string{"list"}) || !roleGrantsISVCWrite(role) {
+		t.Fatalf("pools-only Role rules = %+v, want the two InferenceService rules, get on modelpools, plus list on endpointslices", role.Rules)
 	}
 
 	mr.Spec.Backends = []inferencev1alpha1.RouterBackend{{
@@ -246,8 +263,8 @@ func TestReconcileRouterActivationRBACAddsEndpointRuleOnTransition(t *testing.T)
 	if err := c.Get(ctx, key, role); err != nil {
 		t.Fatalf("Role: %v", err)
 	}
-	if len(role.Rules) != 3 || !reflect.DeepEqual(endpointSliceVerbs(role), []string{"get", "list", "watch"}) || !roleGrantsISVCWrite(role) {
-		t.Errorf("transitioned Role rules = %+v, want the two InferenceService rules plus get/list/watch on endpointslices", role.Rules)
+	if len(role.Rules) != 4 || !reflect.DeepEqual(endpointSliceVerbs(role), []string{"get", "list", "watch"}) || !roleGrantsISVCWrite(role) {
+		t.Errorf("transitioned Role rules = %+v, want the two InferenceService rules, get on modelpools, plus get/list/watch on endpointslices", role.Rules)
 	}
 	roles := &rbacv1.RoleList{}
 	if err := c.List(ctx, roles); err != nil || len(roles.Items) != 1 {
