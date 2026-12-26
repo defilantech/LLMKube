@@ -620,6 +620,18 @@ func (p *Proxy) writeDispatchError(
 		p.observeRequest(features, decision, last, "pool_incumbent_busy", elapsed)
 		return
 	}
+	// spec.activeMember forces another member into the slot. The request is
+	// served once an operator releases the force, so it is retryable, but it is
+	// kept apart from a slow swap: waiting longer would not have helped.
+	if errors.Is(err, ErrPoolPinned) {
+		w.Header().Set("Retry-After", modelPoolRetryAfterSeconds)
+		writeErrorFor(anthropic, w, http.StatusServiceUnavailable,
+			"model pool slot is forced to another member; the requested model is unavailable until the force is released")
+		p.audit(*features, *decision, nil, http.StatusServiceUnavailable,
+			"pool_pinned", elapsed, budgetAudit{})
+		p.observeRequest(features, decision, last, "pool_pinned", elapsed)
+		return
+	}
 	// The request's path is one the router forwards only to local-tier
 	// backends, and its route has none: the path is not available through
 	// this route, which is what a 404 says. It comes before the fail-closed

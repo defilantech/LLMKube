@@ -38,8 +38,8 @@ func routerNeedsEndpointWatch(backends []inferencev1alpha1.RouterBackend) bool {
 // reconcileRouterActivationRBAC provisions the least-privilege RBAC the
 // router-proxy needs: a ServiceAccount, a namespaced Role, and a RoleBinding.
 // The Role carries what the proxy uses, ModelPool activation (get/list/watch/
-// update/patch on InferenceServices, get on their status, list on
-// EndpointSlices) and endpoint tracking (get/list/watch on EndpointSlices).
+// update/patch on InferenceServices, get on their status, get on ModelPools,
+// list on EndpointSlices) and endpoint tracking (get/list/watch on EndpointSlices).
 // All three objects are owner-referenced to the ModelRouter so they are
 // garbage-collected with it.
 //
@@ -82,6 +82,12 @@ func (r *ModelRouterReconciler) reconcileRouterActivationRBAC(
 			rbacv1.PolicyRule{
 				APIGroups: []string{"inference.llmkube.dev"},
 				Resources: []string{"inferenceservices/status"},
+				Verbs:     []string{"get"},
+			},
+			// The proxy reads its pools' spec.activeMember (#2533).
+			rbacv1.PolicyRule{
+				APIGroups: []string{"inference.llmkube.dev"},
+				Resources: []string{"modelpools"},
 				Verbs:     []string{"get"},
 			})
 	}

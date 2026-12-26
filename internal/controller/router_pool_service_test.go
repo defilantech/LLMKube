@@ -57,6 +57,19 @@ func TestCompiledPoolNamesEachMemberService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileRouterConfig: %v", err)
 	}
+	// Forcing a member must not replace the proxy Pod, which a changed config
+	// hash does: the proxy reads spec.activeMember itself (#2533).
+	pool.Spec.ActiveMember = "judge"
+	if err := c.Update(context.Background(), pool); err != nil {
+		t.Fatal(err)
+	}
+	forced, err := (&ModelRouterReconciler{Client: c}).compileRouterConfig(context.Background(), routerWithLocal("coder", "coder.v2"))
+	if err != nil {
+		t.Fatalf("compileRouterConfig with a forced member: %v", err)
+	}
+	if forced.Hash != compiled.Hash {
+		t.Error("config hash changed with spec.activeMember: forcing a member would re-roll the proxy")
+	}
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, compiled.JSON, 0o600); err != nil {
 		t.Fatal(err)
