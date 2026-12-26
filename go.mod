@@ -3,7 +3,7 @@ module github.com/defilantech/llmkube
 go 1.27.5
 
 require (
-	github.com/defilantech/socair-verify v0.1.0
+	github.com/defilantech/socair-verify v0.2.0
 	github.com/go-logr/logr v1.4.4
 	github.com/google/cel-go v0.29.2
 	github.com/google/go-containerregistry v0.22.1
