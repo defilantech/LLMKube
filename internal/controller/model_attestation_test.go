@@ -607,6 +607,94 @@ func TestAdmitDirectoryAttestation_RealFixtureMatchesSubjectDigest(t *testing.T)
 	}
 }
 
+func TestAdmitDirectoryAttestation_ReviewedLeadUnderConditions(t *testing.T) {
+	t.Parallel()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	ring, err := verify.ParseKeyring(pubPEM)
+	if err != nil {
+		t.Fatalf("ParseKeyring: %v", err)
+	}
+	var keyID string
+	for id := range ring {
+		keyID = id
+	}
+
+	const fileSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	files := []attestedDirFile{{Path: "model.safetensors", SHA256: fileSHA, SizeBytes: 128}}
+	dirDigest := socairModelDirDigest(files)
+	dummyReview := base64.StdEncoding.EncodeToString([]byte(`{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[]}`))
+
+	stmt := map[string]any{
+		"_type":         "https://in-toto.io/Statement/v1",
+		"subject":       []map[string]any{{"name": "demo-model", "digest": map[string]string{"sha256": dirDigest}}},
+		"predicateType": "https://socair.ai/attestation/v1",
+		"predicate": map[string]any{
+			"schema_version": "socair.report/v1",
+			"header":         map[string]any{"document_id": "SOCAIR-20261226-TEST", "issued_utc": "2026-12-26T00:00:00Z"},
+			"artifact": map[string]any{
+				"file_name": "demo-model",
+				"sha256":    dirDigest,
+				"format":    "modeldir",
+				"files":     files,
+			},
+			"checks": []map[string]any{
+				{"name": "Format and structure", "status": "PASS"},
+				{"name": "File inventory and payloads", "status": "LEAD"},
+			},
+			"promotion_authorization": map[string]any{
+				"state":          verify.StateAuthorizedWithConditions,
+				"authorized":     true,
+				"reviewed_by":    "Alice Reviewer",
+				"reviewed_leads": []string{"File inventory and payloads"},
+				"review_expires": "2027-03-25T00:00:00Z",
+				"lead_review":    dummyReview,
+			},
+			"verification": map[string]any{
+				"signer_key_id": keyID,
+			},
+		},
+	}
+	payload, err := json.Marshal(stmt)
+	if err != nil {
+		t.Fatalf("marshal statement: %v", err)
+	}
+	const payloadType = "application/vnd.in-toto+json"
+	pae := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
+	sig := ed25519.Sign(priv, append([]byte(pae), payload...))
+	env, err := json.Marshal(map[string]any{
+		"payloadType": payloadType,
+		"payload":     base64.StdEncoding.EncodeToString(payload),
+		"signatures":  []map[string]any{{"keyid": keyID, "sig": base64.StdEncoding.EncodeToString(sig)}},
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	pinned := map[string]inferencev1alpha1.SHA256Digest{"model.safetensors": fileSHA}
+
+	// Strict policy (AllowConditions=false) must refuse the conditional attestation.
+	if _, err := admitDirectoryAttestation(verify.Policy{Keys: ring}, env, []string{"model.safetensors"}, pinned); err == nil {
+		t.Fatal("strict policy admitted reviewed LEAD attestation, want refusal")
+	}
+
+	// Policy with AllowConditions=true must admit the reviewed LEAD attestation.
+	att, err := admitDirectoryAttestation(verify.Policy{Keys: ring, AllowConditions: true}, env, []string{"model.safetensors"}, pinned)
+	if err != nil {
+		t.Fatalf("AllowConditions policy rejected reviewed LEAD attestation: %v", err)
+	}
+	if att.State != verify.StateAuthorizedWithConditions || att.ReviewedBy != "Alice Reviewer" {
+		t.Fatalf("unexpected admitted attestation: %+v", att)
+	}
+}
+
 var _ = Describe("ParseAttestationMode", func() {
 	DescribeTable("parses the flag",
 		func(in string, want AttestationMode, ok bool) {
