@@ -65,7 +65,8 @@ type MatchResult struct {
 
 	// PoolActivation is the matched rule's Route.PoolActivation, or empty
 	// (Wait) when no rule matched. It tells the dispatch loop whether a
-	// pooled backend with a busy incumbent is held or skipped.
+	// pooled backend is held, skipped when its incumbent is busy, or served
+	// only when a listed member is resident.
 	PoolActivation string
 }
 

@@ -419,9 +419,12 @@ type RuleRoute struct {
 	// the one that served it (see Proxy.mirror).
 	Strategy string `json:"strategy,omitempty"`
 
-	// PoolActivation is "Wait" (default) or "IfIdle". Under IfIdle a pooled
-	// backend whose incumbent is busy is skipped rather than held, so the
-	// dispatch loop falls through to the next backend in Backends. Compiled
+	// PoolActivation is "Wait" (default), "IfIdle", or "AnyLoaded". Under
+	// IfIdle a pooled backend whose incumbent is busy is skipped rather than
+	// held, so the dispatch loop falls through to the next backend in
+	// Backends. Under AnyLoaded a pooled backend whose member is not
+	// resident is skipped while another listed member is resident, and a
+	// load runs only when none of the rule's backends is resident. Compiled
 	// from ModelRouter.spec.rules[].route.poolActivation.
 	PoolActivation string `json:"poolActivation,omitempty"`
 }
@@ -429,8 +432,9 @@ type RuleRoute struct {
 // Pool activation modes for RuleRoute.PoolActivation. See the CRD field
 // documentation for the semantics of each.
 const (
-	PoolActivationWait   = "Wait"
-	PoolActivationIfIdle = "IfIdle"
+	PoolActivationWait      = "Wait"
+	PoolActivationIfIdle    = "IfIdle"
+	PoolActivationAnyLoaded = "AnyLoaded"
 )
 
 // Budget scope kinds. These mirror the ModelRouterBudgetSpec.Scope enum and
@@ -593,10 +597,10 @@ func (c *Config) Validate() error {
 			}
 		}
 		switch r.Route.PoolActivation {
-		case "", PoolActivationWait, PoolActivationIfIdle:
+		case "", PoolActivationWait, PoolActivationIfIdle, PoolActivationAnyLoaded:
 		default:
-			return fmt.Errorf("rules[%d] %s: route.poolActivation %q must be %q or %q",
-				i, r.Name, r.Route.PoolActivation, PoolActivationWait, PoolActivationIfIdle)
+			return fmt.Errorf("rules[%d] %s: route.poolActivation %q must be %q, %q or %q",
+				i, r.Name, r.Route.PoolActivation, PoolActivationWait, PoolActivationIfIdle, PoolActivationAnyLoaded)
 		}
 		if err := c.validateRuleStrategy(i, &c.Rules[i]); err != nil {
 			return err

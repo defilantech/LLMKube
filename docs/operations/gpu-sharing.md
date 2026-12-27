@@ -742,6 +742,44 @@ outruns `swapBudget`, so a client that retries after the incumbent drains is
 served. It is deliberately not a `502`: nothing is broken upstream, the slot is
 just occupied.
 
+### Serving any loaded member: `poolActivation: AnyLoaded`
+
+`IfIdle` still swaps to the preferred member when the incumbent is idle.
+When any listed member that is already loaded is acceptable, use
+`poolActivation: AnyLoaded` instead. The proxy serves the first resident
+member among `route.backends`, even if that member is idle, and skips every
+listed pooled backend whose member is not resident without starting a swap or
+holding the request.
+
+```yaml
+rules:
+  - name: misc
+    match:
+      models: ["misc"]
+    route:
+      backends: ["model-a", "model-b", "model-c"]
+      poolActivation: AnyLoaded
+```
+
+With `model-c` resident, this rule serves `model-c` and, as long as that
+member serves, never activates `model-a` or `model-b`, whether `model-c` is
+idle or busy. Skipping a
+non-resident pooled backend does not refresh its health, quarantine it, count
+it in `llmkube_modelpool_busy_skips_total`, or scale it down. Non-pooled
+backends in the rule keep their normal attempt order, so a healthy non-pooled
+backend can serve as a fallback without loading a skipped pooled backend.
+
+Only when none of the rule's backends is resident does the proxy load one.
+It then attempts the skipped backends in order under the normal `Wait` rules:
+the pool's idle gate, `swapDelay`, `swapBudget`, `spec.activeMember`, groups
+and `residentSets` apply as before. A failed attempt falls through to the next
+skipped backend, and a backend that fails after serving a response or refusing
+a connection falls back the same way. While the request waits for a load, if
+another request makes a skipped member of the same ModelPool resident, this
+request is served by that resident member instead of swapping away from it.
+Candidates from different ModelPools remain independent: a resident in one
+pool does not cancel a load in another, and both can stay resident.
+
 ### Precise drain for a custom-image member: the metric idle probe
 
 The `llamacpp`, `vllm` and `sglang` runtimes know how to ask their server whether

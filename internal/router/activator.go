@@ -48,6 +48,14 @@ var ErrIncumbentBusy = errors.New("model pool incumbent busy; swap not started")
 // held and no swap is started; the caller falls through to its next backend.
 var ErrPoolPinned = errors.New("model pool slot is forced to another member")
 
+// ErrNoResidentMember is returned by Activator.AcquireWithMode under
+// PoolActivationAnyLoaded when the target member is not currently resident.
+// No swap is started and nothing is held; the proxy skips the backend so it
+// can serve another listed member that is resident, and only loads a member
+// when none of the rule's backends is resident. It is internal to the proxy
+// dispatch loop and never maps directly to a client error.
+var ErrNoResidentMember = errors.New("model pool member not resident; no swap started")
+
 // errSwapPinnedAway is the cancel cause of a swap whose target lost the slot to
 // spec.activeMember while it was loading.
 var errSwapPinnedAway = errors.New("model pool swap target lost the slot to spec.activeMember")
@@ -310,6 +318,27 @@ func (pr *poolRuntime) isResident(unit string) bool {
 	return unit != "" && (pr.resident == unit || pr.coResident[unit])
 }
 
+// availableResident reports whether unit is resident and not being torn down
+// by a swap in flight. A resident the swap keeps (#2669) keeps serving.
+func (pr *poolRuntime) availableResident(unit string) bool {
+	return pr.isResident(unit) && (!pr.swapping || slices.Contains(pr.swapKeep, unit))
+}
+
+// allowedCandidates filters candidates to those spec.activeMember allows in
+// the slot, preserving their order. An empty pool force allows every candidate.
+func (pr *poolRuntime) allowedCandidates(candidates []string) []string {
+	if pr.activeMember == "" {
+		return candidates
+	}
+	allowed := make([]string, 0, len(candidates))
+	for _, member := range candidates {
+		if !pr.pinnedAway(pr.unitOf(member)) {
+			allowed = append(allowed, member)
+		}
+	}
+	return allowed
+}
+
 // residentUnits returns every resident unit, the owner and those beside it, in
 // the pool's member order.
 func (pr *poolRuntime) residentUnits() []string {
@@ -443,6 +472,13 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 		// resync converge residency.
 		a.logger.Warn("model pool resident reconcile failed", "pool", pr.pool, "error", err)
 	}
+	if mode == PoolActivationAnyLoaded && !pr.availableResident(unit) {
+		// The member is not resident: skip it without registering a waiter,
+		// swapping, or scheduling a deactivate. This branch sits before the
+		// waiting registration and defer so the skip has no side effects.
+		a.mu.Unlock()
+		return nil, ErrNoResidentMember
+	}
 
 	if pr.unitWaiting(unit) == 0 {
 		pr.waitingSince[unit] = time.Now()
@@ -525,7 +561,7 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 		// once the resident is fully idle (the swap branch below). A resident
 		// that the swap in flight keeps (#2669) is not being torn down, so it
 		// keeps serving through the swap.
-		if pr.isResident(unit) && (!pr.swapping || slices.Contains(pr.swapKeep, unit)) {
+		if pr.availableResident(unit) {
 			pr.inflight[member]++
 			prommetrics.ModelPoolCoalescedTotal.WithLabelValues(a.router, pr.pool, member).Inc()
 			a.mu.Unlock()
@@ -586,6 +622,220 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 				return nil, ErrHoldBudgetExceeded
 			}
 			return nil, ctx.Err()
+		}
+	}
+}
+
+func dedupeCandidateMembers(members []string) []string {
+	candidates := make([]string, 0, len(members))
+	seen := make(map[string]bool, len(members))
+	for _, m := range members {
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		candidates = append(candidates, m)
+	}
+	return candidates
+}
+
+func stopAnyLoadedDelay(delayTimer **time.Timer, delayC *<-chan time.Time) {
+	if *delayTimer == nil {
+		return
+	}
+	if !(*delayTimer).Stop() {
+		select {
+		case <-(*delayTimer).C:
+		default:
+		}
+	}
+	*delayTimer = nil
+	*delayC = nil
+}
+
+func (a *Activator) releaseAnyLoadedSlot(pr *poolRuntime, member string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if pr.inflight[member] > 0 {
+		pr.inflight[member]--
+	}
+	if pr.unitInflight(pr.unitOf(member)) == 0 {
+		pr.notify()
+	}
+}
+
+func (a *Activator) finishAnyLoadedWait(pr *poolRuntime, target, targetUnit, chosen string) {
+	a.mu.Lock()
+	pr.waiting[target]--
+	if pr.unitWaiting(targetUnit) == 0 {
+		delete(pr.waitingSince, targetUnit)
+	}
+	a.observeWaiting(pr, target)
+	if chosen == "" && pr.unitWaiting(targetUnit) == 0 && !pr.isResident(targetUnit) {
+		a.mu.Unlock()
+		go a.deactivateIfUnwanted(pr, targetUnit)
+		return
+	}
+	a.mu.Unlock()
+}
+
+func (a *Activator) switchAnyLoadedTarget(
+	pr *poolRuntime,
+	target, targetUnit *string,
+	swapAllowedAt *time.Time,
+	next string,
+	delay time.Duration,
+	delayTimer **time.Timer,
+	delayC *<-chan time.Time,
+) {
+	nextUnit := pr.unitOf(next)
+	pr.waiting[*target]--
+	if pr.unitWaiting(*targetUnit) == 0 {
+		delete(pr.waitingSince, *targetUnit)
+	}
+	a.observeWaiting(pr, *target)
+	if pr.unitWaiting(nextUnit) == 0 {
+		pr.waitingSince[nextUnit] = time.Now()
+	}
+	pr.waiting[next]++
+	a.observeWaiting(pr, next)
+	*target = next
+	*targetUnit = nextUnit
+	*swapAllowedAt = pr.waitingSince[nextUnit].Add(delay)
+	stopAnyLoadedDelay(delayTimer, delayC)
+}
+
+func (a *Activator) takeAnyLoadedResident(pr *poolRuntime, allowed []string) (string, bool) {
+	for _, m := range allowed {
+		if pr.availableResident(pr.unitOf(m)) {
+			pr.inflight[m]++
+			prommetrics.ModelPoolCoalescedTotal.WithLabelValues(a.router, pr.pool, m).Inc()
+			return m, true
+		}
+	}
+	return "", false
+}
+
+func (a *Activator) maybeStartAnyLoadedSwap(
+	pr *poolRuntime,
+	p *BackendPool,
+	targetUnit string,
+	swapAllowedAt time.Time,
+	holdStart time.Time,
+	delayTimer **time.Timer,
+	delayC *<-chan time.Time,
+) {
+	if pr.swapping || pr.isResident(targetUnit) {
+		return
+	}
+	keep, unload := pr.swapPlan(targetUnit)
+	if !pr.unitsIdle(unload) {
+		return
+	}
+	if wait := time.Until(swapAllowedAt); len(unload) > 0 && wait > 0 {
+		if *delayTimer == nil {
+			*delayTimer = time.NewTimer(wait)
+			*delayC = (*delayTimer).C
+		}
+		return
+	}
+	a.startSwap(pr, p, swapSource(pr.resident, unload), targetUnit, keep, holdStart, p.SwapBudget)
+}
+
+// acquireAnyLoaded is the load phase for PoolActivationAnyLoaded. It serves
+// the request from the first candidate member that is resident, and otherwise
+// holds the request for the first allowed candidate under the same idle gate,
+// swapDelay, and swapBudget rules as Acquire. While it waits it re-evaluates
+// the resident candidates, so a swap that another request starts for a
+// candidate serves this request instead of swapping away from it.
+//
+// Members all belong to p's pool. attempted names the member whose load
+// failed or was refused when err is non-nil, or "" when no candidate was
+// allowed or none failed.
+func (a *Activator) acquireAnyLoaded(ctx context.Context, p *BackendPool, members []string) (chosen string, release func(), attempted string, err error) {
+	candidates := dedupeCandidateMembers(members)
+	if len(candidates) == 0 {
+		return "", nil, "", ErrPoolPinned
+	}
+
+	a.mu.Lock()
+	pr := a.runtime(p)
+	pr.groups = p.Groups
+	pr.residentSets = p.ResidentSets
+	a.refreshPin(ctx, pr)
+	if rerr := a.reconcileResident(ctx, pr, p); rerr != nil {
+		a.logger.Warn("model pool resident reconcile failed", "pool", pr.pool, "error", rerr)
+	}
+	allowed := pr.allowedCandidates(candidates)
+	if len(allowed) == 0 {
+		a.mu.Unlock()
+		return "", nil, "", ErrPoolPinned
+	}
+	target := allowed[0]
+	targetUnit := pr.unitOf(target)
+	if pr.unitWaiting(targetUnit) == 0 {
+		pr.waitingSince[targetUnit] = time.Now()
+	}
+	pr.waiting[target]++
+	a.observeWaiting(pr, target)
+	swapAllowedAt := pr.waitingSince[targetUnit].Add(p.SwapDelay)
+	var delayTimer *time.Timer
+	var delayC <-chan time.Time
+	defer stopAnyLoadedDelay(&delayTimer, &delayC)
+	pinTicker := time.NewTicker(a.pinInterval)
+	defer pinTicker.Stop()
+	arrivalGen := pr.swapGen
+	if !pr.swapping {
+		arrivalGen++
+	}
+	holdStart := time.Now()
+
+	release = func() {
+		a.releaseAnyLoadedSlot(pr, chosen)
+	}
+	defer func() {
+		a.finishAnyLoadedWait(pr, target, targetUnit, chosen)
+	}()
+
+	for {
+		allowed = pr.allowedCandidates(candidates)
+		if len(allowed) == 0 {
+			attempted = ""
+			a.mu.Unlock()
+			return "", nil, attempted, ErrPoolPinned
+		}
+		if !slices.Contains(allowed, target) {
+			a.switchAnyLoadedTarget(pr, &target, &targetUnit, &swapAllowedAt, allowed[0],
+				p.SwapDelay, &delayTimer, &delayC)
+		}
+		if m, ok := a.takeAnyLoadedResident(pr, allowed); ok {
+			chosen = m
+			attempted = ""
+			a.mu.Unlock()
+			return m, release, attempted, nil
+		}
+		if herr := pr.holdError(targetUnit, arrivalGen); herr != nil {
+			attempted = target
+			a.mu.Unlock()
+			return "", nil, attempted, herr
+		}
+		a.maybeStartAnyLoadedSwap(pr, p, targetUnit, swapAllowedAt, holdStart, &delayTimer, &delayC)
+		ch := pr.change
+		a.mu.Unlock()
+		select {
+		case <-ch:
+			a.mu.Lock()
+		case <-delayC:
+			delayC = nil
+			a.mu.Lock()
+		case <-pinTicker.C:
+			a.mu.Lock()
+			a.refreshPin(ctx, pr)
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return "", nil, target, ErrHoldBudgetExceeded
+			}
+			return "", nil, target, ctx.Err()
 		}
 	}
 }

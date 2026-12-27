@@ -562,9 +562,13 @@ type RuleRoute struct {
 	// incumbent is idle; while it is busy the pooled backend is skipped
 	// immediately and the request falls through to the next entry in Backends, so a rule such
 	// as [preferred-model, resident-model] serves on whichever is warm
-	// instead of queueing behind in-flight work. Non-pooled backends and
+	// instead of queueing behind in-flight work. "AnyLoaded" skips every
+	// pooled backend whose member is not resident and serves the first
+	// resident member among Backends, even while that member is idle; only
+	// when none of the rule's backends is resident does it load the first
+	// eligible backend under Wait semantics. Non-pooled backends and
 	// same-model requests are unaffected.
-	// +kubebuilder:validation:Enum=Wait;IfIdle
+	// +kubebuilder:validation:Enum=Wait;IfIdle;AnyLoaded
 	// +kubebuilder:default=Wait
 	// +optional
 	PoolActivation string `json:"poolActivation,omitempty"`
