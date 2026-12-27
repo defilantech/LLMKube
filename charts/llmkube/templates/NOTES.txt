@@ -1,5 +1,11 @@
 LLMKube {{ .Chart.Version }} is installed: release {{ .Release.Name }} in namespace {{ include "llmkube.namespace" . }}.
 
+Default install is CPU-only. GPU scheduling and GPU-specific requirements are
+opt-in via InferenceService/chart values and docs (see GPU setup guide below).
+
+On the first deployment in a namespace, the operator creates a
+`llmkube-model-cache` PVC for model weights (default `modelCache.size`: 100Gi).
+
 ---
 GETTING STARTED:
 
