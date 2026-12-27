@@ -1024,6 +1024,9 @@ func (p *Proxy) dispatchWithFallback(
 	body []byte,
 	path string,
 ) (*Backend, *http.Response, error) {
+	if dec.PoolActivation == PoolActivationAnyLoaded {
+		return p.dispatchWithFallbackAnyLoaded(ctx, dec, headers, body, path)
+	}
 	var lastErr error
 	var last *Backend
 	// allIncumbentBusy stays true only if every backend that was tried failed
@@ -1113,6 +1116,240 @@ func (p *Proxy) dispatchWithFallback(
 	return last, nil, lastErr
 }
 
+// skippedPoolBackend is one pooled backend skipped during the AnyLoaded
+// resident pass, kept with its dispatch depth for fallback ordering and spans.
+type skippedPoolBackend struct {
+	b     *Backend
+	depth int
+}
+
+// dispatchWithFallbackAnyLoaded implements poolActivation AnyLoaded. It skips
+// pooled backends that are not resident without starting a swap, serves a
+// resident or non-pooled backend normally, and loads skipped pooled backends
+// under Wait semantics only when no backend in the rule served.
+func (p *Proxy) dispatchWithFallbackAnyLoaded(
+	ctx context.Context,
+	dec *MatchResult,
+	headers http.Header,
+	body []byte,
+	path string,
+) (*Backend, *http.Response, error) {
+	var lastErr error
+	var last *Backend
+	skipped := make([]skippedPoolBackend, 0)
+	skippedSeen := make(map[string]bool)
+	tracer := otel.Tracer("model_router.dispatch")
+	for i, name := range p.dispatchOrder(dec) {
+		if err := ctx.Err(); err != nil {
+			return last, nil, err
+		}
+		b := p.matcher.BackendByName(name)
+		if b == nil {
+			lastErr = fmt.Errorf("backend %q not configured", name)
+			continue
+		}
+		if !reachesBackend(b, path) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%w; backend %q is %s-tier", ErrPathLocalOnly, name, b.Tier)
+			}
+			continue
+		}
+		last = b
+		if !p.disp.IsHealthy(name) {
+			p.updateBackendHealthMetrics(name, false)
+			lastErr = fmt.Errorf("backend %q marked unhealthy", name)
+			continue
+		}
+		resp, err, release, cancel := p.attemptBackend(ctx, tracer, dec, b, headers, body, path, i)
+		if err != nil {
+			if errors.Is(err, ErrNoResidentMember) {
+				// Skipping an unloaded member is not a backend failure: no
+				// health refresh, quarantine, or busy-skip accounting.
+				if b.Pool != nil && !skippedSeen[name] {
+					skippedSeen[name] = true
+					skipped = append(skipped, skippedPoolBackend{b: b, depth: i})
+				}
+				continue
+			}
+			p.refreshBackendHealth(name)
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode >= 500 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if release != nil {
+				release()
+			}
+			cancel()
+			p.refreshBackendHealth(name)
+			if resp.StatusCode == http.StatusNotImplemented {
+				lastErr = fmt.Errorf("%w: %s returned %d", ErrNotImplemented, name, resp.StatusCode)
+			} else {
+				lastErr = fmt.Errorf("%s returned %d", name, resp.StatusCode)
+			}
+			continue
+		}
+		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() {
+			if release != nil {
+				release()
+			}
+			cancel()
+		}}
+		return b, resp, nil
+	}
+
+	return p.dispatchAnyLoadedSkipped(ctx, dec, headers, body, path, tracer, skipped, lastErr, last)
+}
+
+// skippedMemberIndex returns the position of member's skipped entry in the
+// pool identified by poolKey, or -1.
+func skippedMemberIndex(skipped []skippedPoolBackend, poolKey, member string) int {
+	for i, entry := range skipped {
+		if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey &&
+			entry.b.Pool.Member == member {
+			return i
+		}
+	}
+	return -1
+}
+
+// filterHealthySkipped drops skipped backends that became unhealthy while the
+// resident pass ran, preserving the remaining order and updating lastErr.
+func (p *Proxy) filterHealthySkipped(skipped []skippedPoolBackend, lastErr error) ([]skippedPoolBackend, error) {
+	kept := skipped[:0]
+	for _, entry := range skipped {
+		if !p.disp.IsHealthy(entry.b.Name) {
+			p.updateBackendHealthMetrics(entry.b.Name, false)
+			lastErr = fmt.Errorf("backend %q marked unhealthy", entry.b.Name)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept, lastErr
+}
+
+// dispatchAnyLoadedSkipped attempts the skipped pooled backends after the
+// resident pass served nothing, using acquireAnyLoaded per pool so a member
+// that becomes resident during the wait serves the request instead of a swap.
+func (p *Proxy) dispatchAnyLoadedSkipped(
+	ctx context.Context,
+	dec *MatchResult,
+	headers http.Header,
+	body []byte,
+	path string,
+	tracer oteltrace.Tracer,
+	skipped []skippedPoolBackend,
+	lastErr error,
+	last *Backend,
+) (*Backend, *http.Response, error) {
+	for len(skipped) > 0 {
+		if err := ctx.Err(); err != nil {
+			return last, nil, err
+		}
+		// A backend quarantined while the resident pass ran must not be
+		// activated or dispatched by the load pass.
+		skipped, lastErr = p.filterHealthySkipped(skipped, lastErr)
+		if len(skipped) == 0 {
+			break
+		}
+		first := skipped[0]
+		if first.b.Pool == nil || p.activator == nil {
+			skipped = skipped[1:]
+			continue
+		}
+		poolKey := first.b.Pool.Namespace + "/" + first.b.Pool.Name
+		members := make([]string, 0)
+		memberSeen := make(map[string]bool)
+		rest := make([]skippedPoolBackend, 0, len(skipped))
+		groupHead := first.b
+		for _, entry := range skipped {
+			if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey {
+				m := entry.b.Pool.Member
+				if !memberSeen[m] {
+					memberSeen[m] = true
+					members = append(members, m)
+				}
+				continue
+			}
+			rest = append(rest, entry)
+		}
+		holdDeadline := time.Now().Add(resolveSwapBudget(first.b.Pool, p.disp.ResponseHeaderTimeout()))
+		holdCtx, holdCancel := context.WithDeadline(ctx, holdDeadline)
+		chosenMember, release, attempted, aerr := p.activator.acquireAnyLoaded(holdCtx, first.b.Pool, members)
+		holdCancel()
+		if aerr != nil {
+			lastErr = aerr
+			if attempted == "" || errors.Is(aerr, ErrHoldBudgetExceeded) || ctx.Err() != nil {
+				// No candidate was allowed by spec.activeMember, or the hold
+				// budget is spent: drop this pool's remaining skipped backends
+				// instead of starting another full-budget hold on the same slot.
+				skipped = rest
+				last = groupHead
+				continue
+			}
+			idx := skippedMemberIndex(skipped, poolKey, attempted)
+			if idx < 0 {
+				idx = 0
+			}
+			last = skipped[idx].b
+			skipped = append(skipped[:idx], skipped[idx+1:]...)
+			continue
+		}
+		idx := skippedMemberIndex(skipped, poolKey, chosenMember)
+		if idx < 0 {
+			if release != nil {
+				release()
+			}
+			skipped = rest
+			last = groupHead
+			lastErr = fmt.Errorf("pool %s chosen member %q has no skipped backend", poolKey, chosenMember)
+			continue
+		}
+		chosen := skipped[idx]
+		skipped = append(skipped[:idx], skipped[idx+1:]...)
+		last = chosen.b
+		reacquire := func(rehold bool) (func(), error) {
+			hctx, cancel := context.WithDeadline(ctx, holdDeadline)
+			defer cancel()
+			return p.activator.acquire(hctx, chosen.b.Pool, PoolActivationWait, rehold)
+		}
+		resp, err, rel, cancel := p.attemptBackendWithRelease(ctx, tracer, dec, chosen.b,
+			headers, body, path, chosen.depth, release, reacquire, true, holdDeadline)
+		if err != nil {
+			p.refreshBackendHealth(chosen.b.Name)
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode >= 500 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if rel != nil {
+				rel()
+			}
+			cancel()
+			p.refreshBackendHealth(chosen.b.Name)
+			if resp.StatusCode == http.StatusNotImplemented {
+				lastErr = fmt.Errorf("%w: %s returned %d", ErrNotImplemented, chosen.b.Name, resp.StatusCode)
+			} else {
+				lastErr = fmt.Errorf("%s returned %d", chosen.b.Name, resp.StatusCode)
+			}
+			continue
+		}
+		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() {
+			if rel != nil {
+				rel()
+			}
+			cancel()
+		}}
+		return chosen.b, resp, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no backends attempted")
+	}
+	return last, nil, lastErr
+}
+
 // attemptBackend runs one backend turn: it holds the request until a pooled
 // member is resident, dispatches under the per-attempt header deadline, and
 // returns the response with the release/cancel plumbing its caller must run
@@ -1133,8 +1370,7 @@ func (p *Proxy) attemptBackend(
 	depth int,
 ) (*http.Response, error, func(), context.CancelFunc) {
 	pooled := b.Pool != nil && p.activator != nil
-	var release func()
-	var holdDeadline, routeDeadline time.Time
+	var holdDeadline time.Time
 	if pooled {
 		holdDeadline = time.Now().Add(resolveSwapBudget(b.Pool, p.disp.ResponseHeaderTimeout()))
 	}
@@ -1148,20 +1384,16 @@ func (p *Proxy) attemptBackend(
 	//
 	// rehold marks the hold after a refused dispatch: it skips spec.swapDelay,
 	// since the request was already admitted by the first hold.
-	hold := func(rehold bool) error {
+	hold := func(rehold bool) (func(), error) {
 		if !pooled {
-			return nil
+			return nil, nil
 		}
 		holdCtx, holdCancel := context.WithDeadline(ctx, holdDeadline)
 		defer holdCancel()
-		rel, aerr := p.activator.acquire(holdCtx, b.Pool, dec.PoolActivation, rehold)
-		if aerr != nil {
-			return aerr
-		}
-		release = rel
-		return nil
+		return p.activator.acquire(holdCtx, b.Pool, dec.PoolActivation, rehold)
 	}
-	if aerr := hold(false); aerr != nil {
+	release, aerr := hold(false)
+	if aerr != nil {
 		return nil, aerr, nil, nil
 	}
 
@@ -1170,6 +1402,29 @@ func (p *Proxy) attemptBackend(
 	// failures until the retry or redials end, so requests arriving while this
 	// one is held are not skipped as unhealthy (#2647, #2695).
 	canRetry := pooled && dec.PoolActivation != PoolActivationIfIdle
+	return p.attemptBackendWithRelease(ctx, tracer, dec, b, headers, body, path, depth,
+		release, hold, canRetry, holdDeadline)
+}
+
+// attemptBackendWithRelease runs the dispatch/retry loop for b with release
+// already holding the member's slot. reacquire obtains a new slot on the retry
+// path; it must not be called until the prior release is still held, which the
+// loop keeps until the replacement is acquired.
+func (p *Proxy) attemptBackendWithRelease(
+	ctx context.Context,
+	tracer oteltrace.Tracer,
+	dec *MatchResult,
+	b *Backend,
+	headers http.Header,
+	body []byte,
+	path string,
+	depth int,
+	release func(),
+	reacquire func(rehold bool) (func(), error),
+	canRetry bool,
+	holdDeadline time.Time,
+) (*http.Response, error, func(), context.CancelFunc) {
+	var routeDeadline time.Time
 	for attempt := 0; ; attempt++ {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		attemptCtx, applyQuarantine := handOffQuarantine(attemptCtx, ctx, canRetry)
@@ -1253,9 +1508,16 @@ func (p *Proxy) attemptBackend(
 		// The member was drained under the cached belief (the resync window),
 		// or its Service does not route to it yet, so hold the request for it
 		// rather than failing it through.
-		p.logger.Info("model pool member refused a dispatch before any request byte; holding the request for it again",
+		msg := "model pool member refused a dispatch before any request byte; holding the request for it again"
+		if dec.PoolActivation == PoolActivationAnyLoaded {
+			msg = "model pool member refused a dispatch before any request byte; checking residency"
+		}
+		p.logger.Info(msg,
 			"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member)
-		aerr := hold(true)
+		rel, aerr := reacquire(true)
+		if aerr == nil {
+			release = rel
+		}
 		if held != nil {
 			held()
 		}

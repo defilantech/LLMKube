@@ -81,11 +81,12 @@ func weightedCandidates(rule *Rule, backendByName func(string) *Backend) []weigh
 // backends not yet drawn with probability proportional to weight.
 //
 // The dispatch loop walks this order and skips a backend that is quarantined,
-// unhealthy, or (under IfIdle) behind a busy pool incumbent, so the first
-// backend it serves from is drawn in proportion to weight among the backends
-// eligible right now: a skipped draw only removes an ineligible backend and
-// leaves the relative weights of the rest unchanged. A failed attempt moves on
-// to the next draw, which is the weighted choice among the backends left.
+// unhealthy, behind a busy pool incumbent (under IfIdle), or not resident
+// (under AnyLoaded), so the first backend it serves from is drawn in
+// proportion to weight among the backends eligible right now: a skipped draw
+// only removes an ineligible backend and leaves the relative weights of the
+// rest unchanged. A failed attempt moves on to the next draw, which is the
+// weighted choice among the backends left.
 func weightedOrder(cands []weightedCandidate, rnd randInt64N) []string {
 	cands = slices.Clone(cands)
 	var total int64

@@ -2621,11 +2621,18 @@ spec:
                             incumbent is idle; while it is busy the pooled backend is skipped
                             immediately and the request falls through to the next entry in Backends, so a rule such
                             as [preferred-model, resident-model] serves on whichever is warm
-                            instead of queueing behind in-flight work. Non-pooled backends and
-                            same-model requests are unaffected.
+                            instead of queueing behind in-flight work. "AnyLoaded" skips every
+                            pooled backend whose member is not resident and serves the first
+                            resident member among Backends, even while that member is idle; only
+                            when none of the rule's backends served the request does it load the
+                            first eligible backend under Wait semantics; a resident member that
+                            answers 5xx or refuses a connection fails over and loads the next
+                            listed backend. Non-pooled backends and same-model requests are
+                            unaffected.
                           enum:
                           - Wait
                           - IfIdle
+                          - AnyLoaded
                           type: string
                         strategy:
                           default: primary-fallback

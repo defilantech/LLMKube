@@ -873,7 +873,7 @@ func (d *Dispatcher) applyCredentials(b *Backend, req *http.Request) error {
 // outboundModel returns the model identifier this backend expects to see in
 // the request body. External backends declare it explicitly as Model. A
 // request that reached a local backend under a different alias (a rule
-// fall-through, an IfIdle skip past a busy pool member) must be rewritten to
+// fall-through, an IfIdle or AnyLoaded skip past an unloaded pool member) must be rewritten to
 // the id its engine serves: llama.cpp ignores the field, but vLLM and SGLang
 // answer an unknown name with 404 "The model X does not exist", and Ollama
 // with 404 "model X not found". The

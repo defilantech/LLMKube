@@ -310,8 +310,10 @@ func TestConfigValidateRejectsUnknownPoolActivation(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("Validate accepted poolActivation \"Sometimes\"; want an error")
+	} else if !strings.Contains(err.Error(), PoolActivationAnyLoaded) {
+		t.Errorf("Validate error %q does not list %q", err, PoolActivationAnyLoaded)
 	}
-	for _, ok := range []string{"", PoolActivationWait, PoolActivationIfIdle} {
+	for _, ok := range []string{"", PoolActivationWait, PoolActivationIfIdle, PoolActivationAnyLoaded} {
 		cfg.Rules[0].Route.PoolActivation = ok
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("Validate rejected poolActivation %q: %v", ok, err)
