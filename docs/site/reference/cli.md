@@ -1244,7 +1244,9 @@ Force a chosen member of a ModelPool into the pool's shared GPU slot.
 The command sets spec.activeMember on the ModelPool. While it names a
 member, the operator makes that member the slot owner and drains every
 other member to zero replicas (a busy incumbent defers its drain until
-it goes idle). Clear the force by running the command again with an empty
+it goes idle). A ModelRouter in front of the pool sends requests for the
+other members to their rule's next backend, or answers 503 when there is
+none. Clear the force by running the command again with an empty
 --member, which resumes normal swap selection. The forced member keeps the
 slot once it is resident; a swap still in flight completes.
 

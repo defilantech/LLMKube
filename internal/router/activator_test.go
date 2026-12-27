@@ -45,6 +45,15 @@ type fakeMemberController struct {
 	phaseErr map[string]error
 	// servingErr, when non-nil for a member, makes Serving fail with it.
 	servingErr map[string]error
+	// activeMember is the pool's spec.activeMember, activeErr fails its read,
+	// and activeReads counts the reads.
+	activeMember string
+	activeErr    error
+	activeReads  int
+	// activeHangs makes ActiveMember block until its context is done.
+	activeHangs bool
+	// onServing, when non-nil, runs on each Serving call.
+	onServing func(isvc string)
 }
 
 func newFakeMemberController() *fakeMemberController {
@@ -149,10 +158,30 @@ func (f *fakeMemberController) WaitReady(ctx context.Context, namespace, isvc, _
 func (f *fakeMemberController) Serving(ctx context.Context, namespace, isvc, _ string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onServing != nil {
+		f.onServing(isvc)
+	}
 	if err := f.servingErr[isvc]; err != nil {
 		return false, err
 	}
 	return f.phase[isvc] == modelReadyPhase, nil
+}
+
+func (f *fakeMemberController) ActiveMember(ctx context.Context, _, _ string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activeReads++
+	if f.activeHangs {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	return f.activeMember, f.activeErr
+}
+
+func (f *fakeMemberController) setActiveMember(name string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activeMember, f.activeErr = name, err
 }
 
 func testPool(member string) *BackendPool {
@@ -793,6 +822,12 @@ func TestDeactivateIfUnwantedGuards(t *testing.T) {
 			name:    "deactivates a member nothing claims",
 			prepare: func(pr *poolRuntime) {},
 			want:    1,
+		},
+		{
+			// The pool drains it behind its idle gate instead (#2533).
+			name:    "leaves a member displaced by activeMember to the pool",
+			prepare: func(pr *poolRuntime) { pr.activeMember = "judge" },
+			want:    0,
 		},
 		{
 			name: "keeps a member that was wanted again",

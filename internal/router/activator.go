@@ -42,6 +42,16 @@ var ErrSwapDeadlineExceeded = errors.New("model pool swap abandoned at its deadl
 // held; the caller falls through to its next backend.
 var ErrIncumbentBusy = errors.New("model pool incumbent busy; swap not started")
 
+// ErrPoolPinned is returned by Activator.Acquire, in every activation mode, when
+// the pool's spec.activeMember forces another member into the slot. The pool
+// reverts any activation of the target while the force is set, so nothing is
+// held and no swap is started; the caller falls through to its next backend.
+var ErrPoolPinned = errors.New("model pool slot is forced to another member")
+
+// errSwapPinnedAway is the cancel cause of a swap whose target lost the slot to
+// spec.activeMember while it was loading.
+var errSwapPinnedAway = errors.New("model pool swap target lost the slot to spec.activeMember")
+
 // MemberController is the slice of Kubernetes operations the Activator needs to
 // drive a ModelPool swap. It is an interface so the swap policy is unit-testable
 // without a live cluster: tests inject a fake, production injects the
@@ -68,6 +78,10 @@ type MemberController interface {
 	// endpoint. service names that Service. Used to seed which member is
 	// resident on a cold proxy start and to re-verify that belief.
 	Serving(ctx context.Context, namespace, isvc, service string) (bool, error)
+
+	// ActiveMember returns the member the pool's spec.activeMember forces into
+	// the slot, or "" when the pool forces none.
+	ActiveMember(ctx context.Context, namespace, pool string) (string, error)
 }
 
 // Activator owns the cross-pod sticky swap policy for every ModelPool the proxy
@@ -91,6 +105,14 @@ type Activator struct {
 	// client is direct, so a re-check is a live API call), trading a small
 	// self-heal latency for not adding an API round-trip to the hot path.
 	resyncInterval time.Duration
+
+	// pinInterval bounds how stale the activator's view of a pool's
+	// spec.activeMember may be: refreshPin reads it at most once per interval
+	// per pool, and a held request looks again every interval.
+	pinInterval time.Duration
+
+	// pinReadTimeout bounds one such read, which runs under mu.
+	pinReadTimeout time.Duration
 
 	// beforePublishFailure, when non-nil, runs in the swap goroutine on a failed
 	// swap just before it takes mu to record the outcome and wake the waiters.
@@ -138,6 +160,12 @@ type poolRuntime struct {
 	// resident.
 	coResident map[string]bool
 
+	// activeMember is the member spec.activeMember forces into the slot, or ""
+	// when nothing is forced (#2533). pinCheckedAt is when refreshPin last read
+	// it.
+	activeMember string
+	pinCheckedAt time.Time
+
 	// swapping is true while a background goroutine is draining + loading a new
 	// owner; swapTarget names that owner's unit. All callers wait until the swap
 	// completes so no request is dispatched to a member that is being torn down.
@@ -156,6 +184,9 @@ type poolRuntime struct {
 	// swap's swapping/swapTarget state and leave the pool believing nothing is
 	// in flight while an activation is still running.
 	swapGen uint64
+
+	// swapAbort cancels the swap in flight, recording why.
+	swapAbort context.CancelCauseFunc
 
 	// swapErr records the outcome of the most recent failed swap, keyed by the
 	// target unit. An entry is never consumed on read, only superseded by the
@@ -197,6 +228,8 @@ func NewActivator(baseCtx context.Context, ctrl MemberController, router string,
 		router:         router,
 		baseCtx:        baseCtx,
 		resyncInterval: residentResyncInterval,
+		pinInterval:    residentResyncInterval,
+		pinReadTimeout: defaultPinReadTimeout,
 		pools:          make(map[string]*poolRuntime),
 	}
 }
@@ -245,6 +278,30 @@ func (pr *poolRuntime) unitMembers(unit string) []string {
 		return names
 	}
 	return []string{unit}
+}
+
+// pinnedAway reports whether spec.activeMember forces a unit other than unit
+// into the slot. Forcing one member of a group forces the whole group, as the
+// ModelPool controller does.
+func (pr *poolRuntime) pinnedAway(unit string) bool {
+	return pr.activeMember != "" && pr.unitOf(pr.activeMember) != unit
+}
+
+// holdError returns why a request held for unit cannot be served by waiting on,
+// or nil. Caller holds mu.
+func (pr *poolRuntime) holdError(unit string, arrivalGen uint64) error {
+	// spec.activeMember was set while the request was held: the pool no longer
+	// loads its member (#2533).
+	if pr.pinnedAway(unit) {
+		return ErrPoolPinned
+	}
+	// A swap the caller waited on may have failed. Every caller registered
+	// before the failure gets it, so this read must not consume the entry; a
+	// caller that arrived afterwards starts a fresh load instead.
+	if f, ok := pr.swapErr[unit]; ok && f.gen >= arrivalGen {
+		return f.err
+	}
+	return nil
 }
 
 // isResident reports whether unit owns the slot or is resident beside the
@@ -341,9 +398,9 @@ func (pr *poolRuntime) notify() {
 // dispatches, holding the request open (coalescing behind same-model demand and
 // draining the incumbent) until the swap is safe. It returns a release func the
 // caller must invoke exactly once when the request completes. A non-nil error
-// (ErrHoldBudgetExceeded, ErrSwapDeadlineExceeded, a swap failure, or a
-// context error) means the caller should not dispatch; an in-progress load is
-// never aborted by a caller giving up.
+// (ErrHoldBudgetExceeded, ErrSwapDeadlineExceeded, ErrPoolPinned, a swap
+// failure, or a context error) means the caller should not dispatch; an
+// in-progress load is never aborted by a caller giving up.
 func (a *Activator) Acquire(ctx context.Context, p *BackendPool) (func(), error) {
 	return a.AcquireWithMode(ctx, p, PoolActivationWait)
 }
@@ -372,6 +429,14 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 	pr.groups = p.Groups
 	pr.residentSets = p.ResidentSets
 	unit := pr.unitOf(member)
+	a.refreshPin(ctx, pr)
+	if pr.pinnedAway(unit) {
+		// Refused before it registers: a registered request makes its member
+		// busy, and a displaced resident that looks busy holds off the swap to
+		// the forced member.
+		a.mu.Unlock()
+		return nil, ErrPoolPinned
+	}
 	if err := a.reconcileResident(ctx, pr, p); err != nil {
 		// Reconciliation is best-effort: a failed status read just means we keep
 		// the current belief (or treat the pool as cold) and let the next swap or
@@ -398,6 +463,8 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 			delayTimer.Stop()
 		}
 	}()
+	pinTicker := time.NewTicker(a.pinInterval)
+	defer pinTicker.Stop()
 	// arrivalGen is the swap this caller will wait through, or the one it will
 	// start itself. The comparison against a recorded failure is >= because a
 	// caller waits through every swap that begins after it registers.
@@ -446,12 +513,9 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 	}()
 
 	for {
-		// A swap this caller waited on may have failed. Every caller registered
-		// before the failure gets it, so this read must not consume the entry; a
-		// caller that arrived afterwards starts a fresh load instead.
-		if f, ok := pr.swapErr[unit]; ok && f.gen >= arrivalGen {
+		if err := pr.holdError(unit, arrivalGen); err != nil {
 			a.mu.Unlock()
-			return nil, f.err
+			return nil, err
 		}
 
 		// Fast path: our member's unit already owns the slot and no swap is
@@ -514,6 +578,9 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 			// The timer fires once; later passes see the delay as elapsed.
 			delayC = nil
 			a.mu.Lock()
+		case <-pinTicker.C:
+			a.mu.Lock()
+			a.refreshPin(ctx, pr)
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return nil, ErrHoldBudgetExceeded
@@ -553,7 +620,9 @@ func swapSource(owner string, unload []string) string {
 // swap and are resident beside it once it completes.
 func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target string, keep []string,
 	holdStart time.Time, budget time.Duration) {
-	swapCtx, cancel := context.WithTimeout(a.baseCtx, resolveSwapDeadline(budget))
+	abortCtx, abort := context.WithCancelCause(a.baseCtx)
+	swapCtx, cancel := context.WithTimeout(abortCtx, resolveSwapDeadline(budget))
+	pr.swapAbort = abort
 	pr.swapping = true
 	pr.swapTarget = target
 	pr.swapKeep = keep
@@ -573,6 +642,7 @@ func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target
 	}
 
 	go func() {
+		defer abort(nil)
 		defer cancel()
 		swapStart := time.Now()
 		// Activate every member before waiting on any, so a unit's members load
@@ -607,6 +677,20 @@ func (a *Activator) startSwap(pr *poolRuntime, p *BackendPool, incumbent, target
 		pr.swapTarget = ""
 		pr.swapKeep = nil
 		if err != nil {
+			// spec.activeMember took the slot from the target. The pool scales
+			// the target down itself. It may have begun unloading the residents
+			// for this swap, so none is trusted: the next request for the forced
+			// member confirms it is Serving, or waits for it to load.
+			if errors.Is(context.Cause(swapCtx), errSwapPinnedAway) {
+				a.logger.Info("model pool swap stopped: spec.activeMember forces another member",
+					"pool", pr.pool, "from", incumbent, "to", target, "activeMember", pr.activeMember)
+				pr.resident = ""
+				clear(pr.coResident)
+				pr.residentCheckedAt = time.Time{}
+				a.observeResident(pr)
+				pr.notify()
+				return
+			}
 			// A cancelled swap is not a failure: only the Activator's baseCtx
 			// being cancelled reaches here (the swap context derives from it and
 			// the deadline case is handled below), so just clear the swap state
@@ -701,9 +785,12 @@ func (a *Activator) deactivateIfUnwanted(pr *poolRuntime, unit string) {
 
 // deactivateUnit scales every member of unit to zero, logging msg for each
 // member whose patch fails. A failure does not stop the rest: a member left
-// scaled up for nobody holds the slot. Caller holds a.mu.
+// scaled up for nobody holds the slot. While spec.activeMember is set the pool
+// alone decides every member's replicas, so nothing is scaled: it drains the
+// displaced members behind its idle gate, and would scale the forced one
+// straight back up, restarting its load (#2533). Caller holds a.mu.
 func (a *Activator) deactivateUnit(pr *poolRuntime, unit, msg string) {
-	if a.ctrl == nil {
+	if a.ctrl == nil || pr.activeMember != "" {
 		return
 	}
 	for _, m := range pr.unitMembers(unit) {
@@ -711,6 +798,42 @@ func (a *Activator) deactivateUnit(pr *poolRuntime, unit, msg string) {
 			a.logger.Warn(msg, "pool", pr.pool, "member", m, "error", err)
 		}
 	}
+}
+
+// refreshPin re-reads which member the pool's spec.activeMember forces into the
+// slot, at most once per pinInterval per pool: the proxy's Kubernetes client is
+// direct, so each read is a live API call. The router reads the pool instead of
+// having the force compiled into its config because a config change replaces the
+// proxy Pod. A force that appears wakes the held requests, and stops a swap
+// loading a unit it displaces: the pool holds that unit at zero, so the swap
+// could only run out swapBudget while every other request for the pool, those
+// for the forced member included, waited behind it (#2533). A failed read keeps
+// the last known value. Caller holds mu.
+func (a *Activator) refreshPin(ctx context.Context, pr *poolRuntime) {
+	if !pr.pinCheckedAt.IsZero() && time.Since(pr.pinCheckedAt) < a.pinInterval {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, a.pinReadTimeout)
+	defer cancel()
+	active, err := a.ctrl.ActiveMember(readCtx, pr.namespace, pr.pool)
+	if ctx.Err() != nil {
+		// The caller gave up mid-read. That says nothing about the pool, so the
+		// next request reads it again.
+		return
+	}
+	pr.pinCheckedAt = time.Now()
+	if err != nil {
+		a.logger.Warn("model pool activeMember read failed", "pool", pr.pool, "error", err)
+		return
+	}
+	if active == pr.activeMember {
+		return
+	}
+	pr.activeMember = active
+	if pr.swapping && pr.pinnedAway(pr.swapTarget) {
+		pr.swapAbort(errSwapPinnedAway)
+	}
+	pr.notify()
 }
 
 // reconcileResident refreshes the activator's belief about which member owns a
@@ -882,6 +1005,11 @@ func (a *Activator) InvalidateResident(p *BackendPool) {
 // residency change self-heals quickly while still coalescing the common
 // same-member request stream onto one API read per interval.
 const residentResyncInterval = 5 * time.Second
+
+// defaultPinReadTimeout bounds one read of a pool's spec.activeMember. The read
+// holds the activator's lock, so an API server that does not answer must not
+// stall every pooled request for a hold budget.
+const defaultPinReadTimeout = 2 * time.Second
 
 // modelReadyPhase is the InferenceService status.phase value that means a member
 // is serving. Duplicated here (rather than importing the controller package) to

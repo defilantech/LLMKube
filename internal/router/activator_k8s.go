@@ -19,6 +19,7 @@ import (
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +44,10 @@ type kubeMemberController struct {
 	client       client.Client
 	pollInterval time.Duration
 	logger       *slog.Logger
+
+	// poolGetDenied holds the "namespace/pool" keys whose missing ModelPool
+	// permission was already logged, so it is logged once.
+	poolGetDenied sync.Map
 
 	// sliceListDenied holds the "namespace/service" keys whose missing
 	// EndpointSlice permission was already logged, so it is logged once.
@@ -88,6 +93,41 @@ func (k *kubeMemberController) Deactivate(ctx context.Context, namespace, isvc s
 		return fmt.Errorf("scale down member %s/%s: %w", namespace, isvc, err)
 	}
 	return nil
+}
+
+// ActiveMember reports the force only while the pool acts on it. The pool
+// selects no owner while a member reference is invalid or a member is
+// Metal-backed, and ignores a name that is not a member; the router then keeps
+// serving as if nothing were forced.
+//
+// A proxy denied the read, such as one pinned newer than the operator that
+// renders its Role, treats the pool as not forced, as before it read the field.
+func (k *kubeMemberController) ActiveMember(ctx context.Context, namespace, pool string) (string, error) {
+	cur := &inferencev1alpha1.ModelPool{}
+	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: pool}, cur); err != nil {
+		switch {
+		case apierrors.IsNotFound(err):
+			return "", nil
+		case apierrors.IsForbidden(err):
+			if _, logged := k.poolGetDenied.LoadOrStore(namespace+"/"+pool, struct{}{}); !logged {
+				k.logger.Warn("router cannot read its ModelPool; spec.activeMember is not honored for requests to other members",
+					"verb", "get", "group", inferencev1alpha1.GroupVersion.Group, "resource", "modelpools",
+					"namespace", namespace, "pool", pool, "error", err)
+			}
+			return "", nil
+		}
+		return "", fmt.Errorf("get ModelPool %s/%s: %w", namespace, pool, err)
+	}
+	if meta.IsStatusConditionFalse(cur.Status.Conditions, inferencev1alpha1.ConditionModelPoolMembersValid) ||
+		meta.IsStatusConditionFalse(cur.Status.Conditions, inferencev1alpha1.ConditionModelPoolMetalSupported) {
+		return "", nil
+	}
+	for _, m := range cur.Spec.Members {
+		if m.InferenceServiceRef.Name == cur.Spec.ActiveMember {
+			return cur.Spec.ActiveMember, nil
+		}
+	}
+	return "", nil
 }
 
 func (k *kubeMemberController) WaitReady(ctx context.Context, namespace, isvc, service string) error {

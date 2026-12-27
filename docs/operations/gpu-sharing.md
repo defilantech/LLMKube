@@ -376,11 +376,24 @@ restart and belongs in the manifest like `default` does.
 
 The force outranks `default` while it is set: on a cold pool the forced member
 warms instead of the default, and under `reclaim` or `reclaim-down` the idle
-reclaim does not move the slot. Requests routed to other members still activate
-them, but the pool drains those members back on the next pass (subject to the
-same idle gate), so a request held for a non-forced member waits out
-`swapBudget` (below) and then fails with `503` + `Retry-After` like any swap
-that does not complete.
+reclaim does not move the slot. Scaling another member up by hand still
+activates it, but the pool drains it back on the next pass (subject to the same
+idle gate).
+
+A ModelRouter in front of the pool follows the force within about 5 seconds,
+without a restart. It serves the forced member, and for any other member it
+neither starts a swap nor holds the request, whichever `poolActivation` the rule
+sets: the request goes to the rule's next backend, or fails at once with `503` +
+`Retry-After` and the audit outcome `pool_pinned` when no other backend serves
+it. This includes a member that is still resident because it is busy: its
+requests in flight finish and new ones are refused, so it goes idle and the
+forced member can load. Requests already held for another member are released
+the same way, and a swap to it that is still loading is stopped. A forced member
+that takes longer than `swapBudget` to load keeps loading: requests for it fail
+with `503` + `Retry-After` until it is up. A router whose
+proxy image is newer than the operator may lack the `get` permission on
+`modelpools` this needs. It logs one `WARN` that names the permission and does
+not follow the force until the operator is upgraded.
 
 The force is inert on a metal-backed pool: the pool reports
 `MetalSupported=False` (reason `MetalMembersUnsupported`) and goes Degraded,

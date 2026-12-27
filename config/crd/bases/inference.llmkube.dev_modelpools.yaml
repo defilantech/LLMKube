@@ -67,8 +67,9 @@ spec:
                   the owner: every other member is drained to zero replicas, subject to the
                   usual idle gate (a busy incumbent defers the swap), and the named member
                   loads once the incumbent's Pods are gone. Activations of other members
-                  are reverted on the next pass, so requests held for them wait out
-                  SwapBudget and then fail with 503 + Retry-After. Reclaim policies do not
+                  are reverted on the next pass. A ModelRouter does not hold requests for
+                  them: each goes to its rule's next backend, or fails with 503 +
+                  Retry-After when no other backend serves it. Reclaim policies do not
                   move the slot while ActiveMember is set. Clearing the field (empty string
                   or removed) releases the force: normal selection resumes, the forced member
                   keeps the slot once it is resident, and a swap still in flight completes.

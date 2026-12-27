@@ -134,6 +134,7 @@ func TestUnservedOutcomesCounted(t *testing.T) {
 		{outcome: "pool_activation_timeout", err: ErrHoldBudgetExceeded, status: http.StatusServiceUnavailable},
 		{outcome: "pool_activation_timeout", err: ErrSwapDeadlineExceeded, status: http.StatusServiceUnavailable},
 		{outcome: "pool_incumbent_busy", err: ErrIncumbentBusy, status: http.StatusServiceUnavailable},
+		{outcome: "pool_pinned", err: ErrPoolPinned, status: http.StatusServiceUnavailable},
 		{outcome: "fail_closed_runtime", err: errors.New("dial tcp: connection refused"), failClosed: true, status: http.StatusServiceUnavailable},
 		{outcome: "timeout", err: fmt.Errorf("%w: waiting for response headers from b", context.DeadlineExceeded), status: http.StatusGatewayTimeout},
 		{outcome: "all_backends_failed", err: errors.New("read: connection reset by peer"), status: http.StatusBadGateway},

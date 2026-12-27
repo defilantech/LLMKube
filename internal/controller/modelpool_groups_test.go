@@ -300,6 +300,10 @@ func (c *readyOnActivate) Serving(_ context.Context, _, isvc, _ string) (bool, e
 	return c.ready[isvc], nil
 }
 
+func (c *readyOnActivate) ActiveMember(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
 // The groups the controller compiles into the router config are the ones the
 // router's activator swaps by: the compiled JSON, decoded the way the proxy
 // decodes it, drives a swap that activates every member of the group.
