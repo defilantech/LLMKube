@@ -586,20 +586,11 @@ func (d *Dispatcher) markHealthy(name, endpoint string) {
 	d.clearPollDown(name, endpoint, h, "request")
 }
 
-// clearQuarantine lifts the backend-level quarantine a dispatch set. The proxy
-// uses it on the retry path: the pre-write failure there is a drained member,
-// and the requests that arrive while that retry holds must reach the same hold
-// instead of being skipped as unhealthy. A re-dispatch that fails again
-// re-quarantines the backend through Dispatch.
-func (d *Dispatcher) clearQuarantine(name string) {
-	d.markHealthy(name, "")
-}
-
 // quarantineHandoffKey carries a func(apply func()) in a dispatch context. A
 // connection-level failure then hands its quarantine to that func instead of
-// applying it, so a caller redialing a backend it expects to refuse for a
-// moment applies only the last one, and requests arriving meanwhile are not
-// skipped.
+// applying it, so a caller retrying or redialing a backend it expects to
+// refuse for a moment applies only the last one, and requests arriving
+// meanwhile are not skipped.
 type quarantineHandoffKey struct{}
 
 // handOffQuarantine returns ctx and a no-op unless hold is set. With hold, a
