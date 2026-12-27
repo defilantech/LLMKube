@@ -484,6 +484,127 @@ func TestAcquirePoolCandidatesPinAppearsWhileHeld(t *testing.T) {
 	}
 }
 
+func TestAcquirePoolCandidatesPinSwitchesTargetWhileHeld(t *testing.T) {
+	fake := newFakeMemberController()
+	fake.setPhase("gemma", modelReadyPhase)
+	a := NewActivator(context.Background(), fake, "r-pin-switch", nil)
+	a.pinInterval = 10 * time.Millisecond
+	pool := func(member string) *BackendPool {
+		return anyLoadedPool("pin-switch", member, "coder", "judge", "gemma")
+	}
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer seedCancel()
+	gemmaRel, err := a.Acquire(seedCtx, pool("gemma"))
+	if err != nil {
+		t.Fatalf("seed busy gemma: %v", err)
+	}
+	seedReleased := false
+	defer func() {
+		if !seedReleased {
+			gemmaRel()
+		}
+	}()
+
+	beforeCoder := testutil.ToFloat64(prommetrics.ModelPoolHeldRequests.WithLabelValues("r-pin-switch", "pin-switch", "coder"))
+	beforeJudge := testutil.ToFloat64(prommetrics.ModelPoolHeldRequests.WithLabelValues("r-pin-switch", "pin-switch", "judge"))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	type anyLoadedResult struct {
+		chosen string
+		rel    func()
+		err    error
+	}
+	done := make(chan anyLoadedResult, 1)
+	go func() {
+		chosen, rel, _, err := a.acquireAnyLoaded(ctx, pool("coder"), []string{"coder", "judge"})
+		done <- anyLoadedResult{chosen: chosen, rel: rel, err: err}
+	}()
+	waitFor(t, "coder held", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		pr := a.pools["lab/pin-switch"]
+		return pr != nil && pr.waiting["coder"] == 1
+	})
+	fake.setActiveMember("judge", nil)
+	waitFor(t, "target switched to judge", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		pr := a.pools["lab/pin-switch"]
+		return pr != nil && pr.waiting["judge"] == 1 && pr.waiting["coder"] == 0
+	})
+	gemmaRel()
+	seedReleased = true
+	var res anyLoadedResult
+	select {
+	case res = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquireAnyLoaded did not complete after incumbent drained")
+	}
+	if res.err != nil {
+		t.Fatalf("acquireAnyLoaded: %v", res.err)
+	}
+	if res.chosen != "judge" {
+		t.Errorf("chosen = %q, want judge", res.chosen)
+	}
+	if res.rel != nil {
+		res.rel()
+	} else {
+		t.Error("acquireAnyLoaded returned nil release")
+	}
+	if got := fake.activateCount("judge"); got != 1 {
+		t.Errorf("judge activate count = %d, want 1", got)
+	}
+	if got := fake.activateCount("coder"); got != 0 {
+		t.Errorf("coder activate count = %d, want 0", got)
+	}
+	a.mu.Lock()
+	pr := a.pools["lab/pin-switch"]
+	inflight := pr.inflight["judge"]
+	waiting := pr.waiting["judge"]
+	a.mu.Unlock()
+	if inflight != 0 || waiting != 0 {
+		t.Errorf("after release inflight=%d waiting=%d, want 0/0", inflight, waiting)
+	}
+	if got := testutil.ToFloat64(prommetrics.ModelPoolHeldRequests.WithLabelValues("r-pin-switch", "pin-switch", "coder")); got != beforeCoder {
+		t.Errorf("coder held requests = %v, want %v", got, beforeCoder)
+	}
+	if got := testutil.ToFloat64(prommetrics.ModelPoolHeldRequests.WithLabelValues("r-pin-switch", "pin-switch", "judge")); got != beforeJudge {
+		t.Errorf("judge held requests = %v, want %v", got, beforeJudge)
+	}
+}
+
+func TestSwitchAnyLoadedTargetSameUnitPreservesDelayClock(t *testing.T) {
+	fake := newFakeMemberController()
+	a := NewActivator(context.Background(), fake, "r-switch-same", nil)
+	pool := anyLoadedPool("switch-same", "coder", "coder", "judge")
+	pool.Groups = map[string][]string{"speech": {"coder", "judge"}}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pr := a.runtime(pool)
+	pr.groups = pool.Groups
+	clock := time.Now().Add(-time.Minute)
+	pr.waiting["coder"] = 1
+	pr.waitingSince["speech"] = clock
+	target, targetUnit := "coder", "speech"
+	var swapAllowedAt time.Time
+	var delayTimer *time.Timer
+	var delayC <-chan time.Time
+	a.switchAnyLoadedTarget(pr, &target, &targetUnit, &swapAllowedAt, "judge", time.Second, &delayTimer, &delayC)
+	if target != "judge" || targetUnit != "speech" {
+		t.Fatalf("target=%q unit=%q, want judge/speech", target, targetUnit)
+	}
+	if pr.waiting["coder"] != 0 || pr.waiting["judge"] != 1 {
+		t.Errorf("waiting coder=%d judge=%d, want 0/1", pr.waiting["coder"], pr.waiting["judge"])
+	}
+	gotClock, ok := pr.waitingSince["speech"]
+	if !ok || !gotClock.Equal(clock) {
+		t.Errorf("waitingSince = %v (present=%v), want unchanged %v", gotClock, ok, clock)
+	}
+	if want := clock.Add(time.Second); !swapAllowedAt.Equal(want) {
+		t.Errorf("swapAllowedAt = %v, want %v", swapAllowedAt, want)
+	}
+}
+
 func TestActivatorAnyLoadedGroupsAndResidentSets(t *testing.T) {
 	fake := newFakeMemberController()
 	fake.setPhase("coder", modelReadyPhase)

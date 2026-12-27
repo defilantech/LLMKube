@@ -1202,8 +1202,8 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 	return p.dispatchAnyLoadedSkipped(ctx, dec, headers, body, path, tracer, skipped, lastErr, last)
 }
 
-// filterHealthySkipped drops skipped backends that became unhealthy while the
-// resident pass ran, preserving the remaining order and updating lastErr.
+// skippedMemberIndex returns the position of member's skipped entry in the
+// pool identified by poolKey, or -1.
 func skippedMemberIndex(skipped []skippedPoolBackend, poolKey, member string) int {
 	for i, entry := range skipped {
 		if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey &&
@@ -1214,6 +1214,8 @@ func skippedMemberIndex(skipped []skippedPoolBackend, poolKey, member string) in
 	return -1
 }
 
+// filterHealthySkipped drops skipped backends that became unhealthy while the
+// resident pass ran, preserving the remaining order and updating lastErr.
 func (p *Proxy) filterHealthySkipped(skipped []skippedPoolBackend, lastErr error) ([]skippedPoolBackend, error) {
 	kept := skipped[:0]
 	for _, entry := range skipped {

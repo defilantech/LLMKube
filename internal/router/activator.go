@@ -629,6 +629,8 @@ func (a *Activator) acquire(ctx context.Context, p *BackendPool, mode string, sk
 	}
 }
 
+// dedupeCandidateMembers preserves request order while dropping empty and
+// repeated members.
 func dedupeCandidateMembers(members []string) []string {
 	candidates := make([]string, 0, len(members))
 	seen := make(map[string]bool, len(members))
@@ -642,6 +644,8 @@ func dedupeCandidateMembers(members []string) []string {
 	return candidates
 }
 
+// stopAnyLoadedDelay releases the swapDelay timer owned by an AnyLoaded wait
+// before it is replaced or finished.
 func stopAnyLoadedDelay(delayTimer **time.Timer, delayC *<-chan time.Time) {
 	if *delayTimer == nil {
 		return
@@ -656,6 +660,8 @@ func stopAnyLoadedDelay(delayTimer **time.Timer, delayC *<-chan time.Time) {
 	*delayC = nil
 }
 
+// releaseAnyLoadedSlot returns member's in-flight count under a.mu and wakes
+// waiters when its unit goes idle.
 func (a *Activator) releaseAnyLoadedSlot(pr *poolRuntime, member string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -667,6 +673,8 @@ func (a *Activator) releaseAnyLoadedSlot(pr *poolRuntime, member string) {
 	}
 }
 
+// finishAnyLoadedWait returns target's waiting count under a.mu and schedules
+// a scale-down only when no candidate was chosen and nothing remains held.
 func (a *Activator) finishAnyLoadedWait(pr *poolRuntime, target, targetUnit, chosen string) {
 	a.mu.Lock()
 	pr.waiting[target]--
@@ -682,6 +690,9 @@ func (a *Activator) finishAnyLoadedWait(pr *poolRuntime, target, targetUnit, cho
 	a.mu.Unlock()
 }
 
+// switchAnyLoadedTarget transfers the held request's waiting registration
+// under a.mu when spec.activeMember removes the current target from the
+// allowed candidates, preserving the delay clock when both share a unit.
 func (a *Activator) switchAnyLoadedTarget(
 	pr *poolRuntime,
 	target, targetUnit *string,
@@ -692,12 +703,13 @@ func (a *Activator) switchAnyLoadedTarget(
 	delayC *<-chan time.Time,
 ) {
 	nextUnit := pr.unitOf(next)
+	sameUnit := nextUnit == *targetUnit
 	pr.waiting[*target]--
-	if pr.unitWaiting(*targetUnit) == 0 {
+	if !sameUnit && pr.unitWaiting(*targetUnit) == 0 {
 		delete(pr.waitingSince, *targetUnit)
 	}
 	a.observeWaiting(pr, *target)
-	if pr.unitWaiting(nextUnit) == 0 {
+	if !sameUnit && pr.unitWaiting(nextUnit) == 0 {
 		pr.waitingSince[nextUnit] = time.Now()
 	}
 	pr.waiting[next]++
@@ -708,6 +720,8 @@ func (a *Activator) switchAnyLoadedTarget(
 	stopAnyLoadedDelay(delayTimer, delayC)
 }
 
+// takeAnyLoadedResident claims the first allowed resident member's slot under
+// a.mu and counts the coalesced request.
 func (a *Activator) takeAnyLoadedResident(pr *poolRuntime, allowed []string) (string, bool) {
 	for _, m := range allowed {
 		if pr.availableResident(pr.unitOf(m)) {
@@ -719,6 +733,8 @@ func (a *Activator) takeAnyLoadedResident(pr *poolRuntime, allowed []string) (st
 	return "", false
 }
 
+// maybeStartAnyLoadedSwap starts the target load under a.mu only after its
+// unload set is idle and its swapDelay has elapsed.
 func (a *Activator) maybeStartAnyLoadedSwap(
 	pr *poolRuntime,
 	p *BackendPool,

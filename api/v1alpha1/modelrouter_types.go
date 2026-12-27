@@ -565,9 +565,11 @@ type RuleRoute struct {
 	// instead of queueing behind in-flight work. "AnyLoaded" skips every
 	// pooled backend whose member is not resident and serves the first
 	// resident member among Backends, even while that member is idle; only
-	// when none of the rule's backends is resident does it load the first
-	// eligible backend under Wait semantics. Non-pooled backends and
-	// same-model requests are unaffected.
+	// when none of the rule's backends served the request does it load the
+	// first eligible backend under Wait semantics; a resident member that
+	// answers 5xx or refuses a connection fails over and loads the next
+	// listed backend. Non-pooled backends and same-model requests are
+	// unaffected.
 	// +kubebuilder:validation:Enum=Wait;IfIdle;AnyLoaded
 	// +kubebuilder:default=Wait
 	// +optional
