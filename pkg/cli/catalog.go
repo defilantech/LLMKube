@@ -334,6 +334,8 @@ func runCatalogInfo(modelID string) error {
 	}
 	fmt.Printf("\n")
 
+	printCatalogRuntimeSettings(model)
+
 	if len(model.Tags) > 0 {
 		fmt.Printf("Tags: %s\n\n", strings.Join(model.Tags, ", "))
 	}
@@ -357,6 +359,42 @@ func runCatalogInfo(modelID string) error {
 	fmt.Printf("🔗 Source:   %s\n\n", model.Source)
 
 	return nil
+}
+
+// printCatalogRuntimeSettings shows what deploy will apply beyond the common
+// fields, and where the entry was run. It prints only what the entry sets, so
+// GGUF entries without these fields get no empty section.
+func printCatalogRuntimeSettings(model *Model) {
+	var settings [][2]string
+	add := func(label, value string) {
+		if value != "" {
+			settings = append(settings, [2]string{label + ":", value})
+		}
+	}
+	add("Files", strings.Join(model.Files, ", "))
+	if gpu := model.GPU; gpu != nil {
+		add("GPU Count", fmt.Sprint(gpu.Count))
+		if gpu.TensorParallelSize != nil {
+			add("Tensor Parallel", fmt.Sprint(*gpu.TensorParallelSize))
+		}
+	}
+	add("Served Name", model.ServedModelName)
+	if model.Parsers != nil {
+		add("Tool Parser", model.Parsers.ToolCall)
+		add("Reasoning Parser", model.Parsers.Reasoning)
+	}
+	add("Extra Args", strings.Join(model.ExtraArgs, " "))
+
+	if len(settings) > 0 {
+		fmt.Printf("Runtime Settings:\n")
+		for _, setting := range settings {
+			fmt.Printf("  %-17s %s\n", setting[0], setting[1])
+		}
+		fmt.Printf("\n")
+	}
+	if model.Validated != nil {
+		fmt.Printf("Validated: %s, LLMKube %s\n\n", model.Validated.Hardware, model.Validated.LLMKube)
+	}
 }
 
 func containsTag(tags []string, tag string) bool {

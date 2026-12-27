@@ -86,6 +86,9 @@ example:
     memory: 16Gi
 ```
 
+`catalog info` prints the runtime settings an entry defines, and its `validated`
+hardware and LLMKube version.
+
 `deploy` creates a safetensors Model with the source and file set, and an
 InferenceService with the selected runtime, GPU count, typed parser and tensor
 parallel settings, and runtime-specific context limit. The controller selects
@@ -118,3 +121,23 @@ the existing descriptive fields (size, tags, use cases, VRAM estimate, homepage)
 The current catalog retains its 17 GGUF entries; vLLM/SGLang seed entries still
 need hardware validation. Unit and API-server tests do not establish that a
 checkpoint loads or its parsers work on real requests.
+
+### Validating an entry
+
+1. Add the entry to `catalog.yaml` locally, run `make build-cli`, and deploy it
+   by its catalog ID with no overriding flags, so the run covers the entry as
+   written.
+2. Wait for the InferenceService to become Ready. If the entry sets
+   `served_model_name`, check that `/v1/models` lists it.
+3. Send a chat request. If the entry sets `parsers.tool_call`, send a request
+   with `tools` and check for structured `tool_calls` in the response. If it
+   sets `parsers.reasoning`, check that the reasoning is returned separately
+   from the answer.
+4. Send a prompt close to `context_size`, and record peak GPU memory for
+   `vram_estimate`.
+5. Fill in `validated` from that run: the GPU model and count, and the operator
+   version. Put the runtime image, driver version and request output in the pull
+   request.
+
+Settings copied from a model card, or a run on a different runtime, do not count
+as validation.

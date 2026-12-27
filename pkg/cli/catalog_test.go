@@ -18,6 +18,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -193,44 +194,104 @@ func TestAllModelsHaveValidFields(t *testing.T) {
 
 	for modelID, model := range catalog.Models {
 		t.Run(modelID, func(t *testing.T) {
-			// Verify required fields
-			requiredFields := map[string]string{
-				"name":         model.Name,
-				"description":  model.Description,
-				"size":         model.Size,
-				"source":       model.Source,
-				"quantization": model.Quantization,
-				"vram":         model.VRAMEstimate,
-				"homepage":     model.Homepage,
-				"cpu":          model.Resources.CPU,
-				"memory":       model.Resources.Memory,
-				"gpu_memory":   model.Resources.GPUMemory,
-			}
-
-			for fieldName, fieldValue := range requiredFields {
-				if fieldValue == "" {
-					t.Errorf("Model '%s' has empty %s field", modelID, fieldName)
-				}
-			}
-
-			// Verify numeric fields
-			if model.ContextSize <= 0 {
-				t.Errorf("Model '%s' has invalid context size: %d", modelID, model.ContextSize)
-			}
-
-			if model.GPULayers <= 0 {
-				t.Errorf("Model '%s' has invalid GPU layers: %d", modelID, model.GPULayers)
-			}
-
-			// Verify arrays
-			if len(model.UseCases) == 0 {
-				t.Errorf("Model '%s' has no use cases", modelID)
-			}
-
-			if len(model.Tags) == 0 {
-				t.Errorf("Model '%s' has no tags", modelID)
+			for _, problem := range catalogFieldProblems(model) {
+				t.Errorf("Model '%s' %s", modelID, problem)
 			}
 		})
+	}
+}
+
+// catalogFieldProblems lists what a shipped catalog entry is missing. The GPU
+// check depends on the runtime because the parser rejects gpu_layers on vLLM
+// and SGLang entries, so requiring it there would make them impossible to add.
+func catalogFieldProblems(model Model) []string {
+	var problems []string
+	for _, field := range []struct{ name, value string }{
+		{"name", model.Name},
+		{"description", model.Description},
+		{"size", model.Size},
+		{"source", model.Source},
+		{"quantization", model.Quantization},
+		{"vram", model.VRAMEstimate},
+		{"homepage", model.Homepage},
+		{"cpu", model.Resources.CPU},
+		{"memory", model.Resources.Memory},
+		{"gpu_memory", model.Resources.GPUMemory},
+	} {
+		if field.value == "" {
+			problems = append(problems, "has empty "+field.name+" field")
+		}
+	}
+	if model.ContextSize <= 0 {
+		problems = append(problems, fmt.Sprintf("has invalid context size: %d", model.ContextSize))
+	}
+	if model.Runtime == "llamacpp" {
+		if model.GPULayers <= 0 {
+			problems = append(problems, fmt.Sprintf("has invalid GPU layers: %d", model.GPULayers))
+		}
+	} else if model.GPU == nil || model.GPU.Count < 1 {
+		problems = append(problems, "has no GPU count")
+	}
+	if len(model.UseCases) == 0 {
+		problems = append(problems, "has no use cases")
+	}
+	if len(model.Tags) == 0 {
+		problems = append(problems, "has no tags")
+	}
+	return problems
+}
+
+// runtimeCatalogEntry is a complete entry with every runtime-specific field
+// set. The checkpoint is fictional: it exercises the schema, not a model.
+const runtimeCatalogEntry = `name: Runtime test
+description: Fixture
+size: 1B
+runtime: %s
+source: org/model
+files: ["*.safetensors", "*.json"]
+quantization: FP8
+context_size: 8192
+gpu: {count: 4, tensor_parallel_size: 2}
+served_model_name: chat
+parsers: {tool_call: hermes, reasoning: deepseek-r1}
+extra_args: ["--max-num-seqs", "64"]
+validated: {hardware: 4x test GPU, llmkube: 0.0.0-test}
+use_cases: [chat]
+resources: {cpu: "4", memory: 16Gi, gpu_memory: 24Gi}
+vram_estimate: 20GB
+tags: [test]
+homepage: https://example.com/model
+`
+
+func parseRuntimeCatalogEntry(t *testing.T, runtime string) Model {
+	t.Helper()
+	var model Model
+	if err := yaml.Unmarshal(fmt.Appendf(nil, runtimeCatalogEntry, runtime), &model); err != nil {
+		t.Fatal(err)
+	}
+	return model
+}
+
+func TestCatalogFieldProblemsByRuntime(t *testing.T) {
+	for _, runtime := range []string{"vllm", "sglang"} {
+		t.Run(runtime, func(t *testing.T) {
+			model := parseRuntimeCatalogEntry(t, runtime)
+			if problems := catalogFieldProblems(model); len(problems) != 0 {
+				t.Errorf("complete %s entry reported problems: %v", runtime, problems)
+			}
+			model.GPU = nil
+			if problems := catalogFieldProblems(model); len(problems) != 1 {
+				t.Errorf("%s entry without a GPU count: problems = %v, want one", runtime, problems)
+			}
+		})
+	}
+	model, err := GetModel("llama-3.1-8b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.GPULayers = 0
+	if problems := catalogFieldProblems(*model); len(problems) != 1 {
+		t.Errorf("llamacpp entry without GPU layers: problems = %v, want one", problems)
 	}
 }
 
@@ -625,6 +686,87 @@ func TestRunCatalogInfoLlama70BContext(t *testing.T) {
 	for _, want := range []string{"Context Size:    8,192 tokens", "VRAM Estimate:   45-55GB"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("catalog info missing %q", want)
+		}
+	}
+}
+
+func captureCatalogInfo(t *testing.T, modelID string) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	infoErr := runCatalogInfo(modelID)
+	_ = w.Close()
+	os.Stdout = old
+	if infoErr != nil {
+		t.Fatalf("runCatalogInfo error: %v", infoErr)
+	}
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(r); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+func TestRunCatalogInfoRuntimeSettings(t *testing.T) {
+	old := catalogInstance
+	t.Cleanup(func() { catalogInstance = old })
+	for _, runtime := range []string{"vllm", "sglang"} {
+		t.Run(runtime, func(t *testing.T) {
+			catalogInstance = &Catalog{Models: map[string]Model{
+				"runtime-test": parseRuntimeCatalogEntry(t, runtime),
+			}}
+			output := captureCatalogInfo(t, "runtime-test")
+			for _, want := range []string{
+				"Runtime Settings:\n",
+				"  Files:            *.safetensors, *.json\n",
+				"  GPU Count:        4\n",
+				"  Tensor Parallel:  2\n",
+				"  Served Name:      chat\n",
+				"  Tool Parser:      hermes\n",
+				"  Reasoning Parser: deepseek-r1\n",
+				"  Extra Args:       --max-num-seqs 64\n",
+				"Validated: 4x test GPU, LLMKube 0.0.0-test\n",
+			} {
+				if !strings.Contains(output, want) {
+					t.Errorf("catalog info missing %q in:\n%s", want, output)
+				}
+			}
+		})
+	}
+}
+
+func TestRunCatalogInfoOmitsUnsetRuntimeSettings(t *testing.T) {
+	old := catalogInstance
+	t.Cleanup(func() { catalogInstance = old })
+
+	// No shipped GGUF entry sets these fields, so its output has no such section.
+	output := captureCatalogInfo(t, "llama-3.1-8b")
+	for _, unwanted := range []string{"Runtime Settings:", "Validated:"} {
+		if strings.Contains(output, unwanted) {
+			t.Errorf("llama.cpp catalog info must not show %q", unwanted)
+		}
+	}
+
+	model := parseRuntimeCatalogEntry(t, "vllm")
+	model.GPU.TensorParallelSize = nil
+	model.ServedModelName = ""
+	model.Parsers = nil
+	model.ExtraArgs = nil
+	model.Validated = nil
+	catalogInstance = &Catalog{Models: map[string]Model{"runtime-test": model}}
+	output = captureCatalogInfo(t, "runtime-test")
+	if !strings.Contains(output, "  GPU Count:        4\n") {
+		t.Errorf("catalog info missing the GPU count in:\n%s", output)
+	}
+	for _, unwanted := range []string{
+		"Tensor Parallel:", "Served Name:", "Tool Parser:", "Reasoning Parser:", "Extra Args:", "Validated:",
+	} {
+		if strings.Contains(output, unwanted) {
+			t.Errorf("catalog info must omit unset %q", unwanted)
 		}
 	}
 }
