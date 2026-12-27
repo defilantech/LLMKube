@@ -1192,6 +1192,11 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 	var last *Backend
 	skipped := make([]skippedPoolBackend, 0)
 	skippedSeen := make(map[string]bool)
+	flowActive := p.flow != nil && p.cfg.Policy.FlowControl != nil
+	var flowReq flowRequest
+	if flowActive {
+		flowReq = classifyFlowRequest(p.cfg.Policy.FlowControl, dec, headers)
+	}
 	tracer := otel.Tracer("model_router.dispatch")
 	for i, name := range p.dispatchOrder(dec) {
 		if err := ctx.Err(); err != nil {
@@ -1214,12 +1219,53 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 			lastErr = fmt.Errorf("backend %q marked unhealthy", name)
 			continue
 		}
-		resp, err, release, cancel := p.attemptBackend(ctx, tracer, dec, b, headers, body, path, i)
+		pooled := b.Pool != nil && p.activator != nil
+		var holdDeadline time.Time
+		var release func()
+		if pooled {
+			holdDeadline = time.Now().Add(resolveSwapBudget(b.Pool, p.disp.ResponseHeaderTimeout()))
+			holdCtx, holdCancel := context.WithDeadline(ctx, holdDeadline)
+			rel, aerr := p.activator.acquire(holdCtx, b.Pool, dec.PoolActivation, false)
+			holdCancel()
+			if aerr != nil {
+				if errors.Is(aerr, ErrNoResidentMember) {
+					// Skipping an unloaded member is not a backend failure: no
+					// health refresh, quarantine, or busy-skip accounting.
+					if !skippedSeen[name] {
+						skippedSeen[name] = true
+						skipped = append(skipped, skippedPoolBackend{b: b, depth: i})
+					}
+					continue
+				}
+				p.refreshBackendHealth(name)
+				lastErr = aerr
+				continue
+			}
+			release = rel
+		}
+		flowRelease, ferr := p.admitFlow(ctx, name, flowActive, flowReq, release)
+		if ferr != nil {
+			var rej *flowRejectionError
+			if errors.As(ferr, &rej) {
+				return last, nil, ferr
+			}
+			lastErr = ferr
+			continue
+		}
+		reacquire := func(rehold bool) (func(), error) {
+			hctx, cancel := context.WithDeadline(ctx, holdDeadline)
+			defer cancel()
+			return p.activator.acquire(hctx, b.Pool, dec.PoolActivation, rehold)
+		}
+		canRetry := pooled && dec.PoolActivation != PoolActivationIfIdle
+		resp, err, rel, cancel := p.attemptBackendWithRelease(ctx, tracer, dec, b, headers, body, path, i,
+			release, reacquire, canRetry, holdDeadline)
 		if err != nil {
+			if flowRelease != nil {
+				flowRelease()
+			}
 			if errors.Is(err, ErrNoResidentMember) {
-				// Skipping an unloaded member is not a backend failure: no
-				// health refresh, quarantine, or busy-skip accounting.
-				if b.Pool != nil && !skippedSeen[name] {
+				if !skippedSeen[name] {
 					skippedSeen[name] = true
 					skipped = append(skipped, skippedPoolBackend{b: b, depth: i})
 				}
@@ -1232,8 +1278,11 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 		if resp.StatusCode >= 500 {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if release != nil {
-				release()
+			if rel != nil {
+				rel()
+			}
+			if flowRelease != nil {
+				flowRelease()
 			}
 			cancel()
 			p.refreshBackendHealth(name)
@@ -1245,8 +1294,11 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 			continue
 		}
 		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() {
-			if release != nil {
-				release()
+			if rel != nil {
+				rel()
+			}
+			if flowRelease != nil {
+				flowRelease()
 			}
 			cancel()
 		}}
@@ -1254,6 +1306,28 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 	}
 
 	return p.dispatchAnyLoadedSkipped(ctx, dec, headers, body, path, tracer, skipped, lastErr, last)
+}
+
+func (p *Proxy) admitFlow(ctx context.Context, backend string, active bool, req flowRequest, releasePool func()) (func(), error) {
+	if !active || !p.flow.bounded(backend) {
+		return nil, nil
+	}
+	releaseSlot, err := p.flow.admit(ctx, backend, req.priority, req.tenant)
+	if err != nil {
+		if releasePool != nil {
+			releasePool()
+		}
+		return nil, err
+	}
+	if !p.disp.IsHealthy(backend) {
+		releaseSlot()
+		if releasePool != nil {
+			releasePool()
+		}
+		p.updateBackendHealthMetrics(backend, false)
+		return nil, fmt.Errorf("backend %q marked unhealthy", backend)
+	}
+	return releaseSlot, nil
 }
 
 // skippedMemberIndex returns the position of member's skipped entry in the
@@ -1297,6 +1371,11 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 	lastErr error,
 	last *Backend,
 ) (*Backend, *http.Response, error) {
+	flowActive := p.flow != nil && p.cfg.Policy.FlowControl != nil
+	var flowReq flowRequest
+	if flowActive {
+		flowReq = classifyFlowRequest(p.cfg.Policy.FlowControl, dec, headers)
+	}
 	for len(skipped) > 0 {
 		if err := ctx.Err(); err != nil {
 			return last, nil, err
@@ -1363,6 +1442,15 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 		chosen := skipped[idx]
 		skipped = append(skipped[:idx], skipped[idx+1:]...)
 		last = chosen.b
+		flowRelease, ferr := p.admitFlow(ctx, chosen.b.Name, flowActive, flowReq, release)
+		if ferr != nil {
+			var rej *flowRejectionError
+			if errors.As(ferr, &rej) {
+				return last, nil, ferr
+			}
+			lastErr = ferr
+			continue
+		}
 		reacquire := func(rehold bool) (func(), error) {
 			hctx, cancel := context.WithDeadline(ctx, holdDeadline)
 			defer cancel()
@@ -1371,6 +1459,9 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 		resp, err, rel, cancel := p.attemptBackendWithRelease(ctx, tracer, dec, chosen.b,
 			headers, body, path, chosen.depth, release, reacquire, true, holdDeadline)
 		if err != nil {
+			if flowRelease != nil {
+				flowRelease()
+			}
 			p.refreshBackendHealth(chosen.b.Name)
 			lastErr = err
 			continue
@@ -1380,6 +1471,9 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 			_ = resp.Body.Close()
 			if rel != nil {
 				rel()
+			}
+			if flowRelease != nil {
+				flowRelease()
 			}
 			cancel()
 			p.refreshBackendHealth(chosen.b.Name)
@@ -1393,6 +1487,9 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: func() {
 			if rel != nil {
 				rel()
+			}
+			if flowRelease != nil {
+				flowRelease()
 			}
 			cancel()
 		}}

@@ -472,6 +472,7 @@ func (b *flowBackend) removeWaiterLocked(w *flowWaiter) {
 	}
 	for i, cand := range tenantQ.waiters {
 		if cand == w {
+			tenantQ.waiters[i] = nil
 			tenantQ.waiters = append(tenantQ.waiters[:i], tenantQ.waiters[i+1:]...)
 			b.queued--
 			b.depth[w.rank]--
@@ -572,6 +573,7 @@ func (q *flowTierQueue) pop() *flowWaiter {
 		return q.pop()
 	}
 	w := tenantQ.waiters[0]
+	tenantQ.waiters[0] = nil
 	tenantQ.waiters = tenantQ.waiters[1:]
 	if len(tenantQ.waiters) == 0 {
 		delete(q.tenants, tenant)
@@ -606,6 +608,7 @@ func (q *flowTierQueue) popNewest() *flowWaiter {
 	tenantQ := q.tenants[newestTenant]
 	for i, cand := range tenantQ.waiters {
 		if cand == newest {
+			tenantQ.waiters[i] = nil
 			tenantQ.waiters = append(tenantQ.waiters[:i], tenantQ.waiters[i+1:]...)
 			break
 		}

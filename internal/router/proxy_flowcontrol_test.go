@@ -95,7 +95,11 @@ func (b *flowTestBackend) release() {
 
 func (b *flowTestBackend) waitArrived(t *testing.T) {
 	t.Helper()
-	const id = "hold"
+	b.waitArrivedID(t, "hold")
+}
+
+func (b *flowTestBackend) waitArrivedID(t *testing.T, id string) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		b.mu.Lock()
@@ -970,4 +974,315 @@ func TestFlowControlUnboundedBackendBypass(t *testing.T) {
 	if res := awaitFlow(t, hold, "hold"); res.status != http.StatusOK {
 		t.Fatalf("hold status = %d, want 200", res.status)
 	}
+}
+
+func startAnyLoadedFlowServer(t *testing.T, hp *anyLoadedProxy) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(hp.handler)
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	return srv
+}
+
+func waitFlowDepthFor(t *testing.T, router, backend, priority string, want float64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := testutil.ToFloat64(prommetrics.RouterFlowControlQueueDepth.WithLabelValues(router, backend, priority))
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue depth %s/%s/%s = %v, want %v", router, backend, priority, got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func flowBackendCounts(p *Proxy, name string) (active, queued int) {
+	if p.flow == nil {
+		return 0, 0
+	}
+	b := p.flow.backends[name]
+	if b == nil {
+		return 0, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.active, b.queued
+}
+
+func anyLoadedRuntimeCounts(hp *anyLoadedProxy, poolName, member string) (inflight, waiting int) {
+	hp.act.mu.Lock()
+	defer hp.act.mu.Unlock()
+	pr := hp.act.pools["lab/"+poolName]
+	if pr == nil {
+		return 0, 0
+	}
+	return pr.inflight[member], pr.waiting[member]
+}
+
+func waitAnyLoadedFlowState(t *testing.T, hp *anyLoadedProxy, poolName string, wantInflight, wantFlowActive int) {
+	t.Helper()
+	const (
+		member  = "coder"
+		backend = "coder"
+	)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		inflight, waiting := anyLoadedRuntimeCounts(hp, poolName, member)
+		active, queued := flowBackendCounts(hp.proxy, backend)
+		if inflight == wantInflight && waiting == 0 && active == wantFlowActive && queued == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool %s member %s inflight=%d waiting=%d; flow backend %s active=%d queued=%d; want inflight=%d waiting=0 active=%d queued=0",
+				poolName, member, inflight, waiting, backend, active, queued, wantInflight, wantFlowActive)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func anyLoadedFlowConfig(poolName, addr string, fc *FlowControl) *Config {
+	const member = "coder"
+	pool := anyLoadedTestPool(poolName, []string{member}, 2*time.Second, 0)
+	return &Config{
+		Backends: []Backend{{
+			Name: member, Tier: "local", Address: addr,
+			InferenceService: member, Pool: pool(member),
+		}},
+		Rules:        []Rule{anyLoadedRule("flow", []string{"m"}, []string{member}, PoolActivationAnyLoaded)},
+		DefaultRoute: member,
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "header-only"},
+			FlowControl:    fc,
+		},
+	}
+}
+
+func TestFlowControlAnyLoadedResidentPriorityQueueSheds(t *testing.T) {
+	judgeBE := newFlowTestBackend(t, "hold")
+	coderBE := newFlowTestBackend(t)
+	fake := newFakeMemberController()
+	fake.setPhase("judge", modelReadyPhase)
+	pool := anyLoadedTestPool("fc-anyloaded-priority", []string{"coder", "judge"}, 2*time.Second, 0)
+	route := RuleRoute{Backends: []string{"coder", "judge"}, PoolActivation: PoolActivationAnyLoaded}
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "coder", Tier: "local", Address: coderBE.srv.URL, InferenceService: "coder", Pool: pool("coder")},
+			{Name: "judge", Tier: "local", Address: judgeBE.srv.URL, InferenceService: "judge", Pool: pool("judge")},
+		},
+		Rules: []Rule{
+			{Name: "batch", Match: RuleMatch{Headers: map[string]string{"X-Job-Class": "batch"}}, Route: route, Priority: FlowPriorityBatch},
+			{Name: "critical", Match: RuleMatch{Headers: map[string]string{"X-Job-Class": "critical"}}, Route: route, Priority: FlowPriorityCritical},
+			{Name: "interactive", Match: RuleMatch{Headers: map[string]string{"X-Job-Class": "interactive"}}, Route: route, Priority: FlowPriorityInteractive},
+		},
+		DefaultRoute: "judge",
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "header-only"},
+			FlowControl: &FlowControl{
+				MaxWait:  5 * time.Second,
+				Backends: []FlowBackend{{Name: "judge", MaxConcurrent: 1, MaxQueueDepth: 1}},
+			},
+		},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, "fc-anyloaded-priority")
+	srv := startAnyLoadedFlowServer(t, hp)
+	routerName := hp.proxy.routerName
+
+	hold := startFlowRequest(context.Background(), srv.URL, "hold", map[string]string{"X-Job-Class": "interactive"})
+	judgeBE.waitArrivedID(t, "hold")
+
+	batch1 := startFlowRequest(context.Background(), srv.URL, "batch1", map[string]string{"X-Job-Class": "batch"})
+	waitFlowDepthFor(t, routerName, "judge", FlowPriorityBatch, 1)
+
+	batch2 := startFlowRequest(context.Background(), srv.URL, "batch2", map[string]string{"X-Job-Class": "batch"})
+	res := awaitFlow(t, batch2, "batch2")
+	if res.status != http.StatusTooManyRequests || res.retryAfter != flowControlRetryAfterSeconds {
+		t.Fatalf("batch2 = %d Retry-After %q, want 429 Retry-After %q", res.status, res.retryAfter, flowControlRetryAfterSeconds)
+	}
+
+	critical := startFlowRequest(context.Background(), srv.URL, "critical", map[string]string{"X-Job-Class": "critical"})
+	res = awaitFlow(t, batch1, "batch1")
+	if res.status != http.StatusTooManyRequests || res.retryAfter != flowControlRetryAfterSeconds {
+		t.Fatalf("evicted batch1 = %d Retry-After %q, want 429 Retry-After %q", res.status, res.retryAfter, flowControlRetryAfterSeconds)
+	}
+	waitFlowDepthFor(t, routerName, "judge", FlowPriorityCritical, 1)
+	waitFlowDepthFor(t, routerName, "judge", FlowPriorityBatch, 0)
+
+	judgeBE.release()
+	if res := awaitFlow(t, hold, "hold"); res.status != http.StatusOK {
+		t.Fatalf("hold status = %d, want 200", res.status)
+	}
+	if res := awaitFlow(t, critical, "critical"); res.status != http.StatusOK {
+		t.Fatalf("critical status = %d, want 200", res.status)
+	}
+	if got := judgeBE.arrivedIDs(); strings.Join(got, ",") != "hold,critical" {
+		t.Fatalf("judge arrivals = %v, want [hold critical]", got)
+	}
+	if got := coderBE.arrivedIDs(); len(got) != 0 {
+		t.Fatalf("coder arrivals = %v, want none (non-resident must be skipped)", got)
+	}
+	if got := fake.activateCount("coder"); got != 0 {
+		t.Errorf("coder activate count = %d, want 0", got)
+	}
+}
+
+func TestFlowControlAnyLoadedSkipsNonResidentBackendQueue(t *testing.T) {
+	coderBE := newFakeBackend(t)
+	judgeBE := newFakeBackend(t)
+	fake := newFakeMemberController()
+	fake.setPhase("judge", modelReadyPhase)
+	pool := anyLoadedTestPool("fc-anyloaded-skip", []string{"coder", "judge"}, 2*time.Second, 0)
+	routerName := "fc-anyloaded-skip"
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "coder", Tier: "local", Address: coderBE.URL(), InferenceService: "coder", Pool: pool("coder")},
+			{Name: "judge", Tier: "local", Address: judgeBE.URL(), InferenceService: "judge", Pool: pool("judge")},
+		},
+		Rules:        []Rule{anyLoadedRule("misc", []string{"misc"}, []string{"coder", "judge"}, PoolActivationAnyLoaded)},
+		DefaultRoute: "judge",
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "header-only"},
+			FlowControl: &FlowControl{
+				MaxWait:  time.Second,
+				Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 0}},
+			},
+		},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, routerName)
+	rel, err := hp.proxy.flow.admit(context.Background(), "coder", FlowPriorityInteractive, "")
+	if err != nil {
+		t.Fatalf("occupy coder flow slot: %v", err)
+	}
+	defer rel()
+
+	rec := anyLoadedRequest(hp.handler, "misc")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if judgeBE.calls.Load() != 1 || coderBE.calls.Load() != 0 {
+		t.Errorf("calls coder=%d judge=%d, want 0/1", coderBE.calls.Load(), judgeBE.calls.Load())
+	}
+	if got := fake.activateCount("coder"); got != 0 {
+		t.Errorf("coder activate count = %d, want 0", got)
+	}
+	active, queued := flowBackendCounts(hp.proxy, "coder")
+	if active != 1 || queued != 0 {
+		t.Errorf("coder flow active=%d queued=%d, want 1/0 (only the seeded slot)", active, queued)
+	}
+}
+
+func TestFlowControlAnyLoadedColdPoolLoadReleasesSlots(t *testing.T) {
+	t.Run("shed", func(t *testing.T) {
+		backend := newFakeBackend(t)
+		poolName := "fc-anyloaded-p2-shed"
+		routerName := "fc-anyloaded-p2-shed"
+		fc := &FlowControl{
+			MaxWait:  time.Second,
+			Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 0}},
+		}
+		hp := newAnyLoadedProxy(t, anyLoadedFlowConfig(poolName, backend.URL(), fc), newFakeMemberController(), routerName)
+		srv := startAnyLoadedFlowServer(t, hp)
+		rel, err := hp.proxy.flow.admit(context.Background(), "coder", FlowPriorityInteractive, "")
+		if err != nil {
+			t.Fatalf("occupy coder flow slot: %v", err)
+		}
+		defer rel()
+
+		res := awaitFlow(t, startFlowRequest(context.Background(), srv.URL, "req", nil), "shed")
+		if res.status != http.StatusTooManyRequests || res.retryAfter != flowControlRetryAfterSeconds {
+			t.Fatalf("status = %d Retry-After %q, want 429 Retry-After %q", res.status, res.retryAfter, flowControlRetryAfterSeconds)
+		}
+		if backend.calls.Load() != 0 {
+			t.Errorf("backend calls = %d, want 0 on shed", backend.calls.Load())
+		}
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 1)
+		rel()
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		backend := newFakeBackend(t)
+		poolName := "fc-anyloaded-p2-timeout"
+		routerName := "fc-anyloaded-p2-timeout"
+		fc := &FlowControl{
+			MaxWait:  150 * time.Millisecond,
+			Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 1}},
+		}
+		hp := newAnyLoadedProxy(t, anyLoadedFlowConfig(poolName, backend.URL(), fc), newFakeMemberController(), routerName)
+		srv := startAnyLoadedFlowServer(t, hp)
+		rel, err := hp.proxy.flow.admit(context.Background(), "coder", FlowPriorityInteractive, "")
+		if err != nil {
+			t.Fatalf("occupy coder flow slot: %v", err)
+		}
+		defer rel()
+
+		res := awaitFlow(t, startFlowRequest(context.Background(), srv.URL, "req", nil), "timeout")
+		if res.status != http.StatusServiceUnavailable || res.retryAfter != flowControlRetryAfterSeconds {
+			t.Fatalf("status = %d Retry-After %q, want 503 Retry-After %q", res.status, res.retryAfter, flowControlRetryAfterSeconds)
+		}
+		if backend.calls.Load() != 0 {
+			t.Errorf("backend calls = %d, want 0 on timeout", backend.calls.Load())
+		}
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 1)
+		rel()
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
+	})
+
+	t.Run("5xx", func(t *testing.T) {
+		backend := newFakeBackend(t)
+		backend.status.Store(http.StatusInternalServerError)
+		poolName := "fc-anyloaded-p2-5xx"
+		routerName := "fc-anyloaded-p2-5xx"
+		fc := &FlowControl{
+			MaxWait:  time.Second,
+			Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 0}},
+		}
+		hp := newAnyLoadedProxy(t, anyLoadedFlowConfig(poolName, backend.URL(), fc), newFakeMemberController(), routerName)
+		srv := startAnyLoadedFlowServer(t, hp)
+
+		res := awaitFlow(t, startFlowRequest(context.Background(), srv.URL, "req", nil), "5xx")
+		if res.status != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502: %s", res.status, res.body)
+		}
+		if backend.calls.Load() != 1 {
+			t.Errorf("backend calls = %d, want 1", backend.calls.Load())
+		}
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
+	})
+
+	t.Run("close", func(t *testing.T) {
+		backend := newFlowTestBackend(t, "stream")
+		poolName := "fc-anyloaded-p2-close"
+		routerName := "fc-anyloaded-p2-close"
+		fc := &FlowControl{
+			MaxWait:  time.Second,
+			Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 0}},
+		}
+		hp := newAnyLoadedProxy(t, anyLoadedFlowConfig(poolName, backend.srv.URL, fc), newFakeMemberController(), routerName)
+		srv := startAnyLoadedFlowServer(t, hp)
+
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions",
+			strings.NewReader(`{"model":"m","stream":true}`))
+		if err != nil {
+			t.Fatalf("stream request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Test-Id", "stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("stream request: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		backend.waitArrivedID(t, "stream")
+		waitAnyLoadedFlowState(t, hp, poolName, 1, 1)
+
+		backend.release()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
+	})
 }
