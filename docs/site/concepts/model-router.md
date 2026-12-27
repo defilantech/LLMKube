@@ -592,7 +592,8 @@ spec:
 
 - two pools would share one picker (`MultipleInferencePoolsUnsupported`), which is what the default does when backends reference more than one `InferenceService`; the same reason covers two `InferenceService` names that compile to one pool name, such as `glm.53` and `glm-53`;
 - two backends on the same `InferenceService` name different pickers (`ConflictingEndpointPicker`);
-- a pool has no picker at all (`EndpointPickerRequired`).
+- a pool has no picker at all (`EndpointPickerRequired`);
+- `agentGatewayRef.namespace` is outside the namespaces a [namespace-scoped install](/docs/guides/namespace-scoped-install) watches (`GatewayNamespaceNotWatched`). This applies to `routing: Model` too.
 
 The pickers are yours to run; LLMKube references them by Service name and port in the router's namespace. A backend without its own picker uses the picker another backend on the same `InferenceService` names, and only then the router default.
 

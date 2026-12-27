@@ -87,7 +87,10 @@ the list also skip the ModelRouter and GPUQuota admission checks.
 
 A reference that crosses namespaces works only when both ends are listed:
 
-- a ModelRouter whose `spec.agentGatewayRef.namespace` names another namespace
+- a ModelRouter whose `spec.agentGatewayRef.namespace` names another namespace.
+  If that namespace is not listed, the router reports `AgentGatewayReady=False`
+  with reason `GatewayNamespaceNotWatched`, and the message names the namespace
+  to add to `controllerManager.watchNamespaces`.
 - a LoRAAdapter whose `spec.inferenceServiceRef.namespace` names another namespace
 - a GPUQuota whose `namespaceRef` or `selector` covers another namespace.
   Usage in a namespace outside the list is not counted: the quota's status
