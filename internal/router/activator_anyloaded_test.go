@@ -160,6 +160,37 @@ func TestActivatorAnyLoadedPinned(t *testing.T) {
 	}
 }
 
+func TestActivatorAnyLoadedPinSkipsResidentReconcileWhenNoCandidateAllowed(t *testing.T) {
+	fake := newFakeMemberController()
+	fake.setPhase("judge", modelReadyPhase)
+	a := NewActivator(context.Background(), fake, "r-pin-no-reconcile", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pool := anyLoadedPool("pin-no-reconcile", "coder", "coder", "judge")
+	rel, err := a.Acquire(ctx, anyLoadedPool("pin-no-reconcile", "judge", "coder", "judge"))
+	if err != nil {
+		t.Fatalf("seed resident judge: %v", err)
+	}
+	rel()
+	a.mu.Lock()
+	pr := a.pools["lab/pin-no-reconcile"]
+	pr.residentCheckedAt = time.Time{}
+	pr.pinCheckedAt = time.Time{}
+	a.mu.Unlock()
+	fake.setActiveMember("judge", nil)
+	servingReads := 0
+	fake.onServing = func(string) { servingReads++ }
+	if _, _, _, err := a.acquireAnyLoaded(ctx, pool, []string{"coder"}); !errors.Is(err, ErrPoolPinned) {
+		t.Fatalf("acquireAnyLoaded with no allowed candidate: err = %v, want ErrPoolPinned", err)
+	}
+	fake.mu.Lock()
+	got := servingReads
+	fake.mu.Unlock()
+	if got != 0 {
+		t.Errorf("Serving read %d times before pin refusal, want 0", got)
+	}
+}
+
 func TestAcquirePoolCandidatesServesResidentCandidateInOrder(t *testing.T) {
 	fake := newFakeMemberController()
 	fake.setPhase("judge", modelReadyPhase)

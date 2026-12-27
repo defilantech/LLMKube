@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
 )
 
 func anyLoadedTestPool(name string, members []string, budget, delay time.Duration) func(string) *BackendPool {
@@ -195,6 +197,85 @@ func TestProxyPoolAnyLoadedLoadsWhenIncumbentOutsideRuleBusy(t *testing.T) {
 	}
 	if got := fake.activateCount("coder"); got != 1 {
 		t.Errorf("coder activate count = %d, want 1", got)
+	}
+}
+
+func TestProxyPoolAnyLoadedSkipsBackendQuarantinedBeforeLoadPass(t *testing.T) {
+	coderBackend := newFakeBackend(t)
+	fake := newFakeMemberController()
+	pool := anyLoadedTestPool("anyloaded-unhealthy", []string{"coder"}, 2*time.Second, 0)
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "coder", Tier: "local", Address: coderBackend.URL(), InferenceService: "coder", Pool: pool("coder")},
+		},
+		Rules:        []Rule{anyLoadedRule("misc", []string{"misc"}, []string{"coder"}, PoolActivationAnyLoaded)},
+		DefaultRoute: "coder",
+		Policy:       Policy{Classification: ClassificationPolicy{Mode: "header-only"}},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, "r-anyloaded-unhealthy")
+	backend := hp.proxy.matcher.BackendByName("coder")
+	if backend == nil {
+		t.Fatal("coder backend not configured")
+	}
+	hp.proxy.disp.MarkUnhealthy("coder")
+	_, resp, err := hp.proxy.dispatchAnyLoadedSkipped(context.Background(), &MatchResult{}, nil, nil,
+		"/v1/chat/completions", otel.Tracer("test"), []skippedPoolBackend{{b: backend}}, nil, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "marked unhealthy") {
+		t.Fatalf("err = %v, want marked unhealthy", err)
+	}
+	if got := fake.activateCount("coder"); got != 0 {
+		t.Errorf("coder activate count = %d, want 0 for quarantined backend", got)
+	}
+	if got := coderBackend.calls.Load(); got != 0 {
+		t.Errorf("coder calls = %d, want 0 for quarantined backend", got)
+	}
+}
+
+func TestProxyPoolAnyLoadedHoldBudgetNotMultipliedAcrossCandidates(t *testing.T) {
+	coderBackend := newFakeBackend(t)
+	judgeBackend := newFakeBackend(t)
+	criticBackend := newFakeBackend(t)
+	fake := newFakeMemberController()
+	fake.setPhase("gemma", modelReadyPhase)
+	budget := 400 * time.Millisecond
+	pool := anyLoadedTestPool("anyloaded-budget", []string{"coder", "judge", "critic", "gemma"}, budget, 0)
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "coder", Tier: "local", Address: coderBackend.URL(), InferenceService: "coder", Pool: pool("coder")},
+			{Name: "judge", Tier: "local", Address: judgeBackend.URL(), InferenceService: "judge", Pool: pool("judge")},
+			{Name: "critic", Tier: "local", Address: criticBackend.URL(), InferenceService: "critic", Pool: pool("critic")},
+		},
+		Rules:        []Rule{anyLoadedRule("misc", []string{"misc"}, []string{"coder", "judge", "critic"}, PoolActivationAnyLoaded)},
+		DefaultRoute: "coder",
+		Policy:       Policy{Classification: ClassificationPolicy{Mode: "header-only"}},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, "r-anyloaded-budget")
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), time.Second)
+	defer seedCancel()
+	gemmaRel, err := hp.act.Acquire(seedCtx, pool("gemma"))
+	if err != nil {
+		t.Fatalf("seed busy gemma: %v", err)
+	}
+	defer gemmaRel()
+
+	start := time.Now()
+	rec := anyLoadedRequest(hp.handler, "misc")
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed < budget/2 {
+		t.Errorf("request failed in %v; must hold for the busy incumbent", elapsed)
+	}
+	if elapsed >= 2*budget {
+		t.Errorf("request failed in %v, want under %v: each candidate must not restart the swap budget", elapsed, 2*budget)
+	}
+	if coderBackend.calls.Load()+judgeBackend.calls.Load()+criticBackend.calls.Load() != 0 {
+		t.Errorf("calls coder=%d judge=%d critic=%d, want 0",
+			coderBackend.calls.Load(), judgeBackend.calls.Load(), criticBackend.calls.Load())
 	}
 }
 

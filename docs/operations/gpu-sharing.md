@@ -774,7 +774,9 @@ It then attempts the skipped backends in order under the normal `Wait` rules:
 the pool's idle gate, `swapDelay`, `swapBudget`, `spec.activeMember`, groups
 and `residentSets` apply as before. A failed attempt falls through to the next
 skipped backend, and a backend that fails after serving a response or refusing
-a connection falls back the same way. While the request waits for a load, if
+a connection falls back the same way. When a hold runs out of `swapBudget`, the
+request fails instead of starting another full-budget hold for a different
+candidate of the same pool. While the request waits for a load, if
 another request makes a skipped member of the same ModelPool resident, this
 request is served by that resident member instead of swapping away from it.
 Candidates from different ModelPools remain independent: a resident in one

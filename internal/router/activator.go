@@ -439,8 +439,11 @@ func (a *Activator) Acquire(ctx context.Context, p *BackendPool) (func(), error)
 // PoolActivationIfIdle a cross-model request whose incumbent is busy returns
 // ErrIncumbentBusy at once instead of being held: a swap is only ever started
 // when the incumbent is idle, so the request can be served on whichever member
-// is warm. A swap already in flight is still waited on in both modes, because
-// the incumbent is unloading and cannot serve the request either way.
+// is warm. Under PoolActivationAnyLoaded a target that is not resident returns
+// ErrNoResidentMember at once without starting a swap, so the caller can serve
+// another listed resident member; the load phase uses acquireAnyLoaded. A swap
+// already in flight is waited on in Wait and IfIdle modes, because the
+// incumbent is unloading and cannot serve the request either way.
 func (a *Activator) AcquireWithMode(ctx context.Context, p *BackendPool, mode string) (func(), error) {
 	return a.acquire(ctx, p, mode, false)
 }
@@ -763,13 +766,13 @@ func (a *Activator) acquireAnyLoaded(ctx context.Context, p *BackendPool, member
 	pr.groups = p.Groups
 	pr.residentSets = p.ResidentSets
 	a.refreshPin(ctx, pr)
-	if rerr := a.reconcileResident(ctx, pr, p); rerr != nil {
-		a.logger.Warn("model pool resident reconcile failed", "pool", pr.pool, "error", rerr)
-	}
 	allowed := pr.allowedCandidates(candidates)
 	if len(allowed) == 0 {
 		a.mu.Unlock()
 		return "", nil, "", ErrPoolPinned
+	}
+	if rerr := a.reconcileResident(ctx, pr, p); rerr != nil {
+		a.logger.Warn("model pool resident reconcile failed", "pool", pr.pool, "error", rerr)
 	}
 	target := allowed[0]
 	targetUnit := pr.unitOf(target)

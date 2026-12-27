@@ -1202,6 +1202,31 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 	return p.dispatchAnyLoadedSkipped(ctx, dec, headers, body, path, tracer, skipped, lastErr, last)
 }
 
+// filterHealthySkipped drops skipped backends that became unhealthy while the
+// resident pass ran, preserving the remaining order and updating lastErr.
+func skippedMemberIndex(skipped []skippedPoolBackend, poolKey, member string) int {
+	for i, entry := range skipped {
+		if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey &&
+			entry.b.Pool.Member == member {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *Proxy) filterHealthySkipped(skipped []skippedPoolBackend, lastErr error) ([]skippedPoolBackend, error) {
+	kept := skipped[:0]
+	for _, entry := range skipped {
+		if !p.disp.IsHealthy(entry.b.Name) {
+			p.updateBackendHealthMetrics(entry.b.Name, false)
+			lastErr = fmt.Errorf("backend %q marked unhealthy", entry.b.Name)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept, lastErr
+}
+
 // dispatchAnyLoadedSkipped attempts the skipped pooled backends after the
 // resident pass served nothing, using acquireAnyLoaded per pool so a member
 // that becomes resident during the wait serves the request instead of a swap.
@@ -1219,6 +1244,12 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 	for len(skipped) > 0 {
 		if err := ctx.Err(); err != nil {
 			return last, nil, err
+		}
+		// A backend quarantined while the resident pass ran must not be
+		// activated or dispatched by the load pass.
+		skipped, lastErr = p.filterHealthySkipped(skipped, lastErr)
+		if len(skipped) == 0 {
+			break
 		}
 		first := skipped[0]
 		if first.b.Pool == nil || p.activator == nil {
@@ -1247,21 +1278,15 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 		holdCancel()
 		if aerr != nil {
 			lastErr = aerr
-			if attempted == "" {
-				// No candidate was allowed by spec.activeMember: move past this
-				// pool's remaining skipped backends, as Wait falls through each.
+			if attempted == "" || errors.Is(aerr, ErrHoldBudgetExceeded) || ctx.Err() != nil {
+				// No candidate was allowed by spec.activeMember, or the hold
+				// budget is spent: drop this pool's remaining skipped backends
+				// instead of starting another full-budget hold on the same slot.
 				skipped = rest
 				last = groupHead
 				continue
 			}
-			idx := -1
-			for i, entry := range skipped {
-				if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey &&
-					entry.b.Pool.Member == attempted {
-					idx = i
-					break
-				}
-			}
+			idx := skippedMemberIndex(skipped, poolKey, attempted)
 			if idx < 0 {
 				idx = 0
 			}
@@ -1269,14 +1294,7 @@ func (p *Proxy) dispatchAnyLoadedSkipped(
 			skipped = append(skipped[:idx], skipped[idx+1:]...)
 			continue
 		}
-		idx := -1
-		for i, entry := range skipped {
-			if entry.b.Pool != nil && entry.b.Pool.Namespace+"/"+entry.b.Pool.Name == poolKey &&
-				entry.b.Pool.Member == chosenMember {
-				idx = i
-				break
-			}
-		}
+		idx := skippedMemberIndex(skipped, poolKey, chosenMember)
 		if idx < 0 {
 			if release != nil {
 				release()
@@ -1488,7 +1506,11 @@ func (p *Proxy) attemptBackendWithRelease(
 		// The member was drained under the cached belief (the resync window),
 		// or its Service does not route to it yet, so hold the request for it
 		// rather than failing it through.
-		p.logger.Info("model pool member refused a dispatch before any request byte; holding the request for it again",
+		msg := "model pool member refused a dispatch before any request byte; holding the request for it again"
+		if dec.PoolActivation == PoolActivationAnyLoaded {
+			msg = "model pool member refused a dispatch before any request byte; checking residency"
+		}
+		p.logger.Info(msg,
 			"router", p.routerName, "namespace", b.Pool.Namespace, "pool", b.Pool.Name, "member", b.Pool.Member)
 		rel, aerr := reacquire(true)
 		if aerr == nil {
