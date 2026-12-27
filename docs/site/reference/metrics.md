@@ -78,6 +78,9 @@ The router-proxy binary serves `RouterRegistry` ([`cmd/router-proxy/main.go`](ht
 | `llmkube_router_endpoint_waiting_requests` | histogram | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Engine waiting requests of one pod, one observation per router proxy load sample. |
 | `llmkube_router_fail_closed_total` | counter | `classification`, `router`, `rule` | Total number of requests rejected by the fail-closed gate. |
 | `llmkube_router_first_token_seconds` | histogram | `backend`, `router` | Time from dispatch start to the first body byte forwarded to the client (streaming TTFT); a stream that forwards no body byte observes the time the copy ended. |
+| `llmkube_router_flow_control_queue_depth` | gauge | `backend`, `priority`, `router` | Requests currently waiting in a backend's flow-control queue, by priority tier. |
+| `llmkube_router_flow_control_shed_total` | counter | `backend`, `priority`, `reason`, `router`, `tenant` | Requests rejected or evicted by flow control, by priority tier, tenant, and reason. |
+| `llmkube_router_flow_control_wait_seconds` | histogram | `backend`, `priority`, `router` | Time requests spent waiting in a backend's flow-control queue. |
 | `llmkube_router_placements_total` | counter | `backend`, `reason`, `result`, `router` | Router proxy placement decisions for balanced backends, by result and reason (waiting, kv_full, not_ready or quarantined; empty otherwise). |
 | `llmkube_router_prefill_tokens_estimated_total` | counter | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Estimated uncached prompt tokens this router proxy replica has sent to one pod. |
 | `llmkube_router_prefix_cached_tokens_total` | counter | `backend`, `router` | Estimated prompt tokens of requests placed with prefix affinity that the chosen pod already held. |

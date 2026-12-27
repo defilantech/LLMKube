@@ -167,6 +167,9 @@ func gatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *field.Pa
 	if msg := unsupportedAuditLogMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("policy", "auditLog"), nil, msg))
 	}
+	if msg := unsupportedFlowControlMessage(mr); msg != "" {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil, msg))
+	}
 	if msg := unsafeSensitiveRouteMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("rules"), nil, msg))
 	}
@@ -210,6 +213,9 @@ func agentGatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *fie
 	}
 	if msg := agentGatewayUnsupportedAuditLogMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("policy", "auditLog"), nil, msg))
+	}
+	if msg := agentGatewayUnsupportedFlowControlMessage(mr); msg != "" {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil, msg))
 	}
 	if msg := unsafeSensitiveRouteMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("rules"), nil, msg))

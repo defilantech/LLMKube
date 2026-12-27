@@ -206,15 +206,24 @@ func splitTeamKey(sk string) (headerKey, value string, ok bool) {
 	return hk, value, true
 }
 
+// normalizedTeamValue bounds a team identifier taken from a request header.
+// A value longer than maxTeamValueLen or not valid UTF-8 (which a Prometheus
+// label and the JSON status cannot carry) is replaced by its SHA-256, so its
+// size is bounded however large the header is, while ordinary team names keep
+// their readable value.
+func normalizedTeamValue(value string) string {
+	if len(value) > maxTeamValueLen || !utf8.ValidString(value) {
+		sum := sha256.Sum256([]byte(value))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return value
+}
+
 // teamScopeKey builds the concrete scope key for a team header value. A
 // value longer than maxTeamValueLen or not valid UTF-8 is replaced by its
 // SHA-256, so the key's length is bounded; any other value is kept verbatim.
 func teamScopeKey(headerKey, value string) string {
-	if len(value) > maxTeamValueLen || !utf8.ValidString(value) {
-		sum := sha256.Sum256([]byte(value))
-		value = "sha256:" + hex.EncodeToString(sum[:])
-	}
-	return "team:" + headerKey + ":" + value
+	return "team:" + headerKey + ":" + normalizedTeamValue(value)
 }
 
 // countsTowardTeamCap reports whether a key is a concrete team key that

@@ -380,6 +380,11 @@ type Rule struct {
 	// default) so platform policy (eg PII fail-fast) can't be defeated
 	// by a generous backend-level timeout.
 	Timeout time.Duration `json:"timeout,omitempty"`
+
+	// Priority assigns a flow-control priority tier to requests this rule
+	// matches. Empty means unset. Compiled from
+	// ModelRouter.spec.rules[].priority.
+	Priority string `json:"priority,omitempty"`
 }
 
 // RuleMatch declares the conditions under which a Rule fires. All declared
@@ -459,6 +464,86 @@ type Policy struct {
 	// request path. Empty means no budget enforcement. Compiled from
 	// ModelRouter.spec.policy.budgets.
 	Budgets []Budget `json:"budgets,omitempty"`
+
+	// FlowControl is the compiled request-level admission policy. Nil
+	// disables flow control entirely, preserving base behavior. Compiled
+	// from ModelRouter.spec.policy.flowControl.
+	FlowControl *FlowControl `json:"flowControl,omitempty"`
+}
+
+// FlowControl is the compiled request-level flow-control policy. The
+// controller produces this from ModelRouter.spec.policy.flowControl; nil
+// disables flow control.
+type FlowControl struct {
+	// DefaultPriority is the tier for requests no rule or configured
+	// header classifies. Empty means DefaultFlowPriority.
+	DefaultPriority string `json:"defaultPriority,omitempty"`
+
+	// PriorityHeader names the request header whose value is a priority
+	// tier, honoured because the operator explicitly opted in. Empty means
+	// no header is trusted for priority.
+	PriorityHeader string `json:"priorityHeader,omitempty"`
+
+	// TenantHeader names the request header carrying the fair-share tenant
+	// identifier. Empty means DefaultTeamHeaderKey.
+	TenantHeader string `json:"tenantHeader,omitempty"`
+
+	// MaxWait is the queue wait budget for tiers without an override.
+	MaxWait time.Duration `json:"maxWait,omitempty"`
+
+	// Tiers override MaxWait per priority tier.
+	Tiers []FlowTier `json:"tiers,omitempty"`
+
+	// Backends bounds concurrency and queue depth. A backend not listed
+	// bypasses flow control.
+	Backends []FlowBackend `json:"backends,omitempty"`
+}
+
+// FlowTier overrides the queue wait budget for one priority tier.
+type FlowTier struct {
+	Name    string        `json:"name"`
+	MaxWait time.Duration `json:"maxWait,omitempty"`
+}
+
+// FlowBackend bounds one backend's concurrent dispatches and queue depth.
+type FlowBackend struct {
+	Name          string `json:"name"`
+	MaxConcurrent int32  `json:"maxConcurrent"`
+	MaxQueueDepth int32  `json:"maxQueueDepth,omitempty"`
+}
+
+// defaultPriority returns the effective default priority tier.
+func (f *FlowControl) defaultPriority() string {
+	if p := strings.ToLower(strings.TrimSpace(f.DefaultPriority)); IsFlowPriority(p) {
+		return p
+	}
+	return DefaultFlowPriority
+}
+
+// priorityHeader returns the configured trusted priority header, or "" when
+// no header is trusted for priority.
+func (f *FlowControl) priorityHeader() string {
+	return strings.TrimSpace(f.PriorityHeader)
+}
+
+// tenantHeader returns the configured fair-share tenant header, or the
+// budget team default when unset.
+func (f *FlowControl) tenantHeader() string {
+	if h := strings.TrimSpace(f.TenantHeader); h != "" {
+		return h
+	}
+	return DefaultTeamHeaderKey
+}
+
+// waitFor returns the queue wait budget for the named priority tier: the
+// tier's configured override when present, else MaxWait.
+func (f *FlowControl) waitFor(priority string) time.Duration {
+	for _, t := range f.Tiers {
+		if strings.EqualFold(strings.TrimSpace(t.Name), priority) {
+			return t.MaxWait
+		}
+	}
+	return f.MaxWait
 }
 
 // Budget is one compiled cap over a rolling window. The proxy enforces it
@@ -612,7 +697,10 @@ func (c *Config) Validate() error {
 	if err := c.Policy.AuditLog.validate(); err != nil {
 		return err
 	}
-	return c.validateBudgets(ruleNames)
+	if err := c.validateBudgets(ruleNames); err != nil {
+		return err
+	}
+	return c.validateFlowControl()
 }
 
 // validateClassification refuses a classification mode the proxy does not
@@ -762,6 +850,89 @@ func (c *Config) validateBudgets(ruleNames map[string]bool) error {
 						j, c.Backends[j].Name)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// validateFlowControl mirrors the controller's flow-control validation so a
+// hand-edited ConfigMap fails loudly here rather than silently under-enforcing
+// at request time. Without policy.flowControl no rule may set a priority;
+// with it, tiers, headers, wait bounds and backend references must be valid.
+func (c *Config) validateFlowControl() error {
+	fc := c.Policy.FlowControl
+	if fc == nil {
+		for i, r := range c.Rules {
+			if r.Priority != "" {
+				return fmt.Errorf("rules[%d] %s: priority requires policy.flowControl", i, r.Name)
+			}
+		}
+		return nil
+	}
+	validTiers := strings.Join(flowPriorityOrder[:], ", ")
+	for i, r := range c.Rules {
+		if r.Priority != "" && !IsFlowPriority(r.Priority) {
+			return fmt.Errorf("rules[%d] %s: priority %q must be one of %s", i, r.Name, r.Priority, validTiers)
+		}
+	}
+	if dp := fc.DefaultPriority; dp != "" && !IsFlowPriority(dp) {
+		return fmt.Errorf("policy.flowControl.defaultPriority %q must be one of %s", dp, validTiers)
+	}
+	for _, h := range []struct{ field, value string }{
+		{"priorityHeader", fc.PriorityHeader},
+		{"tenantHeader", fc.TenantHeader},
+	} {
+		if h.value == "" {
+			continue
+		}
+		if len(h.value) > maxFlowHeaderLen || !httpguts.ValidHeaderFieldName(h.value) {
+			return fmt.Errorf("policy.flowControl.%s %q must be an HTTP header token of at most %d characters",
+				h.field, h.value, maxFlowHeaderLen)
+		}
+		if IsCredentialHeader(h.value) {
+			return fmt.Errorf("policy.flowControl.%s %q carries a credential", h.field, h.value)
+		}
+	}
+	if fc.MaxWait < minFlowWait || fc.MaxWait > maxFlowWait {
+		return fmt.Errorf("policy.flowControl.maxWait %s must be between %s and %s",
+			fc.MaxWait, minFlowWait, maxFlowWait)
+	}
+	seenTiers := make(map[string]bool, len(fc.Tiers))
+	for i, t := range fc.Tiers {
+		name := strings.ToLower(strings.TrimSpace(t.Name))
+		if !IsFlowPriority(name) {
+			return fmt.Errorf("policy.flowControl.tiers[%d]: name %q must be one of %s", i, t.Name, validTiers)
+		}
+		if seenTiers[name] {
+			return fmt.Errorf("policy.flowControl.tiers[%d]: duplicate tier %q", i, name)
+		}
+		seenTiers[name] = true
+		if t.MaxWait < minFlowWait || t.MaxWait > maxFlowWait {
+			return fmt.Errorf("policy.flowControl.tiers[%d] %s: maxWait %s must be between %s and %s",
+				i, name, t.MaxWait, minFlowWait, maxFlowWait)
+		}
+	}
+	if len(fc.Backends) == 0 {
+		return fmt.Errorf("policy.flowControl.backends must be non-empty")
+	}
+	seenBackends := make(map[string]bool, len(fc.Backends))
+	for i, fb := range fc.Backends {
+		if fb.Name == "" {
+			return fmt.Errorf("policy.flowControl.backends[%d]: name is required", i)
+		}
+		if seenBackends[fb.Name] {
+			return fmt.Errorf("policy.flowControl.backends[%d]: duplicate backend %q", i, fb.Name)
+		}
+		seenBackends[fb.Name] = true
+		if c.BackendByName(fb.Name) == nil {
+			return fmt.Errorf("policy.flowControl.backends[%d] %q %w", i, fb.Name, ErrUnknownBackend)
+		}
+		if fb.MaxConcurrent < 1 {
+			return fmt.Errorf("policy.flowControl.backends[%d] %s: maxConcurrent must be at least 1", i, fb.Name)
+		}
+		if fb.MaxQueueDepth < 0 {
+			return fmt.Errorf("policy.flowControl.backends[%d] %s: maxQueueDepth must not be negative, got %d",
+				i, fb.Name, fb.MaxQueueDepth)
 		}
 	}
 	return nil

@@ -655,6 +655,7 @@ func translateRule(in *inferencev1alpha1.RouterRule) router.Rule {
 	if in.Timeout != nil {
 		out.Timeout = in.Timeout.Duration
 	}
+	out.Priority = in.Priority
 	return out
 }
 
@@ -692,6 +693,45 @@ func translatePolicy(p *inferencev1alpha1.RouterPolicy) router.Policy {
 		}
 	}
 	out.Budgets = translateBudgets(p.Budgets)
+	out.FlowControl = translateFlowControl(p.FlowControl)
+	return out
+}
+
+// translateFlowControl maps the CRD's flow-control policy to the proxy wire
+// shape, applying the documented defaults: defaultPriority interactive,
+// tenantHeader x-llmkube-team. A nil input yields nil.
+func translateFlowControl(in *inferencev1alpha1.FlowControlPolicy) *router.FlowControl {
+	if in == nil {
+		return nil
+	}
+	out := &router.FlowControl{
+		DefaultPriority: in.DefaultPriority,
+		PriorityHeader:  in.PriorityHeader,
+		TenantHeader:    in.TenantHeader,
+	}
+	if out.DefaultPriority == "" {
+		out.DefaultPriority = router.DefaultFlowPriority
+	}
+	if out.TenantHeader == "" {
+		out.TenantHeader = router.DefaultTeamHeaderKey
+	}
+	if in.MaxWait != nil {
+		out.MaxWait = in.MaxWait.Duration
+	}
+	for _, t := range in.Tiers {
+		ft := router.FlowTier{Name: t.Name}
+		if t.MaxWait != nil {
+			ft.MaxWait = t.MaxWait.Duration
+		}
+		out.Tiers = append(out.Tiers, ft)
+	}
+	for _, b := range in.Backends {
+		out.Backends = append(out.Backends, router.FlowBackend{
+			Name:          b.Name,
+			MaxConcurrent: b.MaxConcurrent,
+			MaxQueueDepth: b.MaxQueueDepth,
+		})
+	}
 	return out
 }
 

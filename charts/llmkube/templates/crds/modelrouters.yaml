@@ -1118,6 +1118,120 @@ spec:
                           type: string
                         type: array
                     type: object
+                  flowControl:
+                    description: |-
+                      FlowControl configures request-level admission control on the
+                      router-proxy: priority tiers, bounded per-backend concurrency and
+                      queue depth, per-tenant fair-share queuing within a priority tier,
+                      and load shedding when a queue is full or a request outlives its
+                      wait budget. nil disables flow control entirely. Proxy data plane
+                      only.
+                    properties:
+                      backends:
+                        description: |-
+                          Backends bounds concurrency and queue depth for the named backends.
+                          A backend not listed is not flow-controlled. At least one entry is
+                          required.
+                        items:
+                          description: FlowControlBackend bounds one backend's concurrent
+                            dispatches and queue.
+                          properties:
+                            maxConcurrent:
+                              description: |-
+                                MaxConcurrent is the requests this backend serves at once per proxy
+                                replica. A request that finds no slot waits in the backend's queue
+                                until a slot frees or its wait budget expires.
+                              format: int32
+                              minimum: 1
+                              type: integer
+                            maxQueueDepth:
+                              description: |-
+                                MaxQueueDepth is the total requests that may wait in this backend's
+                                queue across all priority tiers. Zero means no queue: a request that
+                                finds no slot is shed immediately. When the queue is full, a request
+                                of higher priority evicts the newest request in the lowest queued
+                                tier; otherwise the incoming request is shed.
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            name:
+                              description: Name references ModelRouter.spec.backends[].name.
+                              type: string
+                          required:
+                          - maxConcurrent
+                          - name
+                          type: object
+                        minItems: 1
+                        type: array
+                      defaultPriority:
+                        default: interactive
+                        description: |-
+                          DefaultPriority is the priority tier for requests that no rule and
+                          no configured priority header classifies. Defaults to "interactive".
+                        enum:
+                        - critical
+                        - interactive
+                        - background
+                        - batch
+                        type: string
+                      maxWait:
+                        description: |-
+                          MaxWait is the longest a request may wait in a flow-control queue
+                          before it is rejected with HTTP 503 and outcome flow_control_timeout.
+                          Required; bounded to 100ms..30m. A tier's MaxWait overrides it.
+                        type: string
+                      priorityHeader:
+                        description: |-
+                          PriorityHeader names a request header whose value is a priority
+                          tier (critical, interactive, background, or batch, case-insensitive).
+                          Setting it opts in to trusting that header: the router-proxy does not
+                          authenticate requests in dataPlane: Proxy, so configure it only behind
+                          a gateway that verifies the caller and overwrites or strips the
+                          header. Unset means priority headers are ignored.
+                        maxLength: 64
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]+$
+                        type: string
+                      tenantHeader:
+                        description: |-
+                          TenantHeader names the request header carrying the tenant identifier
+                          used for fair-share dispatch within a priority tier. Defaults to
+                          "x-llmkube-team". Requests with no value share one anonymous bucket.
+                          The value is client-supplied unless an upstream gateway sets it, so
+                          rotate/overwrite it there for meaningful fairness.
+                        maxLength: 64
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]+$
+                        type: string
+                      tiers:
+                        description: |-
+                          Tiers override MaxWait per priority tier. A tier not listed uses
+                          MaxWait. Each tier may appear at most once.
+                        items:
+                          description: FlowControlTier overrides the queue wait budget
+                            for one priority tier.
+                          properties:
+                            maxWait:
+                              description: MaxWait is this tier's queue wait budget,
+                                bounded to 100ms..30m.
+                              type: string
+                            name:
+                              description: |-
+                                Name is the priority tier: critical, interactive, background, or
+                                batch.
+                              enum:
+                              - critical
+                              - interactive
+                              - background
+                              - batch
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        maxItems: 4
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: policy.flowControl.maxWait is required
+                      rule: has(self.maxWait)
                 type: object
               proxy:
                 description: |-
@@ -2596,6 +2710,19 @@ spec:
                     name:
                       description: Name is used in audit logs and metrics labels.
                       pattern: ^[a-z0-9][a-z0-9-]{0,62}$
+                      type: string
+                    priority:
+                      description: |-
+                        Priority assigns a flow-control priority tier to requests this rule
+                        matches: critical, interactive, background, or batch (highest to
+                        lowest). It takes precedence over policy.flowControl.priorityHeader
+                        and defaultPriority. Requires spec.policy.flowControl, and is
+                        enforced only on dataPlane: Proxy.
+                      enum:
+                      - critical
+                      - interactive
+                      - background
+                      - batch
                       type: string
                     route:
                       description: Route is the action taken when this rule matches.
