@@ -1714,13 +1714,11 @@ func agentGatewayUnsupportedAuthMessage(mr *inferencev1alpha1.ModelRouter) strin
 // refuses them rather than silently dropping them. Empty means neither is set.
 func agentGatewayUnsupportedFlowControlMessage(mr *inferencev1alpha1.ModelRouter) string {
 	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
-		return "policy.flowControl is a Proxy-mode field with no enforcement in dataPlane: AgentGateway; " +
-			"the router-proxy is not provisioned in AgentGateway mode. Use dataPlane: Proxy, or remove policy.flowControl"
+		return flowControlUnsupportedMessage("AgentGateway")
 	}
 	for _, rule := range mr.Spec.Rules {
 		if rule.Priority != "" {
-			return "rules[].priority is enforced only by the router-proxy in dataPlane: Proxy; " +
-				"remove priority or use dataPlane: Proxy"
+			return rulePriorityUnsupportedMessage("AgentGateway")
 		}
 	}
 	return ""

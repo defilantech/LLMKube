@@ -1203,15 +1203,17 @@ spec:
                         type: string
                       tiers:
                         description: |-
-                          Tiers override MaxWait per priority tier. A tier not listed uses
-                          MaxWait. Each tier may appear at most once.
+                          Tiers override MaxWait per priority tier. A tier whose entry omits
+                          MaxWait, or a tier not listed, uses MaxWait. Each tier may appear at
+                          most once.
                         items:
                           description: FlowControlTier overrides the queue wait budget
                             for one priority tier.
                           properties:
                             maxWait:
-                              description: MaxWait is this tier's queue wait budget,
-                                bounded to 100ms..30m.
+                              description: |-
+                                MaxWait is this tier's queue wait budget, bounded to 100ms..30m.
+                                Unset inherits spec.policy.flowControl.maxWait.
                               type: string
                             name:
                               description: |-

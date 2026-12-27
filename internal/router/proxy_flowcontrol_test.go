@@ -483,6 +483,43 @@ func TestFlowControlTierWaitOverride(t *testing.T) {
 	}
 }
 
+func TestFlowControlTierWaitInheritsPolicy(t *testing.T) {
+	be := newFlowTestBackend(t, "hold")
+	routerName := "fc-tierinherit"
+	fc := boundedFlow(150*time.Millisecond, 2)
+	fc.Tiers = []FlowTier{{Name: FlowPriorityBackground}}
+	cfg := flowControlConfigFor(be.srv.URL, fc,
+		Rule{
+			Name:     "background",
+			Match:    RuleMatch{Headers: map[string]string{"X-Job-Class": "background"}},
+			Route:    RuleRoute{Backends: []string{"b"}},
+			Priority: FlowPriorityBackground,
+		},
+	)
+	srv, _, logs := newFlowProxy(t, cfg, routerName)
+
+	hold := startFlowRequest(context.Background(), srv.URL, "hold", nil)
+	be.waitArrived(t)
+	queued := startFlowRequest(context.Background(), srv.URL, "bg", map[string]string{"X-Job-Class": "background"})
+
+	start := time.Now()
+	res := awaitFlow(t, queued, "background")
+	elapsed := time.Since(start)
+	if res.status != http.StatusServiceUnavailable {
+		t.Fatalf("background status = %d, want 503 timeout", res.status)
+	}
+	if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("inherited wait = %s, want policy maxWait ~150ms", elapsed)
+	}
+	waitAuditContains(t, logs, "flowPriority=background")
+	waitAuditContains(t, logs, "flowReason=timeout")
+
+	be.release()
+	if res := awaitFlow(t, hold, "hold"); res.status != http.StatusOK {
+		t.Fatalf("hold status = %d, want 200", res.status)
+	}
+}
+
 func TestFlowControlClientCancelWhileQueued(t *testing.T) {
 	be := newFlowTestBackend(t, "hold")
 	routerName := "fc-cancel"

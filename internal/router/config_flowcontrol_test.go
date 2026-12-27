@@ -42,6 +42,15 @@ func TestFlowControlConfigValidate(t *testing.T) {
 	if err := flowControlTestConfig(validFlowControl()).Validate(); err != nil {
 		t.Fatalf("valid flow control config rejected: %v", err)
 	}
+	// A tier entry with no maxWait inherits the policy maxWait.
+	inherit := validFlowControl()
+	inherit.Tiers = []FlowTier{{Name: FlowPriorityBatch}}
+	if err := flowControlTestConfig(inherit).Validate(); err != nil {
+		t.Fatalf("tier without maxWait rejected: %v", err)
+	}
+	if got := inherit.waitFor(FlowPriorityBatch); got != inherit.MaxWait {
+		t.Errorf("waitFor(batch) = %s, want inherited %s", got, inherit.MaxWait)
+	}
 	off := flowControlTestConfig(nil)
 	if err := off.Validate(); err != nil {
 		t.Fatalf("flow control off config rejected: %v", err)
@@ -156,7 +165,7 @@ func TestFlowControlConfigValidate(t *testing.T) {
 			name: "tier maxWait invalid",
 			mutate: func(c *Config) {
 				fc := validFlowControl()
-				fc.Tiers = []FlowTier{{Name: FlowPriorityBatch, MaxWait: 0}}
+				fc.Tiers = []FlowTier{{Name: FlowPriorityBatch, MaxWait: 50 * time.Millisecond}}
 				c.Policy.FlowControl = fc
 			},
 			want: "tiers[0]",

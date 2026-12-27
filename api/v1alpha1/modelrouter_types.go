@@ -665,8 +665,9 @@ type FlowControlPolicy struct {
 	// +optional
 	MaxWait *metav1.Duration `json:"maxWait,omitempty"`
 
-	// Tiers override MaxWait per priority tier. A tier not listed uses
-	// MaxWait. Each tier may appear at most once.
+	// Tiers override MaxWait per priority tier. A tier whose entry omits
+	// MaxWait, or a tier not listed, uses MaxWait. Each tier may appear at
+	// most once.
 	// +kubebuilder:validation:MaxItems=4
 	// +optional
 	Tiers []FlowControlTier `json:"tiers,omitempty"`
@@ -687,6 +688,7 @@ type FlowControlTier struct {
 	Name string `json:"name"`
 
 	// MaxWait is this tier's queue wait budget, bounded to 100ms..30m.
+	// Unset inherits spec.policy.flowControl.maxWait.
 	// +optional
 	MaxWait *metav1.Duration `json:"maxWait,omitempty"`
 }

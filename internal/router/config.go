@@ -536,11 +536,15 @@ func (f *FlowControl) tenantHeader() string {
 }
 
 // waitFor returns the queue wait budget for the named priority tier: the
-// tier's configured override when present, else MaxWait.
+// tier's configured override when present, else MaxWait. A tier entry whose
+// MaxWait is zero inherits MaxWait.
 func (f *FlowControl) waitFor(priority string) time.Duration {
 	for _, t := range f.Tiers {
 		if strings.EqualFold(strings.TrimSpace(t.Name), priority) {
-			return t.MaxWait
+			if t.MaxWait != 0 {
+				return t.MaxWait
+			}
+			return f.MaxWait
 		}
 	}
 	return f.MaxWait
@@ -907,7 +911,7 @@ func (c *Config) validateFlowControl() error {
 			return fmt.Errorf("policy.flowControl.tiers[%d]: duplicate tier %q", i, name)
 		}
 		seenTiers[name] = true
-		if t.MaxWait < minFlowWait || t.MaxWait > maxFlowWait {
+		if t.MaxWait != 0 && (t.MaxWait < minFlowWait || t.MaxWait > maxFlowWait) {
 			return fmt.Errorf("policy.flowControl.tiers[%d] %s: maxWait %s must be between %s and %s",
 				i, name, t.MaxWait, minFlowWait, maxFlowWait)
 		}

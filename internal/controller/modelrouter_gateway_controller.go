@@ -863,13 +863,11 @@ func unsupportedAuditLogMessage(mr *inferencev1alpha1.ModelRouter) string {
 // than silently dropping them. Empty means neither is set.
 func unsupportedFlowControlMessage(mr *inferencev1alpha1.ModelRouter) string {
 	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
-		return "policy.flowControl is a Proxy-mode field with no enforcement in dataPlane: Gateway; " +
-			"the router-proxy is not provisioned in Gateway mode. Use dataPlane: Proxy, or remove policy.flowControl"
+		return flowControlUnsupportedMessage("Gateway")
 	}
 	for _, rule := range mr.Spec.Rules {
 		if rule.Priority != "" {
-			return "rules[].priority is enforced only by the router-proxy in dataPlane: Proxy; " +
-				"remove priority or use dataPlane: Proxy"
+			return rulePriorityUnsupportedMessage("Gateway")
 		}
 	}
 	return ""

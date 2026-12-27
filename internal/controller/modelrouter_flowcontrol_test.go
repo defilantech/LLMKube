@@ -51,6 +51,12 @@ func TestValidateModelRouterFlowControl(t *testing.T) {
 	if errs := validateModelRouter(flowControlRouter()); len(errs) != 0 {
 		t.Fatalf("valid flow-control router rejected: %s", flowControlErrors(errs))
 	}
+	// A tier entry without maxWait is valid: it inherits the policy maxWait.
+	inherit := flowControlRouter()
+	inherit.Spec.Policy.FlowControl.Tiers = []inferencev1alpha1.FlowControlTier{{Name: "batch"}}
+	if errs := validateModelRouter(inherit); len(errs) != 0 {
+		t.Fatalf("tier without maxWait rejected, want inherit: %s", flowControlErrors(errs))
+	}
 
 	cases := []struct {
 		name       string
@@ -140,10 +146,10 @@ func TestValidateModelRouterFlowControl(t *testing.T) {
 			wantSubstr: "duplicate tier",
 		},
 		{
-			name: "tier missing maxWait",
+			name: "tier maxWait too short",
 			mutate: func(mr *inferencev1alpha1.ModelRouter) {
 				mr.Spec.Policy.FlowControl.Tiers = []inferencev1alpha1.FlowControlTier{
-					{Name: "batch"},
+					{Name: "batch", MaxWait: &metav1.Duration{Duration: 50 * time.Millisecond}},
 				}
 			},
 			wantSubstr: "tiers[0].maxWait",

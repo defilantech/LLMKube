@@ -307,8 +307,8 @@
       "targets": [
         {
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-          "expr": "histogram_quantile(0.95, sum by (router, le, priority) (rate(llmkube_router_flow_control_wait_seconds_bucket[5m])))",
-          "legendFormat": "p95 {{router}} {{priority}}",
+          "expr": "histogram_quantile(0.95, sum by (router, backend, le, priority) (rate(llmkube_router_flow_control_wait_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{router}} {{backend}} {{priority}}",
           "refId": "A"
         }
       ],

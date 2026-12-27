@@ -194,7 +194,8 @@ func (s *flowScheduler) admit(ctx context.Context, backend, priority, tenant str
 
 // tenantLabelLimiter bounds the distinct tenant label values a proxy emits on
 // its shed counter. Values are normalized like team budget values; once the
-// cap is reached, further new values share the overflow label.
+// cap is reached, further new values share the overflow label. The set is
+// never released, so the cap is per proxy process lifetime.
 type tenantLabelLimiter struct {
 	mu    sync.Mutex
 	limit int

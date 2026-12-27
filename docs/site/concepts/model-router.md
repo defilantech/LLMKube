@@ -743,7 +743,8 @@ tier.
 
 Queues are per backend and per proxy replica, in memory. Requests to a
 backend not listed in `backends` bypass flow control. A tier's `maxWait`
-overrides the policy `maxWait`; an omitted tier uses `maxWait`. The bounds
+overrides the policy `maxWait`; a tier whose entry omits `maxWait`, or a
+tier not listed, uses `maxWait`. The bounds
 are static configuration: LoadAware pod metrics do not change them.
 
 When a backend is at `maxConcurrent`, a request waits in its queue up to its
@@ -793,14 +794,16 @@ spec:
 
 The fields this example omits take their defaults: `defaultPriority` is
 `interactive`, `tenantHeader` is `x-llmkube-team`, `priorityHeader` is unset
-so no priority header is trusted, and every tier without a `tiers[]` entry
-uses `maxWait` (30s here).
+so no priority header is trusted, and any tier without an override uses
+`maxWait` (30s here).
 
 The proxy exposes `llmkube_router_flow_control_queue_depth`,
 `llmkube_router_flow_control_wait_seconds`, and
 `llmkube_router_flow_control_shed_total` (by backend, priority, tenant, and
-reason). The tenant label is normalized and capped like team budget keys, with
-further values sharing `__overflow__`.
+reason). The tenant label is normalized like team budget values. At most
+10,000 distinct tenant values are labelled per proxy process; the set is
+never released, so further new values share `__overflow__` for the life of
+the process.
 
 ## Shape compatibility
 

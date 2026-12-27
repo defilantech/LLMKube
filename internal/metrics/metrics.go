@@ -474,7 +474,7 @@ var (
 		prometheus.HistogramOpts{
 			Name:    "llmkube_router_flow_control_wait_seconds",
 			Help:    "Time requests spent waiting in a backend's flow-control queue.",
-			Buckets: prometheus.DefBuckets,
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 20),
 		},
 		[]string{labelRouter, labelBackend, "priority"},
 	)
