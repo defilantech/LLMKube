@@ -1159,7 +1159,9 @@ still to fetch plus the agent's `--download-free-space-headroom`
 (default `10Gi`) are more than the free space, or the disk filled up
 during the copy. Free space there (old models under
 `<model-store>/<model>`) and the agent retries on its own; a partial
-download is kept and resumes. The
+download is kept and resumes. `--model-store-cleanup=delete` makes the
+agent remove downloads no Model references any more (off by default;
+`dry-run` only logs them). The
 `llmkube_metal_agent_model_store_free_bytes` gauge shows the free space.
 See "`--download-free-space-headroom` flag (disk preflight)" in
 [`deployment/macos/README.md`](https://github.com/defilantech/LLMKube/blob/main/deployment/macos/README.md#--download-free-space-headroom-flag-disk-preflight).

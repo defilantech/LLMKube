@@ -101,6 +101,8 @@ type AgentConfig struct {
 	AllowedDownloadHosts      string
 	MaxDownloadSize           string
 	DownloadFreeSpaceHeadroom string
+	ModelStoreCleanup         string
+	ModelStoreCleanupGrace    time.Duration
 	AllowUnsafeExtraArgs      bool
 	EngineEnvPassthrough      string
 	IngressPort               int
@@ -465,6 +467,22 @@ func resolveDownloadLimits(cfg *AgentConfig, totalMemory func() (uint64, error))
 		return 0, 0, err
 	}
 	return maxBytes, headroom, nil
+}
+
+// validateModelStoreCleanup checks --model-store-cleanup and
+// --model-store-cleanup-grace. A mistyped mode stops the agent rather than
+// silently leaving the cleanup off, or on.
+func validateModelStoreCleanup(cfg *AgentConfig) error {
+	switch cfg.ModelStoreCleanup {
+	case agent.ModelStoreCleanupOff, agent.ModelStoreCleanupDryRun, agent.ModelStoreCleanupDelete:
+	default:
+		return fmt.Errorf("--model-store-cleanup %q must be %s, %s or %s", cfg.ModelStoreCleanup,
+			agent.ModelStoreCleanupOff, agent.ModelStoreCleanupDryRun, agent.ModelStoreCleanupDelete)
+	}
+	if cfg.ModelStoreCleanupGrace < 0 {
+		return fmt.Errorf("--model-store-cleanup-grace %s must not be negative", cfg.ModelStoreCleanupGrace)
+	}
+	return nil
 }
 
 // parseByteQuantity parses a flag holding a byte count or a Kubernetes quantity
@@ -834,6 +852,12 @@ func main() {
 		"Free space a Model download must leave on the model store's filesystem, as a byte count or a "+
 			"quantity such as 10Gi. A download that would leave less is refused with ModelDownloadNoSpace "+
 			"before it starts, and retried on the refusal re-check. 0 still refuses a download that does not fit.")
+	flag.StringVar(&cfg.ModelStoreCleanup, "model-store-cleanup", agent.ModelStoreCleanupOff,
+		"What to do with a model the agent downloaded that no Model references any more: off, dry-run (log what "+
+			"would be removed) or delete. Files the agent did not download are never removed.")
+	flag.DurationVar(&cfg.ModelStoreCleanupGrace, "model-store-cleanup-grace", agent.DefaultModelStoreCleanupGrace,
+		"How long a download must stay unreferenced before --model-store-cleanup acts on it. An agent restart "+
+			"starts the period again.")
 	flag.BoolVar(&cfg.AllowUnsafeExtraArgs, "allow-unsafe-extra-args", false,
 		"Relax the extraArgs policy (unknown flags, stray tokens, refused non-listener flags, path checks, "+
 			"vllm-swift code-loading) for hosts whose InferenceService authors are fully trusted; flags that "+
@@ -943,6 +967,10 @@ func main() {
 		agent.NewHostMemoryProvider().TotalMemory)
 	if err != nil {
 		logger.Errorw("invalid download limit", "error", err)
+		os.Exit(1)
+	}
+	if err := validateModelStoreCleanup(cfg); err != nil {
+		logger.Errorw("invalid model store cleanup setting", "error", err)
 		os.Exit(1)
 	}
 	logger.Infow("model download cap", "maxDownloadBytes", maxDownloadBytes,
@@ -1056,6 +1084,8 @@ func main() {
 		AllowedDownloadHosts:      splitCSV(cfg.AllowedDownloadHosts),
 		MaxDownloadBytes:          maxDownloadBytes,
 		DownloadFreeSpaceHeadroom: downloadFreeSpaceHeadroom,
+		ModelStoreCleanup:         cfg.ModelStoreCleanup,
+		ModelStoreCleanupGrace:    cfg.ModelStoreCleanupGrace,
 		AllowUnsafeExtraArgs:      cfg.AllowUnsafeExtraArgs,
 		EngineEnvPassthrough:      engineEnvPassthrough,
 		IngressPort:               cfg.IngressPort,

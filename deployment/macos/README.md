@@ -573,7 +573,28 @@ llmkube-metal-agent --download-free-space-headroom=20Gi
 
 `0` still refuses a download that does not fit at all. A filesystem that fills up during the copy (another process writing at the same time) is the same refusal, and the partial file is kept so the download resumes. The refusal is retried on the agent's refusal re-check (backing off to once a minute, with no limit on attempts), so freeing space lets the next check start the service; a partial download resumes from where it stopped. When the agent cannot read the free space, the download proceeds as before. The check covers the downloads the agent makes for llama-server, like `--max-download-size`.
 
-`llmkube_metal_agent_model_store_used_bytes` and `llmkube_metal_agent_model_store_free_bytes` report the store's size and the free space every minute, so model churn can be alerted on before a start is refused. The agent does not delete models from the store yet; remove `<model-store>/<model>` for a model no InferenceService on this Mac uses to reclaim it (`llmkube cache clear` works on the cluster's cache claims, not on a Mac's store).
+`llmkube_metal_agent_model_store_used_bytes` and `llmkube_metal_agent_model_store_free_bytes` report the store's size and the free space every minute, so model churn can be alerted on before a start is refused. To reclaim space, turn on `--model-store-cleanup` below, or remove `<model-store>/<model>` by hand for a model no InferenceService on this Mac uses (`llmkube cache clear` works on the cluster's cache claims, not on a Mac's store).
+
+### `--model-store-cleanup` flag (removing unused downloads)
+
+Off by default. With it on, the agent removes a model it downloaded once no Model references it: the Model was deleted, or its `spec.source` now names another file. Start with `dry-run`, which only logs what `delete` would remove:
+
+```bash
+llmkube-metal-agent --model-store-cleanup=dry-run
+llmkube-metal-agent --model-store-cleanup=delete --model-store-cleanup-grace=72h
+```
+
+The agent checks every 10 minutes, and acts on a download that stayed unreferenced for `--model-store-cleanup-grace` (default `24h`; an agent restart starts the period again). For each download it writes a small `.<file>.<key>.modelref` file beside it, naming the API server, namespace and Model it was for, whether or not the cleanup is on. Only a download with such a record is ever removed, so these stay:
+
+- a file you placed in the store yourself, or changed after the agent downloaded it;
+- a model downloaded by an agent version that did not write these records (remove it by hand);
+- a download that a Model in another namespace or cluster also uses, when its agent shares this store and writes records too;
+- a file an InferenceService the agent can see loads another way: a path in `extraArgs`, or a Model with a local source inside the store;
+- a download whose Model is missing while an InferenceService still names it;
+- a download recorded under another API server URL, for example after the cluster's address changed (remove it by hand);
+- everything, while the agent cannot list InferenceServices or read their Models.
+
+A Model with a local source inside the store that no InferenceService uses is not seen, since the agent may read a Model by name but not list them. Keep hand-managed files in a directory of their own (`--allowed-model-roots`) rather than pointing local sources at the agent's downloads. The cleanup covers the downloads the agent makes for llama-server; oMLX and Ollama manage their own stores.
 
 ### Model-source credentials Secrets (`sourceSecretRef`)
 

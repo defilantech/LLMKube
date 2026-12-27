@@ -266,6 +266,14 @@ type MetalAgentConfig struct {
 	// download that would leave less is refused with ModelDownloadNoSpace
 	// before it starts (#2409).
 	DownloadFreeSpaceHeadroom int64
+	// ModelStoreCleanup is what happens to a download in the model store that
+	// no Model references any more (--model-store-cleanup):
+	// ModelStoreCleanupOff (default, also for ""), ModelStoreCleanupDryRun or
+	// ModelStoreCleanupDelete (#2409).
+	ModelStoreCleanup string
+	// ModelStoreCleanupGrace is how long a download must stay unreferenced
+	// before the cleanup acts on it (--model-store-cleanup-grace).
+	ModelStoreCleanupGrace time.Duration
 
 	// AllowUnsafeExtraArgs relaxes the extraArgs policy on a host whose
 	// InferenceService authors are fully trusted: unknown flags, stray
@@ -355,6 +363,9 @@ type MetalAgent struct {
 	mu               sync.RWMutex
 	memoryProvider   MemoryProvider
 	memoryFraction   float64
+	// downloadRecords notes which Model each download in the store is for;
+	// the executor writes it and the model store cleanup reads it.
+	downloadRecords *downloadRecords
 	// ggufShapes caches the attention shape read from model files on this
 	// Mac for the KV-cache estimate (see estimateModelMemory).
 	ggufShapes ggufShapeCache
@@ -702,6 +713,7 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 	return &MetalAgent{
 		config:              config,
 		engineRecords:       records,
+		downloadRecords:     newDownloadRecords(config.ModelStorePath, config.APIServerHost, logger),
 		inspect:             inspect,
 		healthChecker:       NewDefaultProcessHealthChecker(5 * time.Second),
 		hailoDaemon:         probeHailoDaemon,
@@ -742,6 +754,7 @@ func (a *MetalAgent) buildLlamaCPPExecutor() {
 		WithAllowedDownloadHosts(a.config.AllowedDownloadHosts),
 		WithMaxDownloadBytes(a.config.MaxDownloadBytes),
 		WithDownloadFreeSpaceHeadroom(a.config.DownloadFreeSpaceHeadroom),
+		WithDownloadRecords(a.downloadRecords),
 	)
 	if a.config.LlamaServerStartupTimeout > 0 {
 		metalExec.SetStartupTimeout(a.config.LlamaServerStartupTimeout)
@@ -947,6 +960,9 @@ func (a *MetalAgent) Start(ctx context.Context) error {
 
 	// Report the model store's used and free bytes (#2409).
 	go a.watchModelStore(ctx)
+
+	// Remove downloads no Model references, when the operator opted in (#2409).
+	go a.runModelStoreCleanup(ctx)
 
 	// Start health monitor
 	monitor := NewHealthMonitor(

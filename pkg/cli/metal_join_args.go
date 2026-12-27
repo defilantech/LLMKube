@@ -85,6 +85,8 @@ var metalAgentFlags = map[string]agentFlagKind{
 	"mlx-server-port":                    agentFlagInt,
 	"mlx-server-startup-timeout":         agentFlagDuration,
 	"model-store":                        agentFlagString,
+	"model-store-cleanup":                agentFlagString,
+	"model-store-cleanup-grace":          agentFlagDuration,
 	"namespace":                          agentFlagString,
 	"ollama-port":                        agentFlagInt,
 	"omlx-bin":                           agentFlagString,
