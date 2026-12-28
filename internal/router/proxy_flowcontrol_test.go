@@ -1286,3 +1286,92 @@ func TestFlowControlAnyLoadedColdPoolLoadReleasesSlots(t *testing.T) {
 		waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
 	})
 }
+
+func TestFlowControlAnyLoadedRejectionNoFallback(t *testing.T) {
+	backendA := newFakeBackend(t)
+	backendB := newFakeBackend(t)
+	fake := newFakeMemberController()
+	fake.setPhase("a", modelReadyPhase)
+	fake.setPhase("b", modelReadyPhase)
+	pool := anyLoadedTestPool("fc-anyloaded-nofallback", []string{"a", "b"}, 2*time.Second, 0)
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "a", Tier: "local", Address: backendA.URL(), InferenceService: "a", Pool: pool("a")},
+			{Name: "b", Tier: "local", Address: backendB.URL(), InferenceService: "b", Pool: pool("b")},
+		},
+		Rules:        []Rule{anyLoadedRule("misc", []string{"misc"}, []string{"a", "b"}, PoolActivationAnyLoaded)},
+		DefaultRoute: "b",
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "header-only"},
+			FlowControl: &FlowControl{
+				MaxWait:  time.Second,
+				Backends: []FlowBackend{{Name: "a", MaxConcurrent: 1, MaxQueueDepth: 0}},
+			},
+		},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, "fc-anyloaded-nofallback")
+	rel, err := hp.proxy.flow.admit(context.Background(), "a", FlowPriorityInteractive, "")
+	if err != nil {
+		t.Fatalf("occupy a flow slot: %v", err)
+	}
+	defer rel()
+
+	rec := anyLoadedRequest(hp.handler, "misc")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != flowControlRetryAfterSeconds {
+		t.Fatalf("Retry-After = %q, want %q", got, flowControlRetryAfterSeconds)
+	}
+	if backendB.calls.Load() != 0 || backendA.calls.Load() != 0 {
+		t.Errorf("calls a=%d b=%d, want 0/0 after flow rejection", backendA.calls.Load(), backendB.calls.Load())
+	}
+}
+
+func TestFlowControlAnyLoadedPass2RejectionNoFallback(t *testing.T) {
+	coderBackend := newFakeBackend(t)
+	judgeBackend := newFakeBackend(t)
+	fake := newFakeMemberController()
+	poolCoder := anyLoadedTestPool("fc-anyloaded-p2-nofallback-a", []string{"coder"}, 2*time.Second, 0)
+	poolJudge := anyLoadedTestPool("fc-anyloaded-p2-nofallback-b", []string{"judge"}, 2*time.Second, 0)
+	poolName := "fc-anyloaded-p2-nofallback-a"
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "coder", Tier: "local", Address: coderBackend.URL(), InferenceService: "coder", Pool: poolCoder("coder")},
+			{Name: "judge", Tier: "local", Address: judgeBackend.URL(), InferenceService: "judge", Pool: poolJudge("judge")},
+		},
+		Rules:        []Rule{anyLoadedRule("flow", []string{"m"}, []string{"coder", "judge"}, PoolActivationAnyLoaded)},
+		DefaultRoute: "judge",
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "header-only"},
+			FlowControl: &FlowControl{
+				MaxWait:  time.Second,
+				Backends: []FlowBackend{{Name: "coder", MaxConcurrent: 1, MaxQueueDepth: 0}},
+			},
+		},
+	}
+	hp := newAnyLoadedProxy(t, cfg, fake, "fc-anyloaded-p2-nofallback")
+	srv := startAnyLoadedFlowServer(t, hp)
+	rel, err := hp.proxy.flow.admit(context.Background(), "coder", FlowPriorityInteractive, "")
+	if err != nil {
+		t.Fatalf("occupy coder flow slot: %v", err)
+	}
+	defer rel()
+
+	res := awaitFlow(t, startFlowRequest(context.Background(), srv.URL, "req", nil), "pass2 shed")
+	if res.status != http.StatusTooManyRequests || res.retryAfter != flowControlRetryAfterSeconds {
+		t.Fatalf("status = %d Retry-After %q, want 429 Retry-After %q", res.status, res.retryAfter, flowControlRetryAfterSeconds)
+	}
+	if coderBackend.calls.Load() != 0 || judgeBackend.calls.Load() != 0 {
+		t.Errorf("calls coder=%d judge=%d, want 0/0 after pass-2 rejection", coderBackend.calls.Load(), judgeBackend.calls.Load())
+	}
+	if got := fake.activateCount("coder"); got != 1 {
+		t.Errorf("coder activate count = %d, want 1", got)
+	}
+	if got := fake.activateCount("judge"); got != 0 {
+		t.Errorf("judge activate count = %d, want 0 (later skipped pool must not activate)", got)
+	}
+	waitAnyLoadedFlowState(t, hp, poolName, 0, 1)
+	rel()
+	waitAnyLoadedFlowState(t, hp, poolName, 0, 0)
+}
