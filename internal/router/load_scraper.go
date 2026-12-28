@@ -19,6 +19,7 @@ package router
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,9 +48,10 @@ const (
 )
 
 type scrapeTarget struct {
-	backend string
-	profile MetricsProfile
-	limit   int32
+	backend     string
+	profile     *MetricsProfile
+	adapterPath string
+	limit       int32
 }
 
 // LoadScraper reads each pod's engine metrics for every LoadAware backend
@@ -81,10 +83,21 @@ func NewLoadScraper(cfg *Config, disp *Dispatcher, routerName string, logger *sl
 		written: map[gaugeKey]struct{}{},
 	}
 	for _, b := range cfg.Backends {
-		if b.Balancing == nil || b.Balancing.Mode != BalancingLoadAware || b.Metrics == nil {
+		if b.Balancing == nil || b.Balancing.Mode != BalancingLoadAware {
 			continue
 		}
-		s.targets = append(s.targets, scrapeTarget{backend: b.Name, profile: *b.Metrics, limit: b.ConcurrencyLimit})
+		if b.Metrics == nil && b.AdapterProbe == nil {
+			continue
+		}
+		tgt := scrapeTarget{backend: b.Name, limit: b.ConcurrencyLimit}
+		if b.Metrics != nil {
+			profile := *b.Metrics
+			tgt.profile = &profile
+		}
+		if b.AdapterProbe != nil {
+			tgt.adapterPath = b.AdapterProbe.Path
+		}
+		s.targets = append(s.targets, tgt)
 	}
 	return s
 }
@@ -127,7 +140,21 @@ func (s *LoadScraper) scrapeOnce(ctx context.Context) {
 			wg.Add(1)
 			go func(tgt scrapeTarget, ep string) {
 				defer wg.Done()
-				running, waiting, kv, haveKV, err := s.scrape(ctx, ep, tgt.profile)
+				if tgt.adapterPath != "" {
+					adapters, err := s.scrapeAdapters(ctx, ep, tgt.adapterPath)
+					if ctx.Err() != nil {
+						return // shutting down; the failure says nothing about the endpoint
+					}
+					if err != nil {
+						s.logger.Debug("engine adapter probe failed", "backend", tgt.backend, "endpoint", ep, "error", err)
+					} else if s.stillLive(tgt.backend, ep) {
+						s.disp.RecordAdapters(tgt.backend, ep, adapters, s.disp.nowFn())
+					}
+				}
+				if tgt.profile == nil {
+					return
+				}
+				running, waiting, kv, haveKV, err := s.scrape(ctx, ep, *tgt.profile)
 				if ctx.Err() != nil {
 					return // shutting down; the failure says nothing about the endpoint
 				}
@@ -162,6 +189,9 @@ func (s *LoadScraper) scrapeOnce(ctx context.Context) {
 	now := s.disp.nowFn()
 	current := map[gaugeKey]struct{}{}
 	for _, tgt := range s.targets {
+		if tgt.profile == nil {
+			continue
+		}
 		for _, ep := range s.disp.EndpointsOf(tgt.backend) {
 			l := s.disp.loadFor(tgt.backend, ep)
 			c := picker.Candidate{Endpoint: ep, InFlight: l.inflight.Load(), Sample: l.sample.Load()}
@@ -239,6 +269,45 @@ func (s *LoadScraper) stillLive(backend, endpoint string) bool {
 		}
 	}
 	return false
+}
+
+// scrapeAdapters reads the adapter ids a pod advertises from its models list
+// endpoint. Entries carry id, parent and root; base model cards have no
+// parent and are skipped. A failed probe is logged by the caller and never
+// touches poll quarantine: stale data simply ages out at picker.StaleAfter.
+func (s *LoadScraper) scrapeAdapters(ctx context.Context, endpoint, path string) (map[string]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, scrapeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	var list struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Parent string `json:"parent"`
+			Root   string `json:"root"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
+		return nil, err
+	}
+	adapters := make(map[string]string, len(list.Data))
+	for _, m := range list.Data {
+		if m.ID == "" || m.Parent == "" {
+			continue
+		}
+		adapters[m.ID] = m.Root
+	}
+	return adapters, nil
 }
 
 func (s *LoadScraper) scrape(ctx context.Context, endpoint string, p MetricsProfile) (running, waiting, kv float64, haveKV bool, err error) {

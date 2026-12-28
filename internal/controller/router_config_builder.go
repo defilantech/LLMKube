@@ -277,6 +277,7 @@ func (r *ModelRouterReconciler) resolveBackend(
 			if err != nil {
 				return wire, status, err
 			}
+			wire.AdapterProbe = compileAdapterProbe(isvc, wire.Balancing)
 			// Only endpoint backends get it: the proxy reads it per pod, beside the
 			// engine samples it scrapes, so other routers keep their hash.
 			if isvc != nil {
@@ -1251,6 +1252,20 @@ func (r *ModelRouterReconciler) warnPrefixAffinityIgnored(mr *inferencev1alpha1.
 	r.Recorder.Eventf(mr, nil, corev1.EventTypeWarning, modelRouterReasonPrefixAffinityIgnored, "Reconcile",
 		"backend %q sets balancing.prefixAffinity but balancing.mode is not LoadAware, so prefix affinity is ignored; set balancing.mode: LoadAware to enable it",
 		b.Name)
+}
+
+// compileAdapterProbe enables adapter probing only for an endpoint-resolution
+// LoadAware backend whose serving runtime advertises LoRA adapters in /v1/models.
+func compileAdapterProbe(isvc *inferencev1alpha1.InferenceService, balancing *router.Balancing) *router.AdapterProbe {
+	if isvc == nil || balancing == nil || balancing.Mode != router.BalancingLoadAware {
+		return nil
+	}
+	switch resolveServingRuntime(isvc) {
+	case RuntimeVLLM, RuntimeSGLANG:
+		return &router.AdapterProbe{Path: "/v1/models"}
+	default:
+		return nil
+	}
 }
 
 // compileBalancing translates a backend's balancing block, and attaches the

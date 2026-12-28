@@ -18,6 +18,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,74 @@ func (d *Dispatcher) RecordSample(backend, endpoint string, s picker.Sample) {
 	l := d.loadFor(backend, endpoint)
 	s.InFlightAt = l.inflight.Load()
 	l.sample.Store(&s)
+}
+
+// endpointAdapters is one scrape's snapshot of the LoRA adapters a pod
+// advertises, keyed by adapter id with the root path it was loaded from.
+type endpointAdapters struct {
+	adapters map[string]string
+	at       time.Time
+}
+
+// RecordAdapters stores the adapter ids a pod advertised in its latest probe,
+// stamped with the probe time. Entries are immutable snapshots aged out at
+// picker.StaleAfter and cleared on endpoint removal or pod identity change.
+func (d *Dispatcher) RecordAdapters(backend, endpoint string, adapters map[string]string, at time.Time) {
+	d.adapters.Store(healthKey(backend, endpoint), &endpointAdapters{adapters: adapters, at: at})
+}
+
+// endpointAdaptersAt returns the fresh adapter map for a pod, or false when
+// none was recorded or the latest record is older than picker.StaleAfter.
+func (d *Dispatcher) endpointAdaptersAt(backend, endpoint string, now time.Time) (map[string]string, bool) {
+	v, ok := d.adapters.Load(healthKey(backend, endpoint))
+	if !ok {
+		return nil, false
+	}
+	a := v.(*endpointAdapters)
+	if now.Sub(a.at) > picker.StaleAfter {
+		return nil, false
+	}
+	return a.adapters, true
+}
+
+// endpointAdvertisesAdapter reports whether endpoint has a fresh probe
+// recording naming model as an adapter.
+func (d *Dispatcher) endpointAdvertisesAdapter(backend, endpoint, model string, now time.Time) bool {
+	if model == "" {
+		return false
+	}
+	adapters, ok := d.endpointAdaptersAt(backend, endpoint, now)
+	if !ok {
+		return false
+	}
+	_, present := adapters[model]
+	return present
+}
+
+// backendAdvertisesAdapter reports whether any endpoint of backend advertises
+// model as a fresh adapter.
+func (d *Dispatcher) backendAdvertisesAdapter(backend *Backend, model string, now time.Time) bool {
+	if backend == nil || model == "" {
+		return false
+	}
+	for _, ep := range d.liveEndpoints(backend) {
+		if d.endpointAdvertisesAdapter(backend.Name, ep, model, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// requestModel extracts the "model" string from an OpenAI-style JSON request
+// body, returning "" when the body is not a JSON object or names no model.
+func requestModel(body []byte) string {
+	var obj struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ""
+	}
+	return obj.Model
 }
 
 // EndpointsOf returns the live endpoint set of a backend (nil when none).

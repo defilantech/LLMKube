@@ -126,6 +126,9 @@ func TestVLLMRenderedFlagsArePinnedVLLMFlags(t *testing.T) {
 				ReasoningParser:      "qwen3",
 				CPUOffloadGB:         ptrInt32(4),
 				GPUMemoryUtilization: &gpuMem,
+				EnableLora:           ptrBool(true),
+				MaxLoras:             ptrInt32(4),
+				MaxLoraRank:          ptrInt32(64),
 			},
 		},
 	}

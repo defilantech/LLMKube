@@ -58,7 +58,8 @@ spec:
                 description: |-
                   InferenceServiceRef names the InferenceService this adapter should
                   be loaded into. The reconciler resolves it; if it points at a
-                  non-sglang runtime, Available=False with reason RuntimeMismatch.
+                  runtime other than sglang, vllm, or llamacpp, Available=False with
+                  reason RuntimeMismatch.
                 properties:
                   name:
                     description: |-
@@ -77,22 +78,22 @@ spec:
                 type: object
               name:
                 description: |-
-                  Name is the SGLang-side adapter handle. Operators quote this in
-                  inference requests to pick the adapter. Must be unique within the
-                  target InferenceService's loaded set; the SGLang HTTP API rejects
-                  duplicates with 409.
+                  Name is the adapter handle. Operators quote this in inference
+                  requests to pick the adapter. Must be unique within the target
+                  InferenceService's loaded set; the runtime HTTP API rejects
+                  duplicates.
                 maxLength: 63
                 minLength: 1
                 pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
                 type: string
               path:
                 description: |-
-                  Path is the path on disk inside the SGLang container where the
-                  adapter weights are mounted. SGLang reads from this path when
-                  /load_lora_adapter is invoked, so it must be reachable from the
-                  inference pod (typically via a PVC exposed in
-                  InferenceService.spec.extraVolumes) at the path the operator
-                  chose. The controller does not auto-mount.
+                  Path is the path on disk inside the serving container where the
+                  adapter weights are mounted. The controller does not download or
+                  auto-mount adapter files; mount them with extraVolumes and
+                  extraVolumeMounts or stage them through the Model's file list. llama.cpp
+                  compares this path against spec.loraAdapters and any --lora or
+                  --lora-scaled flags already in spec.extraArgs.
                 minLength: 1
                 type: string
             required:
@@ -110,11 +111,12 @@ spec:
 
                   Standard condition types include:
                   - "Available": the spec is well-formed and target InferenceService
-                    exists with runtime == sglang.
-                  - "Loaded": the adapter has been POSTed to SGLang and SGLang
-                    reported success (or, on teardown, acknowledged the unload).
+                    exists with a supported runtime (sglang, vllm, or llamacpp).
+                  - "Loaded": the adapter is loaded on every ready pod for vLLM,
+                    accepted by SGLang, or configured as a llama.cpp startup adapter.
                   - "Error": a reconcile step failed; the message carries the
-                    underlying reason (runtime mismatch, HTTP failure, etc.).
+                    underlying reason (runtime mismatch, disabled LoRA, HTTP failure,
+                    etc.).
 
                   The status of each condition is one of True, False, or Unknown.
                 items:
@@ -178,15 +180,16 @@ spec:
               lastLoadedAt:
                 description: |-
                   LastLoadedAt is when the adapter was last successfully loaded
-                  into SGLang. Re-loads (after a SGLang pod restart, for example)
+                  into the runtime. Re-loads (after a pod restart, for example)
                   update this field.
                 format: date-time
                 type: string
               loadedPath:
                 description: |-
-                  LoadedPath is the path SGLang has accepted for this adapter. Set
-                  after a successful POST /load_lora_adapter response. Empty before
-                  the first successful load.
+                  LoadedPath is the path the runtime accepted for this adapter. Set
+                  after a successful load response; for llama.cpp it records the
+                  matching configured startup path. Empty before the first successful
+                  load.
                 type: string
             type: object
         required:

@@ -1,5 +1,5 @@
-# The smaller reconcilers: LoRAAdapter (reports RuntimeMismatch against a
-# llama.cpp service, which is a status write), GPUQuota (aggregates
+# The smaller reconcilers: LoRAAdapter against a llama.cpp service reports
+# startup-only adapter status (a status write), GPUQuota (aggregates
 # InferenceServices in namespaces matching its selector; the script labels the
 # fixtures namespace llmkube.dev/rbac-e2e=true), and a cluster-scoped
 # FederatedCluster for the hub controller.

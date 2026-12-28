@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -155,6 +156,11 @@ type ExecutorConfig struct {
 	// running engine takes a change at its next start.
 	ModelPoolingType  string
 	ModelArchitecture string
+
+	// LoraAdapters maps to llama.cpp --lora and --lora-scaled flags, resolved
+	// from InferenceService.spec.loraAdapters at the agent boundary. Skipped
+	// when ExtraArgs already carries --lora or --lora-scaled.
+	LoraAdapters []inferencev1alpha1.LlamaCppLoRAAdapter
 
 	// ExtraArgs are appended to the command line as-is, last, so they can
 	// override any earlier flag llama-server emitted (last-wins).
@@ -1372,6 +1378,31 @@ func hasLoadModeExtraArg(extraArgs []string) bool {
 	return false
 }
 
+// appendLlamaCppLoraArgs mirrors the controller's llama.cpp LoRA flag builder
+// so the metal-agent emits the same --lora/--lora-scaled flags for the same
+// InferenceService spec.
+func appendLlamaCppLoraArgs(
+	args []string,
+	adapters []inferencev1alpha1.LlamaCppLoRAAdapter,
+	extraArgs []string,
+) []string {
+	if len(adapters) == 0 {
+		return args
+	}
+	if hasMatchingExtraArg(extraArgs, "lora") || hasMatchingExtraArg(extraArgs, "lora-scaled") {
+		return args
+	}
+	for _, adapter := range adapters {
+		if adapter.Scale == nil {
+			args = append(args, "--lora", adapter.Path)
+			continue
+		}
+		scale := strconv.FormatFloat(*adapter.Scale, 'f', -1, 64)
+		args = append(args, "--lora-scaled", fmt.Sprintf("%s:%s", adapter.Path, scale))
+	}
+	return args
+}
+
 // appendModeArgs wires the llama.cpp flags for embedding and rerank serving,
 // mirroring the controller's runtime_llamacpp arg builder. A reranker needs
 // both --reranking and --embedding; flags already in extraArgs win and are not
@@ -1536,6 +1567,7 @@ func buildLlamaServerArgs(modelPath string, port int, config ExecutorConfig) []s
 
 	args = appendModeArgs(args, config.Mode, config.ExtraArgs,
 		gguf.EmbeddingPoolingDefault(config.ModelPoolingType, config.ModelArchitecture, config.MetadataOverrides))
+	args = appendLlamaCppLoraArgs(args, config.LoraAdapters, config.ExtraArgs)
 
 	// ExtraArgs comes last so user-provided overrides actually override.
 	if len(config.ExtraArgs) > 0 {

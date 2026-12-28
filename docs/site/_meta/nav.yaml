@@ -77,6 +77,9 @@ sections:
       - label: Network isolation (sandbox mode)
         slug: guides/network-isolation
         file: guides/network-isolation.md
+      - label: LoRA adapters
+        slug: guides/lora
+        file: guides/lora.md
       - label: macOS Metal Agent
         slug: guides/macos-metal
         file: guides/macos-metal.md

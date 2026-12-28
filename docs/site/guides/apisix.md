@@ -1175,11 +1175,14 @@ LLMKube:
 - `apiKeySecretRef` cannot be combined with `spec.endpoint.gateway.enabled`;
   admission rejects it. The Envoy AI Gateway resources LLMKube generates do
   not forward the key, so every request through the gateway would get 401.
-- **LoRAAdapter refuses keyed backends.** SGLang guards its adapter load and
-  unload endpoints with the key, and LLMKube does not send it. A LoRAAdapter
-  that targets a keyed InferenceService reports `Loaded=False` with reason
-  `APIKeyUnsupported` and never calls SGLang. Load adapters at startup instead
-  (SGLang `--lora-paths` in `spec.extraArgs`), or remove the key.
+- **LoRAAdapter refuses keyed SGLang backends.** SGLang guards its adapter load and
+  unload endpoints with the key, and the LoRAAdapter controller does not send it
+  to SGLang. A LoRAAdapter that targets a keyed SGLang InferenceService reports
+  `Loaded=False` with reason `APIKeyUnsupported` and never calls SGLang. Load
+  adapters at startup instead (SGLang `--lora-paths` in `spec.extraArgs`), or
+  remove the key. vLLM adapter requests do send the bearer key: the controller
+  resolves it from `spec.endpoint.apiKeySecretRef`, a literal or Secret-backed
+  `VLLM_API_KEY` in `spec.env`, or a literal `--api-key` in `spec.extraArgs`.
 - **ModelRouter does not forward the key yet.** A
   [ModelRouter](../concepts/model-router) with a backend whose InferenceService
   requires an API key reports reason `BackendAPIKeyUnsupported`, naming the

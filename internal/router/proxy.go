@@ -23,6 +23,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/netip"
+	pathpkg "path"
 	"slices"
 	"strconv"
 	"strings"
@@ -379,10 +380,34 @@ func injectsStreamUsage(path string) bool {
 	return path == "/v1/chat/completions" || path == "/v1/completions"
 }
 
+// adapterAdminPaths are the runtime LoRA adapter administration endpoints the
+// router answers itself. Forwarding them would let any router client change the
+// adapters a backend serves.
+var adapterAdminPaths = map[string]bool{
+	"/v1/load_lora_adapter":   true,
+	"/v1/unload_lora_adapter": true,
+}
+
+// isAdapterAdminPath reports whether p (decoded request path) is one of the
+// blocked adapter administration paths, including unclean or trailing-slash
+// spellings that a runtime would route to the same endpoint.
+func isAdapterAdminPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	return adapterAdminPaths[pathpkg.Clean("/"+p)]
+}
+
 // handleOtherV1 serves a POST to a /v1 path the router does not name. The
 // path goes upstream as the client escaped it, so an encoded character (a
 // "%3F") stays part of the path instead of turning into a query string.
 func (p *Proxy) handleOtherV1(w http.ResponseWriter, r *http.Request) {
+	if isAdapterAdminPath(r.URL.Path) {
+		writeError(w, http.StatusForbidden, "the router blocks runtime LoRA adapter administration paths; use a LoRAAdapter resource instead")
+		p.audit(RequestFeatures{}, MatchResult{}, nil, http.StatusForbidden, "blocked_adapter_admin", 0, budgetAudit{})
+		p.observeRequest(&RequestFeatures{}, &MatchResult{}, nil, "blocked_adapter_admin", 0)
+		return
+	}
 	p.handleCompletion(r.URL.EscapedPath())(w, r)
 }
 

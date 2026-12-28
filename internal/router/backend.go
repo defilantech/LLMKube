@@ -146,6 +146,11 @@ type Dispatcher struct {
 	// the proxy. It holds block hashes, never prompt text.
 	prefixes sync.Map // backendName -> *picker.PrefixIndex
 
+	// adapters holds the latest adapter advertisement probe per endpoint,
+	// healthKey -> *endpointAdapters. Entries age out at picker.StaleAfter
+	// and are deleted when their endpoint leaves or changes pod identity.
+	adapters sync.Map // healthKey -> *endpointAdapters
+
 	// cursors is the round-robin position per endpoint backend. Consecutive
 	// requests advance it so a keep-alive client spreads across pods.
 	cursors sync.Map // backendName -> *atomic.Uint64
@@ -437,6 +442,7 @@ func (d *Dispatcher) SetEndpoints(name string, endpoints []string) {
 			d.health.Delete(healthKey(name, ep))
 			d.loads.Delete(healthKey(name, ep))
 			d.targets.Delete(healthKey(name, ep))
+			d.adapters.Delete(healthKey(name, ep))
 			// Backends without a metrics profile have no scraper to drop
 			// this per-pod series, so departure drops it here, whatever
 			// pod and node it was labelled with.
@@ -462,6 +468,7 @@ func (d *Dispatcher) SetReadyEndpoints(name string, eps []ReadyEndpoint) {
 		if v, ok := d.targets.Load(key); ok {
 			if old := v.(EndpointTarget); old != ep.EndpointTarget {
 				prommetrics.RouterPrefillTokensEstimatedTotal.DeleteLabelValues(d.routerName, name, ep.URL, old.Pod, old.Node)
+				d.adapters.Delete(key)
 			}
 		}
 		d.targets.Store(key, ep.EndpointTarget)
@@ -664,7 +671,7 @@ func (d *Dispatcher) Dispatch(
 
 	// Send the model name this backend actually serves, not the
 	// client-facing alias the router matched on.
-	outboundBody := applyModelOverride(requestBody, backend.outboundModel())
+	outboundBody := d.outboundBody(backend, requestBody)
 
 	// The request runs under its own cancellable context so the stream idle
 	// guard can abort a body that went silent without touching the caller's
@@ -891,6 +898,18 @@ func (b *Backend) outboundModel() string {
 		return b.ServedModel
 	}
 	return b.InferenceService
+}
+
+// outboundBody rewrites the request's model field first, except when the
+// requested model is a fresh adapter advertised on that backend: LoRA adapter
+// ids are the identifier the engine serves under, so rewriting them to the
+// base model would defeat the adapter-aware placement.
+func (d *Dispatcher) outboundBody(backend *Backend, requestBody []byte) []byte {
+	if model := requestModel(requestBody); model != "" &&
+		d.backendAdvertisesAdapter(backend, model, d.nowFn()) {
+		return requestBody
+	}
+	return applyModelOverride(requestBody, backend.outboundModel())
 }
 
 // applyModelOverride returns a copy of body with the OpenAI "model" field

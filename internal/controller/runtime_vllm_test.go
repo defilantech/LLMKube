@@ -1272,3 +1272,90 @@ func TestVLLMCustomizeProbes(t *testing.T) {
 		})
 	}
 }
+
+func TestVLLMBuilder_LoraFlagsAndEnv(t *testing.T) {
+	backend := &VLLMBackend{}
+	model := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
+	on := true
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			Runtime: RuntimeVLLM,
+			VLLMConfig: &inferencev1alpha1.VLLMConfig{
+				EnableLora:  &on,
+				MaxLoras:    ptrInt32(4),
+				MaxLoraRank: ptrInt32(64),
+			},
+		},
+	}
+	args := backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+	for _, want := range []FlagCheck{
+		{"--enable-lora", ""},
+		{"--max-loras", "4"},
+		{"--max-lora-rank", "64"},
+	} {
+		if !containsArg(args, want.flag, want.value) {
+			t.Errorf("args missing %s %s: %v", want.flag, want.value, args)
+		}
+	}
+	env := backend.BuildEnv(isvc)
+	found := false
+	for _, e := range env {
+		if e.Name == vllmAllowedRuntimeLoraEnv {
+			found = true
+			if e.Value != "True" {
+				t.Errorf("%s = %q, want True", e.Name, e.Value)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("BuildEnv missing %s: %+v", vllmAllowedRuntimeLoraEnv, env)
+	}
+
+	t.Run("extraArgs owns each flag", func(t *testing.T) {
+		isvc.Spec.ExtraArgs = []string{"--enable-lora"}
+		args = backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+		if n := countArg(args, "--enable-lora"); n != 1 {
+			t.Errorf("--enable-lora count = %d, want 1: %v", n, args)
+		}
+		isvc.Spec.ExtraArgs = []string{"--max-loras", "2"}
+		args = backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+		if n := countArg(args, "--max-loras"); n != 1 {
+			t.Errorf("--max-loras count = %d, want only extraArgs value: %v", n, args)
+		}
+		// no-enable-lora suppresses typed --enable-lora and dynamic env.
+		isvc.Spec.ExtraArgs = []string{"--no-enable-lora"}
+		args = backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+		if indexOfFlag(args, "--enable-lora") >= 0 {
+			t.Errorf("--enable-lora emitted despite --no-enable-lora: %v", args)
+		}
+		for _, e := range backend.BuildEnv(isvc) {
+			if e.Name == vllmAllowedRuntimeLoraEnv {
+				t.Errorf("%s emitted despite --no-enable-lora", e.Name)
+			}
+		}
+	})
+}
+
+func TestVLLMBuilder_LoraUnsetPreservesArgsAndEnv(t *testing.T) {
+	backend := &VLLMBackend{}
+	model := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			Runtime:    RuntimeVLLM,
+			VLLMConfig: &inferencev1alpha1.VLLMConfig{},
+		},
+	}
+	args := backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+	for _, flag := range []string{"--enable-lora", "--max-loras", "--max-lora-rank"} {
+		if indexOfFlag(args, flag) >= 0 {
+			t.Errorf("unset LoRA emitted %s: %v", flag, args)
+		}
+	}
+	for _, e := range backend.BuildEnv(isvc) {
+		if e.Name == vllmAllowedRuntimeLoraEnv {
+			t.Errorf("unset LoRA emitted %s", e.Name)
+		}
+	}
+}

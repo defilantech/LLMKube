@@ -288,32 +288,36 @@ func TestLoRAAdapterController_LoadsAgainstSGLang(t *testing.T) {
 }
 
 // TestLoRAAdapterController_RuntimeMismatch verifies that referencing
-// a non-sglang InferenceService sets Available=False with
-// RuntimeMismatch and never tries to talk to any HTTP endpoint. The
-// env-keyed row pins the gate ordering in reconcileLoad: the keyed check
-// behind inferenceServiceRequiresAPIKey is unreachable for non-sglang
-// runtimes, so a vLLM service keyed through VLLM_API_KEY in spec.env must
-// report RuntimeMismatch, not APIKeyUnsupported.
+// an InferenceService whose runtime is not supported sets Available=False with
+// RuntimeMismatch and never tries to talk to any HTTP endpoint. The keyed row
+// pins the gate ordering in reconcileLoad: the keyed check behind
+// inferenceServiceRequiresAPIKey is unreachable for unsupported runtimes, so a
+// service keyed through endpoint.apiKeySecretRef must report RuntimeMismatch,
+// not APIKeyUnsupported.
 func TestLoRAAdapterController_RuntimeMismatch(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		env  []corev1.EnvVar
+		name  string
+		keyed bool
 	}{
-		{"plain vLLM", nil},
-		{"vLLM keyed through VLLM_API_KEY in spec.env",
-			[]corev1.EnvVar{{Name: vllmAPIKeyEnv, Value: "sk"}}},
+		{"plain unsupported runtime", false},
+		{"unsupported runtime keyed through endpoint.apiKeySecretRef", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sg := newRecordingSGLang(t, sglangStatuses{})
 			scheme := newLoRARecnScheme(t)
 			isvc := &inferencev1alpha1.InferenceService{
-				ObjectMeta: metav1.ObjectMeta{Name: "isvc-vllm", Namespace: "default"},
-				Spec:       inferencev1alpha1.InferenceServiceSpec{Runtime: "vllm", ModelRef: "m", Env: tc.env},
+				ObjectMeta: metav1.ObjectMeta{Name: "isvc-tgi", Namespace: "default"},
+				Spec:       inferencev1alpha1.InferenceServiceSpec{Runtime: "tgi", ModelRef: "m"},
+			}
+			if tc.keyed {
+				isvc.Spec.Endpoint = &inferencev1alpha1.EndpointSpec{APIKeySecretRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "api-key"}, Key: "key",
+				}}
 			}
 			adapter := &inferencev1alpha1.LoRAAdapter{
 				ObjectMeta: metav1.ObjectMeta{Name: "adapter-a", Namespace: "default", Finalizers: []string{loraAdapterFinalizer}},
 				Spec: inferencev1alpha1.LoRAAdapterSpec{
-					InferenceServiceRef: inferencev1alpha1.LocalInferenceServiceReference{Name: "isvc-vllm"},
+					InferenceServiceRef: inferencev1alpha1.LocalInferenceServiceReference{Name: "isvc-tgi"},
 					Name:                "loraA",
 					Path:                "/loras/a",
 				},

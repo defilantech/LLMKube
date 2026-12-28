@@ -612,3 +612,70 @@ var _ = Describe("InferenceService spec.dluthConfig CRD validation", func() {
 		})
 	}
 })
+
+var _ = Describe("InferenceService LoRA CRD validation", func() {
+	ctx := context.Background()
+
+	newLoraISvc := func(name string, spec inferencev1alpha1.InferenceServiceSpec) *inferencev1alpha1.InferenceService {
+		spec.ModelRef = "lora-crd-model"
+		return &inferencev1alpha1.InferenceService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       spec,
+		}
+	}
+
+	It("admits valid vLLM LoRA fields", func() {
+		on := true
+		rank := int32(64)
+		maxLoras := int32(4)
+		isvc := newLoraISvc("lora-vllm-valid", inferencev1alpha1.InferenceServiceSpec{
+			Runtime: "vllm",
+			VLLMConfig: &inferencev1alpha1.VLLMConfig{
+				EnableLora: &on, MaxLoras: &maxLoras, MaxLoraRank: &rank,
+			},
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+
+	for _, tc := range []struct {
+		name string
+		spec inferencev1alpha1.InferenceServiceSpec
+		want string
+	}{
+		{"rejects maxLoras below 1", inferencev1alpha1.InferenceServiceSpec{
+			Runtime:    "vllm",
+			VLLMConfig: &inferencev1alpha1.VLLMConfig{MaxLoras: ptrInt32(0)},
+		}, "maxLoras"},
+		{"rejects unsupported maxLoraRank", inferencev1alpha1.InferenceServiceSpec{
+			Runtime:    "vllm",
+			VLLMConfig: &inferencev1alpha1.VLLMConfig{MaxLoraRank: ptrInt32(7)},
+		}, "maxLoraRank"},
+		{"rejects a llama.cpp adapter path containing a comma", inferencev1alpha1.InferenceServiceSpec{
+			Runtime:      "llamacpp",
+			LoraAdapters: []inferencev1alpha1.LlamaCppLoRAAdapter{{Path: "/loras/a,b"}},
+		}, "loraAdapters"},
+		{"rejects a scaled llama.cpp adapter path containing a colon", inferencev1alpha1.InferenceServiceSpec{
+			Runtime:      "llamacpp",
+			LoraAdapters: []inferencev1alpha1.LlamaCppLoRAAdapter{{Path: "/loras/a:b", Scale: ptrFloat64(0.5)}},
+		}, "loraAdapters"},
+	} {
+		It(tc.name, func() {
+			err := k8sClient.Create(ctx, newLoraISvc(strings.ReplaceAll(tc.name, " ", "-"), tc.spec))
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(tc.want))
+		})
+	}
+
+	It("admits valid llama.cpp adapter paths", func() {
+		isvc := newLoraISvc("lora-llamacpp-valid", inferencev1alpha1.InferenceServiceSpec{
+			Runtime: "llamacpp",
+			LoraAdapters: []inferencev1alpha1.LlamaCppLoRAAdapter{
+				{Path: "/loras/a"},
+				{Path: "/loras/b", Scale: ptrFloat64(0.5)},
+			},
+		})
+		Expect(k8sClient.Create(ctx, isvc)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+	})
+})

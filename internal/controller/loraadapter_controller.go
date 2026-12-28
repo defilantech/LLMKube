@@ -58,6 +58,10 @@ const (
 	LoRAReasonFinalizerAdded     = "FinalizerAdded"
 	LoRAReasonAlreadyLoaded      = "AlreadyLoaded"
 	LoRAReasonAPIKeyUnsupported  = "APIKeyUnsupported"
+	LoRAReasonLoRADisabled       = "LoRADisabled"
+	LoRAReasonNoReadyReplicas    = "NoReadyReplicas"
+	LoRAReasonStartupOnly        = "StartupOnly"
+	LoRAReasonStartupLoad        = "StartupLoad"
 )
 
 // keyedBackendRequeue is how often an adapter whose InferenceService requires
@@ -206,6 +210,12 @@ type LoRAAdapterReconciler struct {
 	// URLResolver builds the SGLang base URL per InferenceService.
 	// Defaults to defaultLoRAAdapterURLResolver if nil.
 	URLResolver LoRAAdapterURLResolver
+	// VLLMClient is the HTTP client for vLLM's dynamic LoRA endpoints.
+	// Defaults to a 30s client if nil.
+	VLLMClient VLLMAdapterClient
+	// ReplicaURLResolver builds the per-pod vLLM base URLs.
+	// Defaults to defaultVLLMReplicaURLResolver if nil.
+	ReplicaURLResolver VLLMReplicaURLResolver
 	// Now is injectable for tests; production uses time.Now.
 	Now func() time.Time
 }
@@ -214,6 +224,9 @@ type LoRAAdapterReconciler struct {
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=loraadapters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=loraadapters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=inference.llmkube.dev,resources=inferenceservices,verbs=get;list;watch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
 
 // SetupWithManager wires this reconciler into mgr. It watches LoRAAdapter
 // primary resources; the controller-runtime-built index reconciliations
@@ -225,6 +238,12 @@ func (r *LoRAAdapterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.URLResolver == nil {
 		r.URLResolver = defaultLoRAAdapterURLResolver
+	}
+	if r.VLLMClient == nil {
+		r.VLLMClient = NewVLLMAdapterClient(&http.Client{Timeout: 30 * time.Second})
+	}
+	if r.ReplicaURLResolver == nil {
+		r.ReplicaURLResolver = defaultVLLMReplicaURLResolver
 	}
 	if r.Now == nil {
 		r.Now = time.Now
@@ -291,15 +310,22 @@ func (r *LoRAAdapterReconciler) reconcileLoad(ctx context.Context, logc ctrlLog,
 		return ctrl.Result{}, err
 	}
 
-	if isvc.Spec.Runtime != RuntimeSGLANG {
+	switch loraAdapterRuntime(isvc) {
+	case RuntimeSGLANG:
+		// handled below
+	case RuntimeVLLM:
+		return r.reconcileVLLMLoad(ctx, logc, adapter, isvc)
+	case llamaCppRuntimeName:
+		return r.reconcileLlamaCppLoad(ctx, logc, adapter, isvc)
+	default:
 		r.setCondition(adapter, LoRAConditionAvailable, metav1.ConditionFalse,
 			LoRAReasonRuntimeMismatch,
-			fmt.Sprintf("referenced InferenceService/%s/%s runtime=%q, expected sglang",
+			fmt.Sprintf("referenced InferenceService/%s/%s runtime=%q, expected sglang, vllm, or llamacpp",
 				isvc.Namespace, isvc.Name, isvc.Spec.Runtime))
 		r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
-			LoRAReasonRuntimeMismatch, "skipped: target runtime is not sglang")
+			LoRAReasonRuntimeMismatch, "skipped: target runtime is not supported")
 		r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
-			LoRAReasonRuntimeMismatch, "load cannot proceed against a non-sglang runtime")
+			LoRAReasonRuntimeMismatch, "load cannot proceed against an unsupported runtime")
 		// Backoff the same way the NotFound branch does: the spec is
 		// not actionable until the operator changes something.
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, adapter)
@@ -390,20 +416,25 @@ func (r *LoRAAdapterReconciler) reconcileDelete(ctx context.Context, logc ctrlLo
 
 	// A keyed SGLang guards /unload_lora_adapter too, and the load path refuses
 	// keyed backends, so this controller has loaded nothing there to unload.
-	if isvc.Spec.Runtime == RuntimeSGLANG && isvc.Status.Endpoint != "" && !inferenceServiceRequiresAPIKey(isvc) {
-		baseURL, err := r.URLResolver(ctx, r.Client, isvc)
-		if err == nil {
-			if unloadErr := r.AdapterClient.UnloadAdapter(ctx, baseURL, adapter.Spec.Name); unloadErr != nil {
-				// best-effort: log and drop the finalizer anyway.
-				logc.Error(unloadErr, "sglang /unload_lora_adapter failed; dropping finalizer",
-					"loraAdapter", adapter.Name)
-				r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
-					LoRAReasonUnloadUnsuccessful, unloadErr.Error())
-				r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
-					LoRAReasonUnloadUnsuccessful, unloadErr.Error())
-				_ = r.Status().Update(ctx, adapter)
+	switch loraAdapterRuntime(isvc) {
+	case RuntimeSGLANG:
+		if isvc.Status.Endpoint != "" && !inferenceServiceRequiresAPIKey(isvc) {
+			baseURL, err := r.URLResolver(ctx, r.Client, isvc)
+			if err == nil {
+				if unloadErr := r.AdapterClient.UnloadAdapter(ctx, baseURL, adapter.Spec.Name); unloadErr != nil {
+					// best-effort: log and drop the finalizer anyway.
+					logc.Error(unloadErr, "sglang /unload_lora_adapter failed; dropping finalizer",
+						"loraAdapter", adapter.Name)
+					r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
+						LoRAReasonUnloadUnsuccessful, unloadErr.Error())
+					r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
+						LoRAReasonUnloadUnsuccessful, unloadErr.Error())
+					_ = r.Status().Update(ctx, adapter)
+				}
 			}
 		}
+	case RuntimeVLLM:
+		r.reconcileVLLMDelete(ctx, logc, adapter, isvc)
 	}
 
 	controllerutil.RemoveFinalizer(adapter, loraAdapterFinalizer)

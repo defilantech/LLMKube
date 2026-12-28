@@ -1134,6 +1134,7 @@ func buildExecutorConfig(
 		Mode:                   isvc.Spec.Mode,
 		ModelPoolingType:       modelPoolingType(model),
 		ModelArchitecture:      modelArchitecture(model),
+		LoraAdapters:           isvc.Spec.LoraAdapters,
 		ExtraArgs:              isvc.Spec.ExtraArgs,
 		TurboQuantBits:         derefInt32(isvc.Spec.TurboQuantBits),
 		PagedSSDCacheDir:       derefString(isvc.Spec.PagedSSDCacheDir),
@@ -3145,6 +3146,7 @@ func specHashWithReplicas(isvc *inferencev1alpha1.InferenceService, replicas *in
 		CacheTypeCustomV       string
 		TensorOverrides        []string
 		MetadataOverrides      []string
+		LoraAdapters           []inferencev1alpha1.LlamaCppLoRAAdapter `json:",omitempty"`
 		ExtraArgs              []string
 		ReasoningBudget        *int32
 		ReasoningBudgetMessage string
@@ -3175,6 +3177,7 @@ func specHashWithReplicas(isvc *inferencev1alpha1.InferenceService, replicas *in
 		CacheTypeCustomV:       isvc.Spec.CacheTypeCustomV,
 		TensorOverrides:        isvc.Spec.TensorOverrides,
 		MetadataOverrides:      isvc.Spec.MetadataOverrides,
+		LoraAdapters:           isvc.Spec.LoraAdapters,
 		ExtraArgs:              isvc.Spec.ExtraArgs,
 		ReasoningBudget:        isvc.Spec.ReasoningBudget,
 		ReasoningBudgetMessage: isvc.Spec.ReasoningBudgetMessage,

@@ -50,7 +50,8 @@ When `IngressOnly` or `Strict` is active, the controller automatically allows:
 - **`controller-manager`** (scoped by both `namespaceSelector` to the operator
   namespace and `podSelector` `control-plane: controller-manager`): needed for
   `ModelPool` idle checks, drain-before-rollout (`/slots`, `/metrics`), and
-  `LoRAAdapter` (`/load_lora_adapter`, `/unload_lora_adapter`).
+  `LoRAAdapter` (`/load_lora_adapter`, `/unload_lora_adapter` for SGLang and
+  `/v1/load_lora_adapter`, `/v1/unload_lora_adapter` for vLLM).
 - **Same-namespace `ModelRouter` `router-proxy` pods** (`podSelector` matching
   `inference.llmkube.dev/model-router` with no `namespaceSelector`): restricted
   to the `InferenceService`'s own namespace so pods in other tenant namespaces
