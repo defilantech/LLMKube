@@ -484,11 +484,13 @@ type RouterRule struct {
 // All declared fields are ANDed. Empty match fields are not considered.
 type RuleMatch struct {
 	// DataClassification matches if the inbound request carries any of
-	// these classifications. The classification is the value of the
-	// request header named by Policy.Classification.HeaderKey
-	// (x-llmkube-classification by default); the router does not classify
-	// the request body, so a request without the header matches no
-	// dataClassification rule. Common values: "public", "internal",
+	// these classifications. Under mode "header-only" the classification is
+	// the value of the header named by Policy.Classification.HeaderKey
+	// (x-llmkube-classification by default); the router does not read the
+	// request body. Under mode "detector" or "hybrid" on dataPlane: Proxy,
+	// the router-proxy resolves the classification from request content and
+	// any configured guardrails callout, and a sensitive detector result can
+	// elevate a non-sensitive header. Common values: "public", "internal",
 	// "confidential", "pii", "phi".
 	// +optional
 	DataClassification []string `json:"dataClassification,omitempty"`
@@ -846,17 +848,18 @@ type BudgetSpec struct {
 // ClassificationPolicy configures classification of inbound requests.
 type ClassificationPolicy struct {
 	// Mode determines how the router determines a request's
-	// classification.
+	// classification on dataPlane: Proxy.
 	// "header-only" (default) trusts the request header
 	//   (HeaderKey, defaults to x-llmkube-classification) and never reads
-	//   a classification from the request body. It is the only implemented
-	//   mode.
-	// "detector" and "hybrid" are reserved for a future in-proxy content
-	//   classifier (#441) and are refused today. On dataPlane: Proxy the
-	//   webhook rejects them and a router that sets either is not
-	//   Validated (reason ClassifierNotImplemented when nothing else in the
-	//   spec is invalid). On dataPlane: Gateway and AgentGateway a
-	//   dataClassification match under either is refused.
+	//   a classification from the request body.
+	// "detector" ignores the classification header and classifies the
+	//   request content with the built-in detector, plus the guardrails
+	//   callout when configured.
+	// "hybrid" uses a sensitive classification header when present;
+	//   otherwise it uses the detector or guardrails result, and a sensitive
+	//   content finding elevates a non-sensitive header.
+	// On dataPlane: Gateway and AgentGateway a dataClassification match
+	// under detector or hybrid is refused.
 	// +kubebuilder:validation:Enum=header-only;detector;hybrid
 	// +kubebuilder:default=header-only
 	// +optional
@@ -873,6 +876,29 @@ type ClassificationPolicy struct {
 	// Defaults to ["pii", "phi"].
 	// +optional
 	SensitiveClassifications []string `json:"sensitiveClassifications,omitempty"`
+
+	// Guardrails configures an external gRPC classifier the router-proxy
+	// calls on every request in detector or hybrid mode. Any call failure
+	// rejects the request with HTTP 503 rather than bypassing policy.
+	// Proxy data plane only; requires mode detector or hybrid.
+	// +optional
+	Guardrails *GuardrailsPolicy `json:"guardrails,omitempty"`
+}
+
+// GuardrailsPolicy configures the external classification callout.
+type GuardrailsPolicy struct {
+	// Address is the host:port of the gRPC service implementing
+	// llmkube.guardrails.v1.Classifier/Classify. Plaintext gRPC is used;
+	// the request text, model and path are sent to this address.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Address string `json:"address"`
+
+	// Timeout bounds each Classify call. Defaults to 2s; must be between
+	// 100ms and 30s. A timeout rejects the request with HTTP 503.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('100ms') && duration(self) <= duration('30s')",message="timeout must be between 100ms and 30s"
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
 }
 
 // AuditLogPolicy configures audit log emission.

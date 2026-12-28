@@ -211,6 +211,31 @@ var (
 		[]string{labelRouter, "rule", "classification"},
 	)
 
+	RouterClassifiedRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "llmkube_router_classified_requests_total",
+			Help: "Total number of router-proxy requests whose classification resolved with a source in a content-aware mode, by source and classification.",
+		},
+		[]string{labelRouter, "source", "classification"},
+	)
+
+	RouterClassificationConfidence = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "llmkube_router_classification_confidence",
+			Help:    "Confidence score of detector or guardrails classifications, by source.",
+			Buckets: []float64{0.1, 0.25, 0.5, 0.7, 0.8, 0.9, 0.95, 0.99, 1},
+		},
+		[]string{labelRouter, "source"},
+	)
+
+	RouterClassifierErrorsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "llmkube_router_classifier_errors_total",
+			Help: "Failed classification attempts that failed requests closed, by bounded reason.",
+		},
+		[]string{labelRouter, "reason"},
+	)
+
 	RouterActiveBackends = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "llmkube_router_active_backends",
@@ -771,6 +796,9 @@ var RouterCollectors = []prometheus.Collector{
 	RouterShadowRequestsTotal,
 	RouterShadowRequestDuration,
 	RouterFailClosedTotal,
+	RouterClassifiedRequestsTotal,
+	RouterClassificationConfidence,
+	RouterClassifierErrorsTotal,
 	RouterActiveBackends,
 	RouterBackendHealth,
 	RouterEndpointSourceReady,

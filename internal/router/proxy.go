@@ -86,6 +86,11 @@ type Proxy struct {
 	// flow holds the request-level flow-control scheduler. Nil when
 	// policy.flowControl is unset.
 	flow *flowScheduler
+	// guardrails is the gRPC classification callout client when
+	// policy.classification.guardrails is set. guardrailsErr records a
+	// construction failure; requests fail closed while it is non-nil.
+	guardrails    *guardrailsClient
+	guardrailsErr error
 }
 
 // budgetGaugeKey identifies one published token budget gauge series.
@@ -183,6 +188,9 @@ func NewProxy(cfg *Config, logger *slog.Logger, opts ...ProxyOption) *Proxy {
 	}
 	p.budgets.onTeamOverflow = p.observeTeamOverflow
 	p.budgetGauge = newGaugePublisher(budgetGaugeInterval, p.observeBudgets)
+	if gcfg := cfg.Policy.Classification.Guardrails; gcfg != nil {
+		p.guardrails, p.guardrailsErr = newGuardrailsClient(gcfg)
+	}
 	return p
 }
 
@@ -432,6 +440,25 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			return
 		}
 		p.attributeRequest(&features, r)
+
+		// Classification runs before matching, the fail-closed gate,
+		// budgets, and dispatch on every POST /v1 request. A configured
+		// guardrails failure rejects the request closed with no routing
+		// decision and no backend contacted.
+		if cerr := p.classifyRequest(r.Context(), body, r, upstreamPath, &features); cerr != nil {
+			if r.Context().Err() != nil && errors.Is(cerr, context.Canceled) {
+				p.audit(features, MatchResult{}, nil, statusClientClosedRequest,
+					"client_cancelled", 0, budgetAudit{}, "error", cerr.Error())
+				p.observeRequest(&features, &MatchResult{}, nil, "client_cancelled", 0)
+				return
+			}
+			writeErrorFor(anthropic, w, http.StatusServiceUnavailable, "classification unavailable")
+			p.audit(features, MatchResult{}, nil, http.StatusServiceUnavailable,
+				"classification_unavailable", 0, budgetAudit{}, "error", cerr.Error())
+			p.observeRequest(&features, &MatchResult{}, nil, "classification_unavailable", 0)
+			p.observeClassifierError(cerr.Reason)
+			return
+		}
 
 		decision := p.matcher.Match(&features)
 		if len(decision.Backends) == 0 {
@@ -1868,6 +1895,12 @@ func (p *Proxy) audit(
 	if f.Caller != "" {
 		attrs = append(attrs, "caller", f.Caller)
 	}
+	if f.ClassificationSource != "" {
+		attrs = append(attrs, "classificationSource", f.ClassificationSource)
+	}
+	if f.ClassificationScored {
+		attrs = append(attrs, "classificationConfidence", f.ClassificationConfidence)
+	}
 	if dec.Rule != nil {
 		attrs = append(attrs, "rule", dec.Rule.Name)
 	}
@@ -1915,6 +1948,16 @@ func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Bac
 	prommetrics.RouterRequestDuration.WithLabelValues(
 		p.routerName, ruleName, backendName,
 	).Observe(elapsed.Seconds())
+	if f.ClassificationSource != "" {
+		prommetrics.RouterClassifiedRequestsTotal.WithLabelValues(
+			p.routerName, f.ClassificationSource, f.Classification,
+		).Inc()
+	}
+	if f.ClassificationScored {
+		prommetrics.RouterClassificationConfidence.WithLabelValues(
+			p.routerName, f.ClassificationSource,
+		).Observe(f.ClassificationConfidence)
+	}
 	// Refresh the per-backend health gauge to reflect the dispatcher's
 	// current quarantine state. The dispatcher already flipped the
 	// atomic.Bool on Dispatch return (healthy on 2xx, unhealthy on 5xx
@@ -1923,6 +1966,15 @@ func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Bac
 		p.refreshBackendHealth(chosen.Name)
 	}
 	p.updateActiveBackendsMetrics()
+}
+
+// observeClassifierError records a failed classification stage by bounded
+// reason.
+func (p *Proxy) observeClassifierError(reason string) {
+	if reason == "" {
+		reason = classifierReasonUnavailable
+	}
+	prommetrics.RouterClassifierErrorsTotal.WithLabelValues(p.routerName, reason).Inc()
 }
 
 // observeFailClosed records the llmkube_router_fail_closed_total counter

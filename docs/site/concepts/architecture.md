@@ -177,13 +177,13 @@ A few decisions worth being explicit about:
   `InferenceService`.** That keeps the simple case simple (just
   declare a model, get a serving endpoint) and lets the policy
   case grow without overloading the inference surface.
-- **The data classification is read from a request header, not
-  inferred.** Operators can opt in to classifier sidecars later;
-  the v1alpha1 contract is "the caller asserts the
-  classification" so the proxy never has to be the source of
-  truth for what data is sensitive. Until the classifier lands,
-  the `detector` and `hybrid` classification modes are refused
-  (see [`Where the classification comes from`](./model-router#where-the-classification-comes-from)).
+- **Data classification can be asserted or inferred.** In
+  `header-only` mode the caller asserts the classification in a
+  request header. In `detector` and `hybrid` modes the proxy
+  classifies request content with the built-in detector and an
+  optional guardrails callout. Guardrails failures reject the
+  request instead of bypassing policy; see
+  [`Where the classification comes from`](./model-router#where-the-classification-comes-from).
 
 ## Where things live in the repo
 

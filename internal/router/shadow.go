@@ -119,6 +119,9 @@ func (s *shadower) close() {
 func (p *Proxy) Close() {
 	p.shadows.close()
 	p.budgetGauge.close()
+	if p.guardrails != nil {
+		_ = p.guardrails.Close()
+	}
 }
 
 // shadowTargets returns the backends a shadow rule mirrors this request to:

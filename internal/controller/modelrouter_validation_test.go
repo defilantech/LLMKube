@@ -253,51 +253,29 @@ func TestValidateModelRouterCustomSensitiveClassifications(t *testing.T) {
 	}
 }
 
-// TestValidateModelRouterRefusesUnimplementedClassifier pins the Proxy data
-// plane's refusal of classification modes that need a classifier the
-// router-proxy does not have. The proxy reads a request's classification from
-// the header alone, so under "detector" or "hybrid" a request whose body holds
-// an SSN and carries no header would match no pii rule and fall through to the
-// defaultRoute, here a cloud backend. An empty dataPlane is Proxy: the CRD
-// defaults it, and the webhook sees the defaulted object.
-func TestValidateModelRouterRefusesUnimplementedClassifier(t *testing.T) {
+// TestValidateModelRouterAcceptsClassificationModes pins that the Proxy data
+// plane accepts detector and hybrid modes; the refusal that guarded the
+// unimplemented classifier is gone.
+func TestValidateModelRouterAcceptsClassificationModes(t *testing.T) {
 	for _, plane := range []inferencev1alpha1.ModelRouterDataPlane{"", inferencev1alpha1.ModelRouterDataPlaneProxy} {
-		planeName := string(plane)
-		if planeName == "" {
-			planeName = "unset"
-		}
 		for _, mode := range []string{"detector", "hybrid"} {
-			t.Run(planeName+"/"+mode, func(t *testing.T) {
+			t.Run(string(plane)+"/"+mode, func(t *testing.T) {
 				mr := validRouter()
 				mr.Spec.DataPlane = plane
 				mr.Spec.DefaultRoute = testRouterCloudBackend
 				mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
 					Classification: &inferencev1alpha1.ClassificationPolicy{Mode: mode},
 				}
-				errs := validateModelRouter(mr)
-				var got *ModelRouterValidationError
-				for i := range errs {
-					if errs[i].Field == "spec.policy.classification.mode" {
-						got = &errs[i]
-					}
-				}
-				if got == nil {
-					t.Fatalf("mode %q on the Proxy data plane passed validation; want an error at "+
-						"spec.policy.classification.mode, got: %q", mode, formatValidationErrors(errs))
-				}
-				for _, want := range []string{`"` + mode + `"`, "header-only", "#441"} {
-					if !strings.Contains(got.Message, want) {
-						t.Errorf("message %q does not mention %s", got.Message, want)
-					}
+				if errs := validateModelRouter(mr); len(errs) != 0 {
+					t.Fatalf("mode %q on the Proxy data plane failed validation: %s", mode, formatValidationErrors(errs))
 				}
 			})
 		}
 	}
 }
 
-// TestValidateModelRouterAcceptsHeaderOnlyClassification keeps the refusal
-// from reaching the implemented mode: header-only, an unset mode, and an unset
-// classification block all pass.
+// TestValidateModelRouterAcceptsHeaderOnlyClassification keeps header-only,
+// an unset mode, and an unset classification block passing.
 func TestValidateModelRouterAcceptsHeaderOnlyClassification(t *testing.T) {
 	for name, policy := range map[string]*inferencev1alpha1.RouterPolicy{
 		"no policy":         nil,
@@ -315,12 +293,74 @@ func TestValidateModelRouterAcceptsHeaderOnlyClassification(t *testing.T) {
 	}
 }
 
-// TestValidateModelRouterClassifierRefusalIsProxyOnly pins the scope of the
-// refusal. The Gateway and AgentGateway data planes keep their own check, a
-// dataClassification match under detector or hybrid is refused there by
-// unsupportedMatchFields, and a router on those planes that sets the mode
-// without such a match compiles nothing that reads it.
-func TestValidateModelRouterClassifierRefusalIsProxyOnly(t *testing.T) {
+// TestValidateModelRouterClassificationGuardrails covers the Proxy-mode checks
+// on policy.classification.guardrails: mode requirement, host:port address,
+// timeout bounds, and omission/default behavior.
+func TestValidateModelRouterClassificationGuardrails(t *testing.T) {
+	validGuardrails := func() *inferencev1alpha1.GuardrailsPolicy {
+		return &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails.platform.svc:50051"}
+	}
+	cases := []struct {
+		name       string
+		mode       string
+		guardrails *inferencev1alpha1.GuardrailsPolicy
+		wantField  string
+		wantSubstr string
+	}{
+		{name: "detector valid", mode: "detector", guardrails: validGuardrails()},
+		{name: "hybrid valid timeout", mode: "hybrid", guardrails: &inferencev1alpha1.GuardrailsPolicy{
+			Address: "127.0.0.1:50051", Timeout: &metav1.Duration{Duration: 500 * time.Millisecond},
+		}},
+		{name: "guardrails requires content mode", mode: "header-only", guardrails: validGuardrails(),
+			wantField: "spec.policy.classification.guardrails", wantSubstr: "requires policy.classification.mode"},
+		{name: "unset mode with guardrails", mode: "", guardrails: validGuardrails(),
+			wantField: "spec.policy.classification.guardrails", wantSubstr: "requires policy.classification.mode"},
+		{name: "address missing port", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails"},
+			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "host:port"},
+		{name: "address bad port", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:70000"},
+			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "invalid port"},
+		{name: "address scheme rejected", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "http://guardrails:50051"},
+			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "host:port"},
+		{name: "timeout zero", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{
+			Address: "guardrails:50051", Timeout: &metav1.Duration{Duration: 0},
+		}, wantField: "spec.policy.classification.guardrails.timeout", wantSubstr: "between"},
+		{name: "timeout too short", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{
+			Address: "guardrails:50051", Timeout: &metav1.Duration{Duration: 50 * time.Millisecond},
+		}, wantField: "spec.policy.classification.guardrails.timeout", wantSubstr: "between"},
+		{name: "timeout too long", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{
+			Address: "guardrails:50051", Timeout: &metav1.Duration{Duration: time.Minute},
+		}, wantField: "spec.policy.classification.guardrails.timeout", wantSubstr: "between"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := validRouter()
+			mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
+				Classification: &inferencev1alpha1.ClassificationPolicy{
+					Mode:       tc.mode,
+					Guardrails: tc.guardrails,
+				},
+			}
+			errs := validateModelRouter(mr)
+			if tc.wantField == "" {
+				if len(errs) != 0 {
+					t.Fatalf("expected no errors, got: %s", formatValidationErrors(errs))
+				}
+				return
+			}
+			for _, e := range errs {
+				if e.Field == tc.wantField && strings.Contains(e.Message, tc.wantSubstr) {
+					return
+				}
+			}
+			t.Errorf("want %s containing %q, got: %s", tc.wantField, tc.wantSubstr, formatValidationErrors(errs))
+		})
+	}
+}
+
+// TestValidateModelRouterClassificationGuardrailsProxyOnly pins that static
+// validation skips guardrails on non-Proxy data planes; those planes refuse the
+// field in their own honest-boundary checks.
+func TestValidateModelRouterClassificationGuardrailsProxyOnly(t *testing.T) {
 	for _, plane := range []inferencev1alpha1.ModelRouterDataPlane{
 		inferencev1alpha1.ModelRouterDataPlaneGateway,
 		inferencev1alpha1.ModelRouterDataPlaneAgentGateway,
@@ -328,49 +368,14 @@ func TestValidateModelRouterClassifierRefusalIsProxyOnly(t *testing.T) {
 		mr := validRouter()
 		mr.Spec.DataPlane = plane
 		mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
-			Classification: &inferencev1alpha1.ClassificationPolicy{Mode: "detector"},
+			Classification: &inferencev1alpha1.ClassificationPolicy{
+				Mode:       "detector",
+				Guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:50051"},
+			},
 		}
-		if errsContain(validateModelRouter(mr), "spec.policy.classification.mode") {
-			t.Errorf("%s: static validation refused the mode; that data plane refuses it in its own match check", plane)
+		if errsContain(validateModelRouter(mr), "spec.policy.classification.guardrails") {
+			t.Errorf("%s: static validation refused guardrails; that data plane refuses it in its own check", plane)
 		}
-	}
-}
-
-// TestValidationFailureReason: the Validated reason is
-// ClassifierNotImplemented only when the unimplemented mode is the spec's
-// sole problem. A spec that is also malformed reports SpecInvalid, so the
-// reason never suggests that changing the mode alone makes the router valid.
-func TestValidationFailureReason(t *testing.T) {
-	classifier := func(mode string) *inferencev1alpha1.ModelRouter {
-		mr := validRouter()
-		mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
-			Classification: &inferencev1alpha1.ClassificationPolicy{Mode: mode},
-		}
-		return mr
-	}
-	alsoMalformed := classifier("detector")
-	alsoMalformed.Spec.DefaultRoute = "ghost"
-	malformed := validRouter()
-	malformed.Spec.DefaultRoute = "ghost"
-
-	for name, tc := range map[string]struct {
-		mr   *inferencev1alpha1.ModelRouter
-		want string
-	}{
-		"detector only":       {classifier("detector"), "ClassifierNotImplemented"},
-		"hybrid only":         {classifier("hybrid"), "ClassifierNotImplemented"},
-		"detector and a typo": {alsoMalformed, ModelRouterReasonSpecInvalid},
-		"a typo only":         {malformed, ModelRouterReasonSpecInvalid},
-	} {
-		t.Run(name, func(t *testing.T) {
-			errs := validateModelRouter(tc.mr)
-			if len(errs) == 0 {
-				t.Fatal("test setup: expected validation errors")
-			}
-			if got := validationFailureReason(errs); got != tc.want {
-				t.Errorf("reason = %q, want %q (errors: %s)", got, tc.want, formatValidationErrors(errs))
-			}
-		})
 	}
 }
 

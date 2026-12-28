@@ -189,12 +189,19 @@ This is the property regulated industries (healthcare, finance, defense, manufac
 
 ### Where the classification comes from
 
-The gate acts on the classification a request carries, and the router reads it from a request header: `policy.classification.headerKey`, `x-llmkube-classification` by default. The router never classifies the request body. A request that holds regulated data but carries no header is unclassified: it matches no `dataClassification` rule and goes wherever an unclassified request goes, `defaultRoute` included. Have the caller, or a gateway in front of the router, set the header on every request that carries sensitive data.
+`policy.classification.mode` controls how the router-proxy determines a request's classification on `dataPlane: Proxy`:
 
-`policy.classification.mode` accepts `header-only` (the default), `detector` and `hybrid`, but only `header-only` is implemented. `detector` and `hybrid` are reserved for an in-proxy content classifier ([#441](https://github.com/defilantech/LLMKube/issues/441)) and are refused until it ships, so a router never appears to inspect content it does not:
+- `header-only` (default) reads `policy.classification.headerKey`, `x-llmkube-classification` by default, and never reads a classification from the request body. A request without the header is unclassified: it matches no `dataClassification` rule and goes wherever an unclassified request goes, `defaultRoute` included.
+- `detector` ignores the classification header and classifies request content with the built-in detector. It scans decoded JSON string tokens, object keys and values, and numeric literals, or non-file `multipart/form-data` field values, and never HTTP headers. It labels `pii` for valid US SSNs (confidence 0.98), Luhn-valid 13-19 digit payment cards (0.97), and common API secret patterns (`sk-`, `sk-ant-`, `AKIA`/`ASIA`, `gh[pousr]_`, `xox[baprs]-`, `AIza`, PEM private key headers) (0.95), and `phi` for keyword markers such as MRN, medical record, patient id, date of birth, diagnosis, ICD-10, prescription, HIPAA, and protected health information (0.70). It is a heuristic: it can miss sensitive content or flag benign text.
+- `hybrid` uses a sensitive classification header when present. Otherwise it uses a content finding, and a sensitive content finding elevates a non-sensitive header. With no header and no content finding, the request is unclassified.
 
-- On `dataPlane: Proxy`, the webhook rejects either mode at `kubectl apply`. A router that already sets one, such as one created before this check, reports `Validated=False` with reason `ClassifierNotImplemented`, and the operator leaves its router-proxy as it was: a new router gets no proxy, and an existing one keeps serving the last config that compiled. The router-proxy itself refuses to start on a config that names either mode.
-- On `dataPlane: Gateway` and `dataPlane: AgentGateway`, a `dataClassification` match under either mode is refused.
+In `detector` and `hybrid` modes, `policy.classification.guardrails` configures an external gRPC classifier callout. It requires `dataPlane: Proxy` and mode `detector` or `hybrid`; it is refused on `Gateway` and `AgentGateway`, and validation rejects it in `header-only` mode. `address` is a required `host:port`; `timeout` defaults to `2s` and must be between `100ms` and `30s`. The proxy connects lazily and calls plaintext gRPC service `llmkube.guardrails.v1.Classifier/Classify` with the request text (the decoded values joined by newlines), model, and path, never HTTP headers. The response carries a classification and a confidence. An empty classification means no finding; a non-empty classification must match `^[a-z0-9][a-z0-9_-]{0,63}$` and confidence must be finite and in `[0, 1]`.
+
+A request-text extraction error rejects the request with HTTP `503`, audit outcome `classification_unavailable`, and no backend is contacted. When guardrails is configured, any callout transport error, timeout, or invalid response rejects the request the same way. Client cancellation still reports `client_cancelled` with status `499`, malformed JSON still returns `400`, and blocked adapter administration paths still return `403` before classification. The `header-only` path does not invoke the detector or guardrails.
+
+In `detector` and `hybrid` modes the audit log includes `classificationSource` (`header`, `detector`, or `guardrails`) when a source is set and `classificationConfidence` when the finding was scored. Header-only audit lines are unchanged. The proxy exposes `llmkube_router_classified_requests_total` by `router`, `source`, and `classification`, `llmkube_router_classification_confidence` by `router` and `source`, and `llmkube_router_classifier_errors_total` by `router` and bounded `reason` (`timeout`, `unavailable`, `invalid_response`, or `invalid_request`).
+
+On `dataPlane: Gateway` and `dataPlane: AgentGateway`, a `dataClassification` match under `detector` or `hybrid` is refused, and `policy.classification.guardrails` is refused because those planes do not run the router-proxy.
 
 ## Minimal example
 
@@ -816,6 +823,7 @@ When you specify `provider: anthropic` or `provider: openai` without `url`, the 
 **In scope:**
 
 - Routing rules: data classification, task complexity, required capabilities, model glob, header match
+- Inline content classification in `detector` and `hybrid` modes, with an optional guardrails callout
 - Strategies: primary-fallback, weighted and shadow
 - Fail-closed gate, both static (apply-time) and runtime
 - OpenAI-compatible request / response, including streaming SSE
@@ -876,6 +884,7 @@ slow?" needs upstream metrics, not the proxy log.
 - `fail_closed`: a fail-closed rule refused a sensitive request before
   dispatch (`503`).
 - `fail_closed_runtime`: every backend of a fail-closed rule failed (`503`).
+- `classification_unavailable`: classification in detector or hybrid mode failed, including a configured guardrails callout error, timeout, or invalid response (`503`).
 - `pool_activation_timeout` or `pool_incumbent_busy`: a ModelPool member
   was not resident in time (`503` with `Retry-After`).
 - `pool_pinned`: the ModelPool's `spec.activeMember` forces another member
@@ -1008,7 +1017,6 @@ When `Validated` is `False`, `phase` is `Failed`, and the operator changes nothi
 | Reason | Meaning |
 | --- | --- |
 | `SpecInvalid` | The spec breaks a rule the schema cannot express, such as a sensitive rule routed to a cloud backend or a `defaultRoute` naming no backend. |
-| `ClassifierNotImplemented` | `policy.classification.mode` is `detector` or `hybrid`, which need the in-proxy classifier that is not built yet ([#441](https://github.com/defilantech/LLMKube/issues/441)), and nothing else in the spec is invalid. Set `header-only`. See [Where the classification comes from](#where-the-classification-comes-from). |
 | `BackendResolutionFailed` | The backends `spec.backendSelector` resolves cannot serve as they stand: a ref-less `backends` entry that names no selected service, or a selector that selects nothing while `spec.backends` is empty. The message names the entry. |
 
 When the data plane cannot serve, `Available` flips to `False` with one of these reasons:

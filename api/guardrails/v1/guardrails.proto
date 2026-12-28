@@ -1,0 +1,49 @@
+// Copyright 2026.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package llmkube.guardrails.v1 defines the router-proxy guardrails callout.
+//
+// The router-proxy calls Classify in detector or hybrid mode when
+// policy.classification.guardrails is configured. text carries the request
+// body's decoded textual values joined by newlines, excluding HTTP headers.
+// An empty classification means the classifier found no sensitive content.
+// A transport error, timeout, invalid response, or unavailable server fails
+// closed: the proxy rejects the request instead of routing it unclassified.
+syntax = "proto3";
+
+package llmkube.guardrails.v1;
+
+option go_package = "github.com/defilantech/llmkube/api/guardrails/v1;guardrailsv1";
+
+// Classifier is the pluggable content-classification callout.
+service Classifier {
+  rpc Classify(ClassifyRequest) returns (ClassifyResponse);
+}
+
+message ClassifyRequest {
+  // text is the request's decoded textual values joined by newlines.
+  string text = 1;
+  // model is the request's model field, when present.
+  string model = 2;
+  // path is the request path the proxy received.
+  string path = 3;
+}
+
+message ClassifyResponse {
+  // classification is a data-classification label such as "pii" or "phi";
+  // empty means no sensitive content was found.
+  string classification = 1;
+  // confidence is a score from 0 to 1.
+  double confidence = 2;
+}

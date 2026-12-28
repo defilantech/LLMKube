@@ -171,6 +171,10 @@ func gatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *field.Pa
 		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil,
 			flowControlUnsupportedMessage("Gateway")))
 	}
+	if classificationGuardrailsSet(mr) {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "classification", "guardrails"), nil,
+			guardrailsUnsupportedMessage("Gateway")))
+	}
 	for i, rule := range mr.Spec.Rules {
 		if rule.Priority != "" {
 			errs = append(errs, field.Invalid(specPath.Child("rules").Index(i).Child("priority"), nil,
@@ -224,6 +228,10 @@ func agentGatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *fie
 	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
 		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil,
 			flowControlUnsupportedMessage("AgentGateway")))
+	}
+	if classificationGuardrailsSet(mr) {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "classification", "guardrails"), nil,
+			guardrailsUnsupportedMessage("AgentGateway")))
 	}
 	for i, rule := range mr.Spec.Rules {
 		if rule.Priority != "" {
