@@ -108,12 +108,54 @@ INFO for the first start and drop it afterwards.
 
 ## Storage
 
-Every member needs the weights on its node. With a ReadWriteMany class,
-`spec.modelCache.claimName` alone serves all members. Without one, give each
-member its own claim through `members[i].modelCache.claimName`; the claim
-replaces the service claim in that member's pod. All claims are user-owned
-and must exist before the service is created; a missing one fails the
-service with a message naming the member.
+Every member needs the weights on its node. There are three ways to get them
+there:
+
+| Storage | Set | Who stages the weights |
+|---|---|---|
+| A ReadWriteMany class | `spec.modelCache.claimName`, or the operator's shared cache with `modelCache.accessMode: ReadWriteMany` | the operator, once for the group |
+| Node-local or ReadWriteOnce, nothing staged yet | `modelCache.mode: perService` on the operator chart, and no `claimName` | the operator, once per member |
+| Weights already on a claim per node | `members[i].modelCache.claimName` | you |
+
+### Claims the operator creates per member
+
+With `modelCache.mode: perService`, a member with no `modelCache.claimName`, in
+a service with no `spec.modelCache.claimName`, gets a claim named
+`<service>-mn-<rank>-model-cache`. It follows the same rules as a single-node
+service's claim: ReadWriteOnce, sized by `spec.modelCache.size` or the
+operator's default, on `spec.modelCache.storageClassName` or the operator's
+class, and deleted with the service. The weights are then staged in one of two
+ways:
+
+- **By default** each member's own init container downloads them, in parallel.
+  The group is Ready once the slowest member is done.
+- **With `spec.modelCache.prefetch: true`** one prefetch Job per member stages
+  its claim first, and no member pod exists, or holds a GPU, until every claim
+  is staged. The Job runs on the member's node whatever the Model's
+  `prefetchNodeSelector`, `prefetchAffinity` and `prefetchTolerations` say.
+
+Members set `spec.nodeName`, which skips the scheduler, and a
+`WaitForFirstConsumer` claim (`local-path`, most cloud disks) is bound by the
+scheduler. So without a prefetch the operator first runs a short pod,
+`<service>-mn-<rank>-bind`, that is scheduled onto the member's node to bind the
+claim, and deletes it before it creates the members. Until then
+`MultiNodeGroupReady` has reason `BindingClaims` and names each unbound claim,
+with the scheduler's message if the pod cannot be placed. Use a
+`WaitForFirstConsumer` class: an `Immediate` one picks a node before the
+operator can say which.
+
+A claim stays on the node it was created for. If you move a rank to another
+node, or reorder `members`, the service goes to `Failed` and names the claim,
+because the operator does not delete staged weights. To move it, set
+`spec.suspend: true`, delete the claim, and set `suspend` back to `false`; the
+new claim is staged from scratch.
+
+### Claims you stage yourself
+
+`members[i].modelCache.claimName` replaces the claim in that member's pod. Such
+claims are user-owned and must exist before the service is created; a missing
+one fails the service with a message naming the member. No prefetch covers them,
+so `spec.modelCache.prefetch: true` on a group with one is refused.
 
 The operator swaps only the claim name, never the path, so the Model's path
 inside the claim must be identical on every member. Two things bite here.

@@ -266,6 +266,9 @@ func (r *ModelReconciler) prefetchJobReadTimeout() time.Duration {
 // prefetchTarget is one cache claim the Model is staged into.
 type prefetchTarget struct {
 	claim string
+	// node pins the Job to the node of the multiNode member the claim is for,
+	// "" when the Model's own placement decides.
+	node string
 	// own marks the Model's own target, the one that gates Ready.
 	own bool
 	// requestedBy lists the InferenceServices whose modelCache.prefetch or
@@ -310,7 +313,13 @@ func (r *ModelReconciler) prefetchTargets(model *inferencev1alpha1.Model, servic
 		if kind, _ := classifyPrefetchRequest(ref.svc, model, r.ModelCachePath); kind != prefetchApplies {
 			continue
 		}
-		add(ref.cache.pvcName(r.ModelCacheMode), false, ref.svc.Name)
+		for _, m := range serviceCacheMounts(ref.svc, ref.cache, r.ModelCacheMode) {
+			add(m.claim, false, ref.svc.Name)
+			// Another service may name a member's claim as its own; the pin stands.
+			if m.node != "" {
+				targets[index[m.claim]].node = m.node
+			}
+		}
 	}
 	return targets, ownReason
 }
@@ -816,6 +825,10 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	// see the claim, so the Job's lifetime bounds how long a wiped claim can
 	// pass as prefetched.
 	staged := entry.Phase == inferencev1alpha1.PrefetchPhaseSucceeded && entry.Fingerprint == fingerprint
+	claimCreated, err := r.memberClaimCreated(ctx, model.Namespace, t)
+	if err != nil {
+		return prefetchTargetOutcome{}, err
+	}
 
 	jobName := entry.JobName
 	if jobName == "" {
@@ -833,9 +846,16 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	defer cancel()
 
 	job := &batchv1.Job{}
-	err := r.Get(getCtx, types.NamespacedName{Name: jobName, Namespace: model.Namespace}, job)
+	err = r.Get(getCtx, types.NamespacedName{Name: jobName, Namespace: model.Namespace}, job)
 	switch {
 	case apierrors.IsNotFound(err):
+		// With the Job gone the entry is the only record, and one older than
+		// the claim describes a claim that no longer exists.
+		if staged && entry.LastTransitionTime.Before(&claimCreated) {
+			staged = false
+			setPrefetchPhase(entry, inferencev1alpha1.PrefetchPhasePending,
+				fmt.Sprintf("cache claim %q was created after it was last staged; staging it again", t.claim))
+		}
 		// A check Job on a single-writer claim that a pod has attached
 		// elsewhere stalls on Multi-Attach, so a routine re-verification
 		// waits for the claim to be free. A re-stage a service asked for
@@ -878,10 +898,8 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	// running or already finished: replace it. A Job without the annotations
 	// predates them and is adopted as current, so an upgrade never kills a
 	// download in flight.
-	builtFor, hasFingerprint := job.Annotations[annotationPrefetchFingerprint]
-	builtInto, hasClaim := job.Annotations[annotationPrefetchClaim]
-	if (hasFingerprint && builtFor != fingerprint) || (hasClaim && builtInto != t.claim) {
-		logger.Info("Prefetch job was built for an earlier spec or another claim; replacing it", "job", job.Name, "claim", t.claim, "builtInto", builtInto)
+	if prefetchJobStale(job, t, fingerprint, claimCreated) {
+		logger.Info("Prefetch job was built for an earlier spec or another claim; replacing it", "job", job.Name, "claim", t.claim, "builtInto", job.Annotations[annotationPrefetchClaim])
 		if err := deletePrefetchJob(ctx, r.Client, job); err != nil {
 			return prefetchTargetOutcome{}, fmt.Errorf("deleting stale prefetch job: %w", err)
 		}
@@ -952,6 +970,34 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	}
 }
 
+// prefetchJobStale reports whether a Job stages something other than what the
+// target now asks for. A member's Job is also stale when it was pinned to
+// another node, or when its claim is newer than it is (memberClaimCreated).
+func prefetchJobStale(job *batchv1.Job, t prefetchTarget, fingerprint string, claimCreated metav1.Time) bool {
+	builtFor, hasFingerprint := job.Annotations[annotationPrefetchFingerprint]
+	builtInto, hasClaim := job.Annotations[annotationPrefetchClaim]
+	return (hasFingerprint && builtFor != fingerprint) || (hasClaim && builtInto != t.claim) ||
+		job.Annotations[annotationMemberClaimNode] != t.node || job.CreationTimestamp.Before(&claimCreated)
+}
+
+// memberClaimCreated returns when the claim of a multiNode member was created,
+// zero for any other target or a claim that does not exist. Moving a rank to
+// another node recreates its claim, empty, under the same name, and neither
+// the entry nor a Job from before that says anything about it.
+func (r *ModelReconciler) memberClaimCreated(ctx context.Context, namespace string, t prefetchTarget) (metav1.Time, error) {
+	if t.node == "" {
+		return metav1.Time{}, nil
+	}
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := r.Get(ctx, types.NamespacedName{Name: t.claim, Namespace: namespace}, pvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return metav1.Time{}, nil
+		}
+		return metav1.Time{}, fmt.Errorf("checking prefetch cache claim %q: %w", t.claim, err)
+	}
+	return pvc.CreationTimestamp, nil
+}
+
 // prefetchSharedCacheClass is the class the shared claim gets when the Job
 // creates it: the Model's modelCache.storageClassName, which its services
 // inherit, else the operator's, as ensureModelCachePVC resolves it on the
@@ -967,7 +1013,8 @@ func prefetchSharedCacheClass(model *inferencev1alpha1.Model, operatorClass stri
 // found the staged files missing, which is a request to stage again.
 func (r *ModelReconciler) restageRequested(services []referencedService, claim string) bool {
 	for _, ref := range services {
-		if !ref.prefetch || ref.cache.pvcName(r.ModelCacheMode) != claim {
+		if !ref.prefetch || !slices.ContainsFunc(serviceCacheMounts(ref.svc, ref.cache, r.ModelCacheMode),
+			func(m cacheMount) bool { return m.claim == claim }) {
 			continue
 		}
 		if serviceReportsPrefetchedFilesMissing(ref.svc) {
@@ -1136,6 +1183,7 @@ func (r *ModelReconciler) startPrefetchTarget(ctx context.Context, model, jobMod
 		return prefetchTargetOutcome{reason: ReasonPrefetchFailed}, nil
 	}
 	job.Name = jobName
+	pinPrefetchJob(job, t.node)
 	if reverify {
 		job.Annotations[annotationPrefetchReverify] = "true"
 	}
@@ -1456,12 +1504,10 @@ func (r *ModelReconciler) setPrefetchTargetMismatch(model *inferencev1alpha1.Mod
 	}
 	var mismatched []string
 	for _, ref := range services {
-		claim, ok := unprefetchedConsumerClaim(ref.cache, model, r.ModelCacheMode, r.ModelCachePath, ref.prefetch)
-		if !ok {
-			continue
-		}
-		if !staged[claim] {
-			mismatched = append(mismatched, fmt.Sprintf("%s (claim %q)", ref.svc.Name, claim))
+		for _, claim := range unprefetchedConsumerClaims(ref.svc, ref.cache, model, r.ModelCacheMode, r.ModelCachePath, ref.prefetch) {
+			if !staged[claim] {
+				mismatched = append(mismatched, fmt.Sprintf("%s (claim %q)", ref.svc.Name, claim))
+			}
 		}
 	}
 	if len(mismatched) == 0 {
@@ -1646,6 +1692,21 @@ func (r *ModelReconciler) buildPrefetchJob(ctx context.Context, model *inference
 	}, nil
 }
 
+// pinPrefetchJob places a Job that stages a multiNode member's claim on that
+// member's node, which is also what binds a WaitForFirstConsumer claim there.
+// The Model's own placement is dropped: it says where a download may run when
+// the node is open, and can only contradict the pin. A no-op without a node.
+func pinPrefetchJob(job *batchv1.Job, node string) {
+	if node == "" {
+		return
+	}
+	job.Annotations[annotationMemberClaimNode] = node
+	spec := &job.Spec.Template.Spec
+	spec.NodeSelector = nil
+	spec.Affinity = nodeNameAffinity(node)
+	spec.Tolerations = memberNodeTolerations()
+}
+
 // restrictedPrefetchSecurityContext is the container security context every
 // container in a prefetch Job carries under --model-cache-prep=never. It is
 // applied to the downloaders and to prefetch-done only when the prep is
@@ -1701,4 +1762,22 @@ func (r *ModelReconciler) findModelForInferenceService(_ context.Context, obj cl
 	return []reconcile.Request{{
 		NamespacedName: types.NamespacedName{Name: isvc.Spec.ModelRef, Namespace: isvc.Namespace},
 	}}
+}
+
+// findModelForMemberClaim maps the operator's cache claim of a multiNode member
+// to the Model its service references. Moving a rank recreates its claim empty,
+// and no Job or service event tells the Model that what it staged is gone.
+func (r *ModelReconciler) findModelForMemberClaim(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetAnnotations()[annotationMemberClaimNode] == "" {
+		return nil
+	}
+	owner := metav1.GetControllerOf(obj)
+	if owner == nil || owner.Kind != "InferenceService" {
+		return nil
+	}
+	isvc := &inferencev1alpha1.InferenceService{}
+	if err := r.Get(ctx, types.NamespacedName{Name: owner.Name, Namespace: obj.GetNamespace()}, isvc); err != nil {
+		return nil
+	}
+	return r.findModelForInferenceService(ctx, isvc)
 }

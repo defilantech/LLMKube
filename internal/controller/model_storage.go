@@ -2683,8 +2683,6 @@ func (r *InferenceServiceReconciler) checkUserCacheClaim(ctx context.Context, is
 }
 
 func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache) error {
-	log := logf.FromContext(ctx)
-
 	// Bring-your-own cache PVC (#928): spec.modelCache.claimName names a
 	// user-owned claim, so the operator never creates, mutates, or deletes
 	// it — it only verifies the claim exists. A missing claim is surfaced as
@@ -2694,9 +2692,20 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 		return r.checkUserCacheClaim(ctx, isvc, claim, "spec.modelCache.claimName")
 	}
 
+	// A group's members sit on different nodes, which one ReadWriteOnce claim
+	// cannot serve, so each gets its own (#1752).
+	if managesMemberClaims(isvc, cache, r.ModelCacheMode) {
+		return r.ensureMemberCachePVCs(ctx, isvc, cache)
+	}
+	return r.ensureOperatorCachePVC(ctx, isvc, cache, cache.pvcName(r.ModelCacheMode), nil)
+}
+
+// ensureOperatorCachePVC creates the cache claim pvcName for a service if it is
+// absent, and grows a perService one to a raised modelCache.size.
+func (r *InferenceServiceReconciler) ensureOperatorCachePVC(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, pvcName string, annotations map[string]string) error {
+	log := logf.FromContext(ctx)
 	shared := resolveCacheMode(r.ModelCacheMode) == ModelCacheModeShared
 	namespace := isvc.Namespace
-	pvcName := cache.pvcName(r.ModelCacheMode)
 	if shared {
 		r.warnIgnoredModelCacheSize(isvc, cache)
 	}
@@ -2741,8 +2750,9 @@ func (r *InferenceServiceReconciler) ensureModelCachePVC(ctx context.Context, is
 
 	newPVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      pvcName,
-			Namespace: namespace,
+			Name:        pvcName,
+			Namespace:   namespace,
+			Annotations: annotations,
 			Labels: map[string]string{
 				"app.kubernetes.io/name":       "llmkube",
 				"app.kubernetes.io/component":  "model-cache",

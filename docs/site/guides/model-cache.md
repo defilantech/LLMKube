@@ -31,6 +31,10 @@ StorageClass's `WaitForFirstConsumer` volume binding behavior to bind on the
 node where the inference pod schedules. This avoids cross-node shared-RWO
 affinity but does not affect external provisioner helper pods (see below).
 
+A `multiNode` group gets one such claim per member instead,
+`<inferenceservice>-mn-<rank>-model-cache`, bound on that member's node; see
+[Multi-node inference](multi-node-inference.md#storage).
+
 ### Per-service storage class
 
 The cache class is an operator-wide choice (`modelCache.storageClass`), but an
@@ -212,7 +216,8 @@ resume it. Suspend, not `replicas: 0`: it scales the workload to zero even when
 an HPA (`spec.autoscaling`) or a ModelPool manages the replica count, and
 resuming restores the service's own count. `<claim>` is
 `llmkube-model-cache` in `shared` mode, `<name>-model-cache` in `perService`
-mode, the service's `spec.modelCache.claimName`, or `<name>-runtime-cache`
+mode (`<name>-mn-<rank>-model-cache`, one per member, for a `multiNode`
+service), the service's `spec.modelCache.claimName`, or `<name>-runtime-cache`
 with `runtimeCache.storage`:
 
 ```bash
