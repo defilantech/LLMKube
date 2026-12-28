@@ -51,14 +51,15 @@ var (
 	phiPattern        = regexp.MustCompile(`(?i)\b(?:mrn|medical record(?: number)?|patient(?: id)?|date of birth|dob|icd-?10|diagnosis|prescription|hipaa|protected health information)\b`)
 )
 
-// detectorScanner accumulates the best built-in detector finding across the
-// decoded request text values it is fed.
+// detectorScanner accumulates the best built-in detector finding for each
+// classification label across the decoded request text values it is fed.
 type detectorScanner struct {
-	best detection
-	ok   bool
+	best map[string]detection
 }
 
-func newDetectorScanner() *detectorScanner { return &detectorScanner{} }
+func newDetectorScanner() *detectorScanner {
+	return &detectorScanner{best: make(map[string]detection)}
+}
 
 // Scan checks one decoded request text value. Values are scanned
 // independently; the detector is a heuristic, not a complete PII guarantee.
@@ -93,12 +94,26 @@ func (s *detectorScanner) Scan(text string) {
 }
 
 func (s *detectorScanner) consider(d detection) {
-	if !s.ok || betterDetection(d, s.best) {
-		s.best, s.ok = d, true
+	if s.best == nil {
+		s.best = make(map[string]detection)
+	}
+	current, ok := s.best[d.Classification]
+	if !ok || betterDetection(d, current) {
+		s.best[d.Classification] = d
 	}
 }
 
-func (s *detectorScanner) Result() (detection, bool) { return s.best, s.ok }
+// Results returns the best finding per label, at most one pii and one phi, in
+// deterministic order.
+func (s *detectorScanner) Results() []detection {
+	out := make([]detection, 0, len(s.best))
+	for _, label := range []string{detectorClassificationPII, detectorClassificationPHI} {
+		if d, ok := s.best[label]; ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
 
 func betterDetection(a, b detection) bool {
 	if a.Confidence != b.Confidence {
@@ -111,7 +126,13 @@ func betterDetection(a, b detection) bool {
 }
 
 func hasValidSSN(text string) bool {
-	for _, candidate := range ssnPattern.FindAllString(text, -1) {
+	for _, match := range ssnPattern.FindAllStringIndex(text, -1) {
+		start, end := match[0], match[1]
+		candidate := text[start:end]
+		contiguous := !strings.ContainsAny(candidate, "- ")
+		if contiguous && ((start > 0 && text[start-1] == '.') || (end < len(text) && text[end] == '.')) {
+			continue
+		}
 		digits := strings.NewReplacer("-", "", " ", "").Replace(candidate)
 		if len(digits) != 9 {
 			continue

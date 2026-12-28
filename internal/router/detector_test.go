@@ -25,7 +25,17 @@ import (
 func detectOne(text string) (detection, bool) {
 	s := newDetectorScanner()
 	s.Scan(text)
-	return s.Result()
+	results := s.Results()
+	if len(results) == 0 {
+		return detection{}, false
+	}
+	best := results[0]
+	for _, d := range results[1:] {
+		if betterDetection(d, best) {
+			best = d
+		}
+	}
+	return best, true
 }
 
 func TestDetectorSSN(t *testing.T) {
@@ -55,6 +65,8 @@ func TestDetectorSSN(t *testing.T) {
 		"123450000",
 		"1234567890",
 		"123 45 67890",
+		"0.123456789",
+		"123456789.5",
 		"not an ssn",
 	}
 	for _, text := range invalid {
@@ -141,6 +153,25 @@ func TestDetectorBestMatch(t *testing.T) {
 	}
 }
 
+func TestDetectorRetainsPerLabelFindings(t *testing.T) {
+	s := newDetectorScanner()
+	s.Scan("patient 123-45-6789")
+	results := s.Results()
+	if len(results) != 2 {
+		t.Fatalf("Results() = %+v, want two findings (pii and phi)", results)
+	}
+	got := map[string]detection{}
+	for _, d := range results {
+		got[d.Classification] = d
+	}
+	if d := got["pii"]; d.Rule != "ssn" || d.Confidence != detectorConfidenceSSN {
+		t.Errorf("pii finding = %+v, want ssn confidence %v", d, detectorConfidenceSSN)
+	}
+	if d := got["phi"]; d.Rule != "phi-keyword" || d.Confidence != detectorConfidencePHI {
+		t.Errorf("phi finding = %+v, want phi-keyword confidence %v", d, detectorConfidencePHI)
+	}
+}
+
 func TestDetectorScanLargePayloadBudget(t *testing.T) {
 	text := strings.Repeat("hello world ", 80_000) + " 123-45-6789"
 	start := time.Now()
@@ -160,7 +191,7 @@ func BenchmarkDetectorScan(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s := newDetectorScanner()
 		s.Scan(text)
-		if _, ok := s.Result(); !ok {
+		if len(s.Results()) == 0 {
 			b.Fatal("expected detection")
 		}
 	}

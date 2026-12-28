@@ -1950,7 +1950,7 @@ func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Bac
 	).Observe(elapsed.Seconds())
 	if f.ClassificationSource != "" {
 		prommetrics.RouterClassifiedRequestsTotal.WithLabelValues(
-			p.routerName, f.ClassificationSource, f.Classification,
+			p.routerName, f.ClassificationSource, p.cfg.classificationMetricLabel(f.Classification),
 		).Inc()
 	}
 	if f.ClassificationScored {

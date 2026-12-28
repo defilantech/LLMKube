@@ -149,7 +149,7 @@ func (p *Proxy) classifyRequest(ctx context.Context, body []byte, r *http.Reques
 	}
 
 	var candidates []classificationCandidate
-	if d, ok := scanner.Result(); ok {
+	for _, d := range scanner.Results() {
 		candidates = append(candidates, classificationCandidate{
 			Classification: d.Classification,
 			Source:         classificationSourceDetector,

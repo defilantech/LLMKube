@@ -1069,6 +1069,32 @@ func (c *Config) SensitiveSet() map[string]bool {
 	return out
 }
 
+// classificationMetricLabel bounds the classification label on the
+// classified-requests metric. Unknown client-supplied header values collapse
+// to "other"; configured sensitive values, rule-declared values, and built-in
+// detector labels stay literal.
+func (c *Config) classificationMetricLabel(value string) string {
+	if value == "" {
+		return ""
+	}
+	if value == detectorClassificationPII || value == detectorClassificationPHI {
+		return value
+	}
+	for _, s := range c.Policy.Classification.Sensitive {
+		if value == s {
+			return value
+		}
+	}
+	for _, r := range c.Rules {
+		for _, s := range r.Match.DataClassification {
+			if value == s {
+				return value
+			}
+		}
+	}
+	return "other"
+}
+
 // ClassificationHeader returns the request header name carrying the
 // classification, defaulting to x-llmkube-classification.
 func (c *Config) ClassificationHeader() string {

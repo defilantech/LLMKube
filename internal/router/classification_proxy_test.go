@@ -146,6 +146,29 @@ func chatBody(content string) map[string]any {
 	}
 }
 
+func routerClassifiedSeriesExists(t *testing.T, routerName, source, classification string) bool {
+	t.Helper()
+	families, err := prommetrics.RouterRegistry.Gather()
+	if err != nil {
+		t.Fatalf("gather RouterRegistry: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != "llmkube_router_classified_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, lp := range m.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["router"] == routerName && labels["source"] == source && labels["classification"] == classification {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // lastAudit returns the last router.dispatch JSON log object.
 func (h *classificationHarness) lastAudit() map[string]any {
 	h.t.Helper()
@@ -871,6 +894,122 @@ func TestProxyClassificationConcurrentTTFTBudget(t *testing.T) {
 	t.Logf("median TTFT header-only=%s detector=%s delta=%s budget=%s", headerMedian, detectorMedian, delta, ttftBudget)
 	if delta > ttftBudget {
 		t.Errorf("detector median TTFT regression = %s, exceeds budget %s", delta, ttftBudget)
+	}
+}
+
+func TestProxyHybridMetricClassificationLabelBounded(t *testing.T) {
+	cases := []struct {
+		name      string
+		policy    ClassificationPolicy
+		header    string
+		wantLabel string
+		wantLocal int64
+		wantCloud int64
+	}{
+		{
+			name:      "unrecognized header collapses to other",
+			policy:    ClassificationPolicy{Mode: "hybrid"},
+			header:    "client-supplied-unlisted-value",
+			wantLabel: "other",
+			wantCloud: 1,
+		},
+		{
+			name:      "rule-declared value kept",
+			policy:    ClassificationPolicy{Mode: "hybrid"},
+			header:    "secret",
+			wantLabel: "secret",
+			wantLocal: 1,
+		},
+		{
+			name:      "configured sensitive value kept",
+			policy:    ClassificationPolicy{Mode: "hybrid", Sensitive: []string{"internal"}},
+			header:    "internal",
+			wantLabel: "internal",
+			wantCloud: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newClassificationHarness(t, tc.policy)
+			rec := h.postJSON("/v1/chat/completions", chatBody("hello"), map[string]string{
+				"X-LLMKube-Classification": tc.header,
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			if h.local.calls.Load() != tc.wantLocal || h.cloud.calls.Load() != tc.wantCloud {
+				t.Errorf("calls local=%d cloud=%d, want %d/%d",
+					h.local.calls.Load(), h.cloud.calls.Load(), tc.wantLocal, tc.wantCloud)
+			}
+			audit := h.lastAudit()
+			if audit["classification"] != tc.header || audit["classificationSource"] != "header" {
+				t.Errorf("audit classification/source = %v/%v, want %q/header",
+					audit["classification"], audit["classificationSource"], tc.header)
+			}
+			if got := testutil.ToFloat64(prommetrics.RouterClassifiedRequestsTotal.WithLabelValues(h.routerNm, "header", tc.wantLabel)); got != 1 {
+				t.Errorf("classified_requests_total{source=header,classification=%q} = %v, want 1", tc.wantLabel, got)
+			}
+			if tc.wantLabel != tc.header && routerClassifiedSeriesExists(t, h.routerNm, "header", tc.header) {
+				t.Errorf("classified_requests_total created a series for raw header classification %q", tc.header)
+			}
+		})
+	}
+}
+
+func TestProxyDetectorSensitivePhiWinsWhenPIIAlsoMatches(t *testing.T) {
+	local := newFakeBackend(t)
+	cloud := newFakeBackend(t)
+	cfg := &Config{
+		Backends: []Backend{
+			{Name: "local", Tier: "local", Address: local.URL()},
+			{Name: "cloud", Tier: "cloud", Address: cloud.URL(), Provider: "openai", Model: "gpt"},
+		},
+		Rules: []Rule{{
+			Name:       "phi-local",
+			Match:      RuleMatch{DataClassification: []string{"phi"}},
+			Route:      RuleRoute{Backends: []string{"local"}},
+			FailClosed: true,
+		}},
+		DefaultRoute: "cloud",
+		Policy: Policy{
+			Classification: ClassificationPolicy{Mode: "detector", Sensitive: []string{"phi"}},
+			AuditLog:       AuditLogPolicy{Sink: "stdout"},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("classification config: %v", err)
+	}
+	logs := &syncBuffer{}
+	routerName := "cls-" + strings.ReplaceAll(t.Name(), "/", "-")
+	proxy := NewProxy(cfg, slog.New(slog.NewJSONHandler(logs, nil)), WithRouterName(routerName))
+	t.Cleanup(proxy.Close)
+	mux := http.NewServeMux()
+	proxy.Mount(mux)
+	l := prometheus.Labels{"router": routerName}
+	prommetrics.RouterRequestsTotal.DeletePartialMatch(l)
+	prommetrics.RouterRequestDuration.DeletePartialMatch(l)
+	prommetrics.RouterFailClosedTotal.DeletePartialMatch(l)
+	prommetrics.RouterClassifiedRequestsTotal.DeletePartialMatch(l)
+	prommetrics.RouterClassificationConfidence.DeletePartialMatch(l)
+	prommetrics.RouterClassifierErrorsTotal.DeletePartialMatch(l)
+	h := &classificationHarness{
+		t: t, local: local, cloud: cloud, cfg: cfg, proxy: proxy,
+		handler: mux, logs: logs, routerNm: routerName,
+	}
+	rec := h.postJSON("/v1/chat/completions", chatBody("patient 123-45-6789"), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if h.local.calls.Load() != 1 || h.cloud.calls.Load() != 0 {
+		t.Fatalf("calls local=%d cloud=%d, want 1/0", h.local.calls.Load(), h.cloud.calls.Load())
+	}
+	audit := h.lastAudit()
+	if audit["classification"] != "phi" || audit["classificationSource"] != "detector" {
+		t.Errorf("audit classification/source = %v/%v, want phi/detector",
+			audit["classification"], audit["classificationSource"])
+	}
+	if got := testutil.ToFloat64(prommetrics.RouterClassifiedRequestsTotal.WithLabelValues(routerName, "detector", "phi")); got != 1 {
+		t.Errorf("classified_requests_total{source=detector,classification=phi} = %v, want 1", got)
 	}
 }
 
