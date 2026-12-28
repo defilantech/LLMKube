@@ -150,6 +150,7 @@ const (
 	modelRouterAgentGatewayReasonAuthzRequiresJWT       = "AuthorizationRequiresJWT"
 	modelRouterAgentGatewayReasonInvalidAuthz           = "InvalidAuthorization"
 	modelRouterAgentGatewayReasonUnsupportedAuditLog    = "UnsupportedAuditLogInAgentGatewayMode"
+	modelRouterAgentGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsafeSensitiveRoute   = "UnsafeSensitiveRoute"
 )
 
@@ -520,6 +521,14 @@ func (r *ModelRouterAgentGatewayReconciler) Reconcile(ctx context.Context, req c
 	// Same ordering as the auth checks (before any CreateOrUpdate).
 	if msg := agentGatewayUnsupportedAuditLogMessage(mr); msg != "" {
 		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedAuditLog, msg)
+	}
+
+	// Fail-loud on flow-control directives: policy.flowControl and rule
+	// priorities are enforced only by the router-proxy, which AgentGateway
+	// mode does not run. Generate NOTHING and explain, before any
+	// CreateOrUpdate.
+	if msg := agentGatewayUnsupportedFlowControlMessage(mr); msg != "" {
+		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedFlowControl, msg)
 	}
 
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and
@@ -1697,6 +1706,22 @@ func agentGatewayUnsupportedAuthMessage(mr *inferencev1alpha1.ModelRouter) strin
 		"fronts an InferencePool via HTTPRoute and compiles no SecurityPolicy, so JWT validation and per-team " +
 		"authorization would be silently unenforced. Configure auth on the agentgateway data plane, or use " +
 		"dataPlane: Gateway (Envoy AI Gateway) or Proxy"
+}
+
+// agentGatewayUnsupportedFlowControlMessage returns a non-empty message when
+// the router sets policy.flowControl or any rules[].priority. Both are
+// enforced only by the router-proxy (dataPlane: Proxy), so AgentGateway mode
+// refuses them rather than silently dropping them. Empty means neither is set.
+func agentGatewayUnsupportedFlowControlMessage(mr *inferencev1alpha1.ModelRouter) string {
+	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
+		return flowControlUnsupportedMessage("AgentGateway")
+	}
+	for _, rule := range mr.Spec.Rules {
+		if rule.Priority != "" {
+			return rulePriorityUnsupportedMessage("AgentGateway")
+		}
+	}
+	return ""
 }
 
 // agentGatewayUnsupportedAuditLogMessage returns a non-empty message when

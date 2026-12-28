@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
@@ -124,7 +125,189 @@ func validateModelRouter(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidat
 	errs = append(errs, validateAuditLog(spec)...)
 	errs = append(errs, validateProxyServiceName(mr)...)
 	errs = append(errs, validateClassificationMode(mr)...)
+	errs = append(errs, validateFlowControl(mr, nameSet, hasSelector)...)
 
+	return errs
+}
+
+// flowControlUnsupportedMessage returns the refusal message for
+// policy.flowControl on a non-Proxy data plane.
+func flowControlUnsupportedMessage(dataPlane string) string {
+	return fmt.Sprintf("policy.flowControl is a Proxy-mode field with no enforcement in dataPlane: %s; "+
+		"the router-proxy is not provisioned in %s mode. Use dataPlane: Proxy, or remove policy.flowControl",
+		dataPlane, dataPlane)
+}
+
+// rulePriorityUnsupportedMessage returns the refusal message for a rule
+// priority on a non-Proxy data plane.
+func rulePriorityUnsupportedMessage(dataPlane string) string {
+	return fmt.Sprintf("rules[].priority is enforced only by the router-proxy in dataPlane: Proxy; "+
+		"remove priority or use dataPlane: Proxy (%s mode does not run the router-proxy)", dataPlane)
+}
+
+// validateFlowControl performs the Proxy-mode checks on policy.flowControl
+// and rules[].priority. Non-Proxy data planes refuse these fields in their own
+// honest-boundary checks, so they are skipped here. Pure (mr.Spec only).
+func validateFlowControl(mr *inferencev1alpha1.ModelRouter, nameSet map[string]bool, hasSelector bool) []ModelRouterValidationError {
+	spec := &mr.Spec
+	switch spec.DataPlane {
+	case "", inferencev1alpha1.ModelRouterDataPlaneProxy:
+	default:
+		return nil
+	}
+	var fc *inferencev1alpha1.FlowControlPolicy
+	if spec.Policy != nil {
+		fc = spec.Policy.FlowControl
+	}
+	errs := validateFlowControlRulePriorities(spec, fc)
+	if fc == nil {
+		return errs
+	}
+	errs = append(errs, validateFlowControlPolicy(fc, nameSet, hasSelector)...)
+	return errs
+}
+
+func validateFlowControlRulePriorities(spec *inferencev1alpha1.ModelRouterSpec, fc *inferencev1alpha1.FlowControlPolicy) []ModelRouterValidationError {
+	const validTiers = "critical, interactive, background, batch"
+	var errs []ModelRouterValidationError
+	for i := range spec.Rules {
+		p := spec.Rules[i].Priority
+		if p == "" {
+			continue
+		}
+		if !router.IsFlowPriority(p) {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   fmt.Sprintf("spec.rules[%d].priority", i),
+				Message: fmt.Sprintf("%q must be one of %s", p, validTiers),
+			})
+		}
+		if fc == nil {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   fmt.Sprintf("spec.rules[%d].priority", i),
+				Message: "requires spec.policy.flowControl",
+			})
+		}
+	}
+	return errs
+}
+
+func validateFlowControlPolicy(fc *inferencev1alpha1.FlowControlPolicy, nameSet map[string]bool, hasSelector bool) []ModelRouterValidationError {
+	const validTiers = "critical, interactive, background, batch"
+	var errs []ModelRouterValidationError
+	if dp := fc.DefaultPriority; dp != "" && !router.IsFlowPriority(dp) {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.policy.flowControl.defaultPriority",
+			Message: fmt.Sprintf("%q must be one of %s", dp, validTiers),
+		})
+	}
+	errs = append(errs, validateFlowControlHeader("spec.policy.flowControl.priorityHeader", fc.PriorityHeader)...)
+	errs = append(errs, validateFlowControlHeader("spec.policy.flowControl.tenantHeader", fc.TenantHeader)...)
+	if fc.MaxWait == nil {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.policy.flowControl.maxWait",
+			Message: fmt.Sprintf("is required; must be between %s and %s", minRouterTimeout, maxRouterTimeout),
+		})
+	} else if d := fc.MaxWait.Duration; d < minRouterTimeout || d > maxRouterTimeout {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.policy.flowControl.maxWait",
+			Message: fmt.Sprintf("%s must be between %s and %s", d, minRouterTimeout, maxRouterTimeout),
+		})
+	}
+	errs = append(errs, validateFlowControlTiers(fc.Tiers)...)
+	errs = append(errs, validateFlowControlBackends(fc.Backends, nameSet, hasSelector)...)
+	return errs
+}
+
+func validateFlowControlHeader(field, value string) []ModelRouterValidationError {
+	if value == "" {
+		return nil
+	}
+	var errs []ModelRouterValidationError
+	if len(value) > 64 || !httpguts.ValidHeaderFieldName(value) {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   field,
+			Message: fmt.Sprintf("%q must be an HTTP header token of at most 64 characters", value),
+		})
+	}
+	if router.IsCredentialHeader(value) {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   field,
+			Message: fmt.Sprintf("%q carries a credential; its value would land in audit logs and metric labels", value),
+		})
+	}
+	return errs
+}
+
+func validateFlowControlTiers(tiers []inferencev1alpha1.FlowControlTier) []ModelRouterValidationError {
+	const validTiers = "critical, interactive, background, batch"
+	var errs []ModelRouterValidationError
+	seen := make(map[string]bool, len(tiers))
+	for i, t := range tiers {
+		path := fmt.Sprintf("spec.policy.flowControl.tiers[%d]", i)
+		name := strings.ToLower(strings.TrimSpace(t.Name))
+		if !router.IsFlowPriority(name) {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".name",
+				Message: fmt.Sprintf("%q must be one of %s", t.Name, validTiers),
+			})
+		} else if seen[name] {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".name",
+				Message: fmt.Sprintf("duplicate tier %q", name),
+			})
+		} else {
+			seen[name] = true
+		}
+		if t.MaxWait != nil && (t.MaxWait.Duration < minRouterTimeout || t.MaxWait.Duration > maxRouterTimeout) {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".maxWait",
+				Message: fmt.Sprintf("%s must be between %s and %s", t.MaxWait.Duration, minRouterTimeout, maxRouterTimeout),
+			})
+		}
+	}
+	return errs
+}
+
+func validateFlowControlBackends(backends []inferencev1alpha1.FlowControlBackend, nameSet map[string]bool, hasSelector bool) []ModelRouterValidationError {
+	if len(backends) == 0 {
+		return []ModelRouterValidationError{{
+			Field:   "spec.policy.flowControl.backends",
+			Message: "must name at least one backend",
+		}}
+	}
+	var errs []ModelRouterValidationError
+	seen := make(map[string]bool, len(backends))
+	for i, b := range backends {
+		path := fmt.Sprintf("spec.policy.flowControl.backends[%d]", i)
+		if b.Name == "" {
+			errs = append(errs, ModelRouterValidationError{Field: path + ".name", Message: "is required"})
+		} else if seen[b.Name] {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".name",
+				Message: fmt.Sprintf("duplicate backend %q", b.Name),
+			})
+		} else {
+			seen[b.Name] = true
+			if !hasSelector && !nameSet[b.Name] {
+				errs = append(errs, ModelRouterValidationError{
+					Field:   path + ".name",
+					Message: fmt.Sprintf("references undefined backend %q", b.Name),
+				})
+			}
+		}
+		if b.MaxConcurrent < 1 {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".maxConcurrent",
+				Message: "must be at least 1",
+			})
+		}
+		if b.MaxQueueDepth < 0 {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".maxQueueDepth",
+				Message: fmt.Sprintf("must not be negative, got %d", b.MaxQueueDepth),
+			})
+		}
+	}
 	return errs
 }
 

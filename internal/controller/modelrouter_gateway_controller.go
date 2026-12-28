@@ -95,6 +95,11 @@ const (
 	// ignored. Consistent with the 2a/2b/2d honest boundary: GatewayReady goes
 	// False and the router generates NOTHING.
 	modelRouterGatewayReasonUnsupportedAuditLog = "UnsupportedAuditLogInGatewayMode"
+
+	// flow-control fail-loud reason: policy.flowControl and rules[].priority
+	// are enforced only by the router-proxy, so in Gateway mode they are
+	// refused loudly rather than silently ignored.
+	modelRouterGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInGatewayMode"
 )
 
 // defaultSensitiveClassifications mirrors the CRD default for
@@ -228,6 +233,13 @@ func (r *ModelRouterGatewayReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// Same ordering as the auth checks (before any CreateOrUpdate).
 	if msg := unsupportedAuditLogMessage(mr); msg != "" {
 		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedAuditLog, msg)
+	}
+
+	// Fail-loud on flow-control directives: policy.flowControl and rule
+	// priorities are enforced only by the router-proxy, which Gateway mode
+	// does not run. Generate NOTHING and explain, before any CreateOrUpdate.
+	if msg := unsupportedFlowControlMessage(mr); msg != "" {
+		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedFlowControl, msg)
 	}
 
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and
@@ -843,6 +855,22 @@ func unsupportedAuditLogMessage(mr *inferencev1alpha1.ModelRouter) string {
 		"Envoy Gateway access logging is configured on the gateway-scoped EnvoyProxy (telemetry.accessLog), " +
 		"not per route. Enable the chart's gateway.auditLog values to ship the audit EnvoyProxy and reference " +
 		"it from your GatewayClass/Gateway parametersRef, or remove policy.auditLog"
+}
+
+// unsupportedFlowControlMessage returns a non-empty message when the router
+// sets policy.flowControl or any rules[].priority. Both are enforced only by
+// the router-proxy (dataPlane: Proxy), so Gateway mode refuses them rather
+// than silently dropping them. Empty means neither is set.
+func unsupportedFlowControlMessage(mr *inferencev1alpha1.ModelRouter) string {
+	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
+		return flowControlUnsupportedMessage("Gateway")
+	}
+	for _, rule := range mr.Spec.Rules {
+		if rule.Priority != "" {
+			return rulePriorityUnsupportedMessage("Gateway")
+		}
+	}
+	return ""
 }
 
 // invalidAuthMessage returns a non-empty message when policy.auth.jwt is set but

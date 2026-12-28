@@ -458,6 +458,38 @@ var (
 		[]string{labelRouter, "budget", "scope"},
 	)
 
+	// RouterFlowControlQueueDepth is the requests waiting in one backend's
+	// flow-control queue, by priority tier.
+	RouterFlowControlQueueDepth = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "llmkube_router_flow_control_queue_depth",
+			Help: "Requests currently waiting in a backend's flow-control queue, by priority tier.",
+		},
+		[]string{labelRouter, labelBackend, "priority"},
+	)
+
+	// RouterFlowControlWaitSeconds observes how long a queued request waited
+	// before it was admitted, shed, timed out, or cancelled.
+	RouterFlowControlWaitSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "llmkube_router_flow_control_wait_seconds",
+			Help:    "Time requests spent waiting in a backend's flow-control queue.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 20),
+		},
+		[]string{labelRouter, labelBackend, "priority"},
+	)
+
+	// RouterFlowControlShedTotal counts requests rejected or evicted by flow
+	// control, by priority tier, tenant, and reason (queue_full, evicted,
+	// timeout).
+	RouterFlowControlShedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "llmkube_router_flow_control_shed_total",
+			Help: "Requests rejected or evicted by flow control, by priority tier, tenant, and reason.",
+		},
+		[]string{labelRouter, labelBackend, "priority", "tenant", "reason"},
+	)
+
 	// RouterBudgetUnchargedTotal counts requests that could not be charged
 	// against a budget: reason no_usage when the upstream reported no token
 	// usage, reason no_pricing when a dollar budget was in scope but the
@@ -762,6 +794,9 @@ var RouterCollectors = []prometheus.Collector{
 	RouterFirstTokenSeconds,
 	RouterBudgetUtilization,
 	RouterTokenBudgetUtilization,
+	RouterFlowControlQueueDepth,
+	RouterFlowControlWaitSeconds,
+	RouterFlowControlShedTotal,
 	RouterBudgetUnchargedTotal,
 	RouterBudgetTeamOverflowTotal,
 	ModelPoolResident,

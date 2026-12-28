@@ -717,6 +717,94 @@ Each team value gets its own counter, keyed `team:<headerKey>:<value>`. The valu
 - **At most 10,000 team values are tracked at once**, across all team budgets of the router. While that many have usage in their window, a request with a new value does not get a counter of its own: it is charged to, and limited by, the budget's shared overflow counter `team:<headerKey>:__overflow__`, which carries the same cap as a single value. New values are never let through unlimited. Values that already have a counter keep it and its cap. Each folded request increments `llmkube_router_budget_team_overflow_total{router, budget}`, and the proxy logs a warning the first time it happens. A sustained non-zero rate means new teams are sharing one cap.
 - **Long values are hashed.** A value longer than 128 bytes, or one that is not valid UTF-8, is kept as `sha256:<hex>` of the value, so a counter's key has a fixed size however large the header is. Shorter values are kept as sent, so existing dashboards and status entries keep their keys.
 
+## Request-level flow control
+
+`spec.policy.flowControl` (Proxy data plane only) caps how many requests a
+backend serves at once and queues the rest in priority order, dispatches fair
+share within a tier, and sheds requests when a queue is full or their wait
+budget expires. Without it, behavior is unchanged. Gateway and
+AgentGateway refuse `policy.flowControl` and `rules[].priority` loudly because
+they do not run the router-proxy.
+
+Each request gets a priority tier: `critical` > `interactive` > `background`
+> `batch`. The tier comes from, in order:
+
+1. the matched rule's `priority` (operator policy, cannot be overridden);
+2. the value of `policy.flowControl.priorityHeader`, only when that field is
+   set (an explicit opt-in to trusting the header; the proxy does not
+   authenticate requests, so set this only behind a gateway that verifies the
+   caller and overwrites or strips the header);
+3. `defaultPriority`, which defaults to `interactive` (a CRD default, also
+   applied by `translateFlowControl`).
+
+A header value that is not a tier is ignored. With `priorityHeader` unset,
+a client-supplied priority header cannot elevate a request above the default
+tier.
+
+Queues are per backend and per proxy replica, in memory. Requests to a
+backend not listed in `backends` bypass flow control. A tier's `maxWait`
+overrides the policy `maxWait`; a tier whose entry omits `maxWait`, or a
+tier not listed, uses `maxWait`. The bounds
+are static configuration: LoadAware pod metrics do not change them.
+
+When a backend is at `maxConcurrent`, a request waits in its queue up to its
+wait budget. `maxQueueDepth` bounds the queue across all tiers; zero means
+no queueing. When the queue is full:
+
+- a request whose tier is strictly higher than the lowest queued tier
+  evicts the newest request in that lowest tier, which is shed;
+- any other request is shed.
+
+Within a priority tier, dispatch is fair across `tenantHeader` values
+(defaults to `x-llmkube-team`, the same header as team budgets) using
+deficit round robin; requests with no tenant header share one anonymous
+bucket. The tenant header is client-supplied unless an upstream gateway sets
+it.
+
+Shed requests get `429` with `Retry-After` and audit outcome
+`flow_control_shed`; requests that outlive their wait budget get `503` with
+`Retry-After` and audit outcome `flow_control_timeout`. Both audit lines
+carry `flowPriority`, `flowTenant`, `flowReason` (`queue_full`, `evicted`,
+or `timeout`), and `flowBackend`.
+
+```yaml
+spec:
+  backends:
+    - name: qwen3-vllm
+      inferenceServiceRef:
+        name: qwen3-vllm
+      tier: local
+  rules:
+    - name: batch-jobs
+      match:
+        headers:
+          X-Job-Class: batch
+      priority: batch
+      route:
+        backends:
+          - qwen3-vllm
+  policy:
+    flowControl:
+      maxWait: 30s
+      backends:
+        - name: qwen3-vllm
+          maxConcurrent: 4
+          maxQueueDepth: 32
+```
+
+The fields this example omits take their defaults: `defaultPriority` is
+`interactive`, `tenantHeader` is `x-llmkube-team`, `priorityHeader` is unset
+so no priority header is trusted, and any tier without an override uses
+`maxWait` (30s here).
+
+The proxy exposes `llmkube_router_flow_control_queue_depth`,
+`llmkube_router_flow_control_wait_seconds`, and
+`llmkube_router_flow_control_shed_total` (by backend, priority, tenant, and
+reason). The tenant label is normalized like team budget values. At most
+10,000 distinct tenant values are labelled per proxy process; the set is
+never released, so further new values share `__overflow__` for the life of
+the process.
+
 ## Shape compatibility
 
 The router-proxy forwards the inbound OpenAI chat-completion request body to upstream backends verbatim. For backends that already speak OpenAI (local `InferenceService` pods, LiteLLM, an in-cluster vLLM or oMLX), this is correct. For first-party providers whose native API does not match (Anthropic's `/v1/messages`, Bedrock's per-region shapes, Vertex AI's structured Content payloads), put a LiteLLM proxy in front and reference it via `provider: litellm` — LiteLLM handles the per-provider translation.
@@ -793,6 +881,11 @@ slow?" needs upstream metrics, not the proxy log.
 - `pool_pinned`: the ModelPool's `spec.activeMember` forces another member
   into the slot (`503` with `Retry-After`).
 - `budget_exceeded`: a token budget was exhausted (`429`).
+- `flow_control_shed`: flow control rejected the request before dispatch
+  because the backend's queue was full or the request was evicted for a
+  higher-priority request (`429` with `Retry-After`).
+- `flow_control_timeout`: the request waited out its flow-control wait budget
+  without a slot (`503` with `Retry-After`).
 - `path_local_only`: a request on a `/v1` path the router does not name
   had no local-tier backend to go to (`404`).
 - `bad_request`: the request body could not be read or is not JSON
@@ -808,7 +901,9 @@ time, zero when nothing was dispatched, or the dispatch-attempt time when
 the router declined before contacting a backend. The `router` label on these and the other `llmkube_router_*` series is the ModelRouter's name.
 For a request no backend served, the `backend` label is the last
 backend the proxy tried, and empty when it tried none (`bad_request`,
-`no_route`, `fail_closed`, `budget_exceeded`). `llmkube_router_backend_health` is
+`no_route`, `fail_closed`, `budget_exceeded`). A flow-control rejection
+(`flow_control_shed`, `flow_control_timeout`) labels the backend whose queue
+rejected it. `llmkube_router_backend_health` is
 refreshed for every backend a request tries, and
 `llmkube_router_active_backends` after every counted request, so a quarantined
 backend reads 0 whether or not a request to it has since succeeded. Without

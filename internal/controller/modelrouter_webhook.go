@@ -167,6 +167,16 @@ func gatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *field.Pa
 	if msg := unsupportedAuditLogMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("policy", "auditLog"), nil, msg))
 	}
+	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil,
+			flowControlUnsupportedMessage("Gateway")))
+	}
+	for i, rule := range mr.Spec.Rules {
+		if rule.Priority != "" {
+			errs = append(errs, field.Invalid(specPath.Child("rules").Index(i).Child("priority"), nil,
+				rulePriorityUnsupportedMessage("Gateway")))
+		}
+	}
 	if msg := unsafeSensitiveRouteMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("rules"), nil, msg))
 	}
@@ -210,6 +220,16 @@ func agentGatewayModeViolations(mr *inferencev1alpha1.ModelRouter, specPath *fie
 	}
 	if msg := agentGatewayUnsupportedAuditLogMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("policy", "auditLog"), nil, msg))
+	}
+	if mr.Spec.Policy != nil && mr.Spec.Policy.FlowControl != nil {
+		errs = append(errs, field.Invalid(specPath.Child("policy", "flowControl"), nil,
+			flowControlUnsupportedMessage("AgentGateway")))
+	}
+	for i, rule := range mr.Spec.Rules {
+		if rule.Priority != "" {
+			errs = append(errs, field.Invalid(specPath.Child("rules").Index(i).Child("priority"), nil,
+				rulePriorityUnsupportedMessage("AgentGateway")))
+		}
 	}
 	if msg := unsafeSensitiveRouteMessage(mr); msg != "" {
 		errs = append(errs, field.Invalid(specPath.Child("rules"), nil, msg))

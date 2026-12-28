@@ -468,6 +468,15 @@ type RouterRule struct {
 	// fail-fast) or extending long-reasoning rules (120s+).
 	// +optional
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// Priority assigns a flow-control priority tier to requests this rule
+	// matches: critical, interactive, background, or batch (highest to
+	// lowest). It takes precedence over policy.flowControl.priorityHeader
+	// and defaultPriority. Requires spec.policy.flowControl, and is
+	// enforced only on dataPlane: Proxy.
+	// +kubebuilder:validation:Enum=critical;interactive;background;batch
+	// +optional
+	Priority string `json:"priority,omitempty"`
 }
 
 // RuleMatch declares the conditions under which a rule fires.
@@ -600,6 +609,109 @@ type RouterPolicy struct {
 	// model allowlists (authorization) are a separate surface.
 	// +optional
 	Auth *RouterAuthSpec `json:"auth,omitempty"`
+
+	// FlowControl configures request-level admission control on the
+	// router-proxy: priority tiers, bounded per-backend concurrency and
+	// queue depth, per-tenant fair-share queuing within a priority tier,
+	// and load shedding when a queue is full or a request outlives its
+	// wait budget. nil disables flow control entirely. Proxy data plane
+	// only.
+	// +optional
+	FlowControl *FlowControlPolicy `json:"flowControl,omitempty"`
+}
+
+// FlowControlPolicy configures request-level flow control. Each request is
+// assigned a priority tier: the matched rule's priority, else the value of
+// PriorityHeader when it names a valid tier (and the operator opted in by
+// setting PriorityHeader), else DefaultPriority. Tiers are fixed:
+// critical > interactive > background > batch.
+//
+// Bounds are per backend and per proxy replica, and state is in memory.
+// Requests dispatched to a backend not listed in Backends bypass flow
+// control.
+// +kubebuilder:validation:XValidation:rule="has(self.maxWait)",message="policy.flowControl.maxWait is required"
+type FlowControlPolicy struct {
+	// DefaultPriority is the priority tier for requests that no rule and
+	// no configured priority header classifies. Defaults to "interactive".
+	// +kubebuilder:validation:Enum=critical;interactive;background;batch
+	// +kubebuilder:default=interactive
+	// +optional
+	DefaultPriority string `json:"defaultPriority,omitempty"`
+
+	// PriorityHeader names a request header whose value is a priority
+	// tier (critical, interactive, background, or batch, case-insensitive).
+	// Setting it opts in to trusting that header: the router-proxy does not
+	// authenticate requests in dataPlane: Proxy, so configure it only behind
+	// a gateway that verifies the caller and overwrites or strips the
+	// header. Unset means priority headers are ignored.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+.^_|~-]+$`
+	// +optional
+	PriorityHeader string `json:"priorityHeader,omitempty"`
+
+	// TenantHeader names the request header carrying the tenant identifier
+	// used for fair-share dispatch within a priority tier. Defaults to
+	// "x-llmkube-team". Requests with no value share one anonymous bucket.
+	// The value is client-supplied unless an upstream gateway sets it, so
+	// rotate/overwrite it there for meaningful fairness.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+.^_|~-]+$`
+	// +optional
+	TenantHeader string `json:"tenantHeader,omitempty"`
+
+	// MaxWait is the longest a request may wait in a flow-control queue
+	// before it is rejected with HTTP 503 and outcome flow_control_timeout.
+	// Required; bounded to 100ms..30m. A tier's MaxWait overrides it.
+	// +optional
+	MaxWait *metav1.Duration `json:"maxWait,omitempty"`
+
+	// Tiers override MaxWait per priority tier. A tier whose entry omits
+	// MaxWait, or a tier not listed, uses MaxWait. Each tier may appear at
+	// most once.
+	// +kubebuilder:validation:MaxItems=4
+	// +optional
+	Tiers []FlowControlTier `json:"tiers,omitempty"`
+
+	// Backends bounds concurrency and queue depth for the named backends.
+	// A backend not listed is not flow-controlled. At least one entry is
+	// required.
+	// +kubebuilder:validation:MinItems=1
+	// +optional
+	Backends []FlowControlBackend `json:"backends,omitempty"`
+}
+
+// FlowControlTier overrides the queue wait budget for one priority tier.
+type FlowControlTier struct {
+	// Name is the priority tier: critical, interactive, background, or
+	// batch.
+	// +kubebuilder:validation:Enum=critical;interactive;background;batch
+	Name string `json:"name"`
+
+	// MaxWait is this tier's queue wait budget, bounded to 100ms..30m.
+	// Unset inherits spec.policy.flowControl.maxWait.
+	// +optional
+	MaxWait *metav1.Duration `json:"maxWait,omitempty"`
+}
+
+// FlowControlBackend bounds one backend's concurrent dispatches and queue.
+type FlowControlBackend struct {
+	// Name references ModelRouter.spec.backends[].name.
+	Name string `json:"name"`
+
+	// MaxConcurrent is the requests this backend serves at once per proxy
+	// replica. A request that finds no slot waits in the backend's queue
+	// until a slot frees or its wait budget expires.
+	// +kubebuilder:validation:Minimum=1
+	MaxConcurrent int32 `json:"maxConcurrent"`
+
+	// MaxQueueDepth is the total requests that may wait in this backend's
+	// queue across all priority tiers. Zero means no queue: a request that
+	// finds no slot is shed immediately. When the queue is full, a request
+	// of higher priority evicts the newest request in the lowest queued
+	// tier; otherwise the incoming request is shed.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxQueueDepth int32 `json:"maxQueueDepth,omitempty"`
 }
 
 // RouterAuthSpec configures request authentication for the router. Only JWT
