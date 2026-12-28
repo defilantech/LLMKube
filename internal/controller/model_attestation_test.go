@@ -19,8 +19,10 @@ package controller
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -59,6 +61,51 @@ func otherPublicKeyPEM() string {
 	der, err := x509.MarshalPKIXPublicKey(pub)
 	Expect(err).NotTo(HaveOccurred())
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+// resignFixture mutates the JSON statement inside a fixture DSSE envelope and
+// re-signs it with a freshly generated Ed25519 key, returning the new envelope
+// and public key PEM.
+func resignFixture(env []byte, mutate func(stmt map[string]any)) (string, string) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	Expect(err).NotTo(HaveOccurred())
+	pubDER, err := x509.MarshalPKIXPublicKey(pub)
+	Expect(err).NotTo(HaveOccurred())
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}))
+	sum := sha256.Sum256(pubDER)
+	keyID := hex.EncodeToString(sum[:])
+
+	var e struct {
+		PayloadType string `json:"payloadType"`
+		Payload     string `json:"payload"`
+	}
+	Expect(json.Unmarshal(env, &e)).To(Succeed())
+	raw, err := base64.StdEncoding.DecodeString(e.Payload)
+	Expect(err).NotTo(HaveOccurred())
+	var stmt map[string]any
+	Expect(json.Unmarshal(raw, &stmt)).To(Succeed())
+	if pred, ok := stmt["predicate"].(map[string]any); ok {
+		if ver, ok := pred["verification"].(map[string]any); ok {
+			ver["signer_key_id"] = keyID
+		}
+	}
+	mutate(stmt)
+	newRaw, err := json.Marshal(stmt)
+	Expect(err).NotTo(HaveOccurred())
+
+	pae := fmt.Sprintf("DSSEv1 %d %s %d ", len(e.PayloadType), e.PayloadType, len(newRaw))
+	msg := append([]byte(pae), newRaw...)
+	sig := ed25519.Sign(priv, msg)
+	out, err := json.Marshal(map[string]any{
+		"payloadType": e.PayloadType,
+		"payload":     base64.StdEncoding.EncodeToString(newRaw),
+		"signatures": []map[string]string{{
+			"keyid": keyID,
+			"sig":   base64.StdEncoding.EncodeToString(sig),
+		}},
+	})
+	Expect(err).NotTo(HaveOccurred())
+	return string(out), pubPEM
 }
 
 // flipPayloadBit returns the envelope with one bit of its signed payload
@@ -258,6 +305,39 @@ var _ = Describe("Model attestation gate", func() {
 		newModel("att-cond-ok", attestedSHA, &ref)
 		_, m := reconcileModel("att-cond-ok", AttestationPolicy{Mode: AttestationEnforce, TrustedKeys: trustedKeys, AllowConditions: true})
 		Expect(m.Status.Phase).To(Equal(PhaseReady))
+	})
+
+	It("handles LEAD-reviewed conditional attestations according to allowConditions", func() {
+		dummyReview := base64.StdEncoding.EncodeToString([]byte(`{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[]}`))
+		env, pubPEM := resignFixture(socairFixture("authorized.dsse.json"), func(st map[string]any) {
+			pred := st["predicate"].(map[string]any)
+			pred["checks"] = []map[string]any{
+				{"name": "Format and structure", "status": "PASS"},
+				{"name": "Chat template", "status": "LEAD"},
+			}
+			pa := pred["promotion_authorization"].(map[string]any)
+			pa["state"] = verify.StateAuthorizedWithConditions
+			pa["authorized"] = true
+			pa["reviewed_by"] = "Reviewer Name"
+			pa["reviewed_leads"] = []string{"Chat template"}
+			pa["review_expires"] = "2027-06-01T00:00:00Z"
+			pa["lead_review"] = dummyReview
+		})
+		setTrustedKeys(pubPEM)
+		attestationCM("att-lead-rev", env)
+		ref := "att-lead-rev"
+		newModel("att-lead-rev", attestedSHA, &ref)
+
+		// Refused without allowConditions, naming the reviewer.
+		result, m := reconcileModel("att-lead-rev", enforce)
+		expectRefused(m, result, "Reviewer Name")
+
+		// Admitted with allowConditions.
+		_, m = reconcileModel("att-lead-rev", AttestationPolicy{Mode: AttestationEnforce, TrustedKeys: trustedKeys, AllowConditions: true})
+		Expect(m.Status.Phase).To(Equal(PhaseReady))
+		verified := condition(m, ConditionAttestationVerified)
+		Expect(verified).NotTo(BeNil())
+		Expect(verified.Status).To(Equal(metav1.ConditionTrue))
 	})
 
 	It("reports but does not block in warn mode", func() {
