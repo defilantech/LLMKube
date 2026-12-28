@@ -754,13 +754,14 @@ func TestProxyClassificationConcurrentTTFTBudget(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	newProxyServer := func(name string, policy ClassificationPolicy) *httptest.Server {
+	newProxyServer := func(name string, policy ClassificationPolicy) (*httptest.Server, *syncBuffer) {
 		cfg := &Config{
 			Backends:     []Backend{{Name: "local", Tier: "local", Address: backend.URL}},
 			DefaultRoute: "local",
 			Policy:       Policy{Classification: policy},
 		}
-		proxy := NewProxy(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), WithRouterName("ttft-"+name))
+		logs := &syncBuffer{}
+		proxy := NewProxy(cfg, slog.New(slog.NewJSONHandler(logs, nil)), WithRouterName("ttft-"+name))
 		mux := http.NewServeMux()
 		proxy.Mount(mux)
 		srv := httptest.NewServer(mux)
@@ -768,12 +769,12 @@ func TestProxyClassificationConcurrentTTFTBudget(t *testing.T) {
 			srv.Close()
 			proxy.Close()
 		})
-		return srv
+		return srv, logs
 	}
-	headerOnly := newProxyServer("header-only", ClassificationPolicy{Mode: "header-only"})
-	detector := newProxyServer("detector", ClassificationPolicy{Mode: "detector"})
+	headerOnly, headerOnlyLogs := newProxyServer("header-only", ClassificationPolicy{Mode: "header-only"})
+	detector, detectorLogs := newProxyServer("detector", ClassificationPolicy{Mode: "detector"})
 
-	body, err := json.Marshal(chatBody(strings.Repeat("benign request text ", responseBytes/20)))
+	body, err := json.Marshal(chatBody(strings.Repeat("benign request text ", responseBytes/20) + " SSN 123-45-6789"))
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)
 	}
@@ -831,6 +832,31 @@ func TestProxyClassificationConcurrentTTFTBudget(t *testing.T) {
 	samples := map[string][]time.Duration{}
 	for res := range results {
 		samples[res.mode] = append(samples[res.mode], res.ttft)
+	}
+	auditCount := func(raw, source, classification string) int {
+		count := 0
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(line), &obj); err != nil {
+				continue
+			}
+			if obj["msg"] == "router.dispatch" &&
+				obj["classificationSource"] == source &&
+				obj["classification"] == classification {
+				count++
+			}
+		}
+		return count
+	}
+	if got := auditCount(detectorLogs.String(), "detector", "pii"); got != perMode {
+		t.Fatalf("detector audits with classificationSource=detector classification=pii = %d, want %d", got, perMode)
+	}
+	if got := auditCount(headerOnlyLogs.String(), "detector", "pii"); got != 0 {
+		t.Errorf("header-only audits with detector classification = %d, want 0", got)
 	}
 	median := func(values []time.Duration) time.Duration {
 		if len(values) == 0 {
