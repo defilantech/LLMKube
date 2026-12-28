@@ -66,6 +66,9 @@ The router-proxy binary serves `RouterRegistry` ([`cmd/router-proxy/main.go`](ht
 | `llmkube_router_budget_team_overflow_total` | counter | `budget`, `router` | Requests whose team budget value was charged to the shared overflow key because the distinct team value cap was reached. |
 | `llmkube_router_budget_uncharged_total` | counter | `reason`, `router` | Requests not charged against a budget because usage was unavailable or the backend was unpriced. |
 | `llmkube_router_budget_utilization` | gauge | `router`, `scope` | Fraction of the resolved dispatch timeout consumed by a request (0.0 to 1.0). |
+| `llmkube_router_classification_confidence` | histogram | `router`, `source` | Confidence score of detector or guardrails classifications, by source. |
+| `llmkube_router_classified_requests_total` | counter | `classification`, `router`, `source` | Total number of router-proxy requests whose classification resolved with a source in a content-aware mode, by source and classification. |
+| `llmkube_router_classifier_errors_total` | counter | `reason`, `router` | Failed classification attempts that failed requests closed, by bounded reason. |
 | `llmkube_router_dispatch_retries_total` | counter | `backend`, `reason`, `router` | Requests the router proxy retried on a fresh connection, by reason. |
 | `llmkube_router_endpoint_kv_usage` | histogram | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Engine KV-cache use (0 to 1) of one pod, one observation per router proxy load sample. |
 | `llmkube_router_endpoint_load` | gauge | `backend`, `endpoint`, `router`, `target_node`, `target_pod` | Router proxy load estimate for one pod of a LoadAware backend. |

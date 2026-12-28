@@ -97,12 +97,12 @@ Its last two issues moved out when it closed: making Envoy AI Gateway fleet-awar
 ### [M3: Governed + heterogeneous breadth](https://github.com/defilantech/LLMKube/milestone/3) - target Q1 2027 (moved from Q4 2026) · open
 *Make governance real, and extend the fleet's reach.*
 
-Delivered: the ModelRouter epic (#437), with routing metrics (#433) and hierarchical token and dollar budgets with an audit log (#434); per-CR runtimes on the metal-agent (#525); speculative decoding (#502); a ROCm HIP tier for AMD (#701); cross-pod model swapping with `ModelPool` (#1111); drain-before-roll (#856); and OCI ImageVolume model sources (#1379).
+Delivered: the ModelRouter epic (#437), with routing metrics (#433) and hierarchical token and dollar budgets with an audit log (#434); the inline data classifier and pluggable guardrails hook (#441); per-CR runtimes on the metal-agent (#525); speculative decoding (#502); a ROCm HIP tier for AMD (#701); cross-pod model swapping with `ModelPool` (#1111); drain-before-roll (#856); and OCI ImageVolume model sources (#1379).
 
 Open:
 - **SLO-aware routing** that surfaces `SLOBreached` on `InferenceService` and redistributes `ModelRouter` traffic off breached backends (#629)
 - **InferCost token budgets as synchronous admission gates** on `ModelRouter` rather than retrospective reports (#631), and persistent budget and SLO state (#440)
-- **Inline data classifier and pluggable guardrails hook** (#441) and an **MCP server endpoint (`/mcp`)** (#2730) on the router
+- An **MCP server endpoint (`/mcp`)** (#2730) on the router
 - Multi-cluster federation (#630): cross-cluster model distribution (#1236) and a federation router for tier overflow and data residency (#1237)
 - The NVIDIA Blackwell B200 (sm_100) validation matrix (#413, executed in #1377)
 - A position on GPU Dynamic Resource Allocation that keeps cross-pod GPU sharing (#1378)

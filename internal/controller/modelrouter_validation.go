@@ -37,39 +37,13 @@ const (
 // ModelRouterValidationError describes a single static-validation failure on
 // a ModelRouter spec. The Field is a dotted JSONPath-style locator so users
 // can match it to their manifest; Message is a human-readable explanation.
-// Reason, when set, is the Validated condition reason the failure reports in
-// place of SpecInvalid (see validationFailureReason).
 type ModelRouterValidationError struct {
 	Field   string
 	Message string
-	Reason  string
 }
 
 func (e ModelRouterValidationError) String() string {
 	return fmt.Sprintf("%s: %s", e.Field, e.Message)
-}
-
-// validationFailureReason picks the reason for Validated=False. A failure
-// that carries its own reason reports it when every failure shares it, so a
-// client can tell a value that is refused because it is not built yet from a
-// malformed spec. Any mix reports SpecInvalid; the message lists each failure
-// either way.
-func validationFailureReason(errs []ModelRouterValidationError) string {
-	reason := ""
-	for _, e := range errs {
-		r := e.Reason
-		if r == "" {
-			r = ModelRouterReasonSpecInvalid
-		}
-		if reason != "" && r != reason {
-			return ModelRouterReasonSpecInvalid
-		}
-		reason = r
-	}
-	if reason == "" {
-		return ModelRouterReasonSpecInvalid
-	}
-	return reason
 }
 
 // validateModelRouter performs static validation of a ModelRouter spec.
@@ -93,9 +67,9 @@ func validationFailureReason(errs []ModelRouterValidationError) string {
 //   - Budget specs are well-formed (rule scope references a real rule;
 //     at least one of maxTokens or maxUSD is set; a maxUSD budget requires
 //     every backend to declare pricing).
-//   - On the Proxy data plane, policy.classification.mode is header-only:
-//     detector and hybrid need an in-proxy classifier that does not exist
-//     yet (#441).
+//   - policy.classification.guardrails is valid only on the Proxy data
+//     plane, only with mode detector or hybrid, with a host:port address
+//     and a timeout in 100ms..30s.
 //
 // The function is pure: no K8s API access. The caller transforms the
 // returned errors into a Validated condition on the ModelRouter status.
@@ -124,7 +98,7 @@ func validateModelRouter(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidat
 	errs = append(errs, validateBudgets(spec, ruleNames)...)
 	errs = append(errs, validateAuditLog(spec)...)
 	errs = append(errs, validateProxyServiceName(mr)...)
-	errs = append(errs, validateClassificationMode(mr)...)
+	errs = append(errs, validateClassificationGuardrails(mr)...)
 	errs = append(errs, validateFlowControl(mr, nameSet, hasSelector)...)
 
 	return errs
@@ -311,33 +285,63 @@ func validateFlowControlBackends(backends []inferencev1alpha1.FlowControlBackend
 	return errs
 }
 
-// validateClassificationMode refuses classification.mode detector and hybrid
-// on the Proxy data plane. The router-proxy reads a request's classification
-// from the classification header and nothing else, so under either mode a
-// request whose body holds regulated data and carries no header matches no
-// sensitive rule and goes wherever an unclassified request goes, the
-// defaultRoute included: a silent fail-open for a user who configured a
-// classifier. The Gateway and AgentGateway data planes refuse a
-// dataClassification match under these modes in their own match checks
-// (unsupportedMatchFields), and compile nothing else that reads the mode. An
-// empty dataPlane is Proxy, as the CRD defaults it.
-func validateClassificationMode(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidationError {
+// classificationGuardrailsSet reports whether policy.classification.guardrails
+// is configured.
+func classificationGuardrailsSet(mr *inferencev1alpha1.ModelRouter) bool {
+	return mr.Spec.Policy != nil && mr.Spec.Policy.Classification != nil &&
+		mr.Spec.Policy.Classification.Guardrails != nil
+}
+
+// guardrailsUnsupportedMessage returns the refusal message for
+// policy.classification.guardrails on a non-Proxy data plane.
+func guardrailsUnsupportedMessage(dataPlane string) string {
+	return fmt.Sprintf("policy.classification.guardrails is a Proxy-mode field with no enforcement in dataPlane: %s; "+
+		"the router-proxy is not provisioned in %s mode. Use dataPlane: Proxy, or remove policy.classification.guardrails",
+		dataPlane, dataPlane)
+}
+
+// validateClassificationGuardrails performs the Proxy-mode checks on
+// policy.classification.guardrails. Non-Proxy data planes refuse the field in
+// their own honest-boundary checks, so they are skipped here. Pure.
+func validateClassificationGuardrails(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidationError {
 	switch mr.Spec.DataPlane {
 	case "", inferencev1alpha1.ModelRouterDataPlaneProxy:
 	default:
 		return nil
 	}
-	mode := classificationMode(mr)
-	if mode == classificationModeHeaderOnly {
+	if !classificationGuardrailsSet(mr) {
 		return nil
 	}
-	return []ModelRouterValidationError{{
-		Field: "spec.policy.classification.mode",
-		Message: fmt.Sprintf("%q needs an in-proxy content classifier, which is not implemented yet (#441); "+
-			"the router-proxy reads a request's classification only from the %s header, so use header-only, "+
-			"the only implemented mode", mode, classificationHeaderKey(mr)),
-		Reason: ModelRouterReasonClassifierNotImplemented,
-	}}
+	cp := mr.Spec.Policy.Classification
+	mode := classificationMode(mr)
+	if mode != classificationModeDetector && mode != classificationModeHybrid {
+		return []ModelRouterValidationError{{
+			Field: "spec.policy.classification.guardrails",
+			Message: fmt.Sprintf("requires policy.classification.mode %q or %q",
+				classificationModeDetector, classificationModeHybrid),
+		}}
+	}
+	var errs []ModelRouterValidationError
+	if err := router.ValidateGuardrailsAddress(cp.Guardrails.Address); err != nil {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.policy.classification.guardrails.address",
+			Message: err.Error(),
+		})
+	}
+	if cp.Guardrails.Timeout != nil {
+		if err := router.ValidateGuardrailsTimeout(cp.Guardrails.Timeout.Duration); err != nil {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   "spec.policy.classification.guardrails.timeout",
+				Message: err.Error(),
+			})
+		} else if cp.Guardrails.Timeout.Duration == 0 {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   "spec.policy.classification.guardrails.timeout",
+				Message: fmt.Sprintf("timeout 0s must be between %s and %s", router.MinGuardrailsTimeout, router.MaxGuardrailsTimeout),
+			})
+		}
+	}
+	return errs
 }
 
 // validateProxyServiceName rejects a spec.proxy.serviceName equal to the

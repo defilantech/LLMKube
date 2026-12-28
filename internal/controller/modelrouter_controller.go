@@ -50,14 +50,9 @@ const (
 	ModelRouterConditionBackendsReady   = "BackendsReady"
 	ModelRouterConditionBudgetReporting = "BudgetReporting"
 
-	ModelRouterReasonSpecValid   = "SpecValid"
-	ModelRouterReasonSpecInvalid = "SpecInvalid"
-	// ModelRouterReasonClassifierNotImplemented marks a Proxy router whose
-	// policy.classification.mode asks for a content classifier (detector,
-	// hybrid) the router-proxy does not have yet (#441). It replaces
-	// SpecInvalid only when that is the spec's sole problem.
-	ModelRouterReasonClassifierNotImplemented = "ClassifierNotImplemented"
-	ModelRouterReasonCompileFailed            = "CompileFailed"
+	ModelRouterReasonSpecValid     = "SpecValid"
+	ModelRouterReasonSpecInvalid   = "SpecInvalid"
+	ModelRouterReasonCompileFailed = "CompileFailed"
 	// ModelRouterReasonBackendResolutionFailed marks a router whose backend set
 	// could not be resolved from cluster state: a ref-less spec.backends entry
 	// names no InferenceService spec.backendSelector selects, or the selector
@@ -311,7 +306,7 @@ func (r *ModelRouterReconciler) recordValidationFailure(
 	apimeta.SetStatusCondition(&desired.Status.Conditions, metav1.Condition{
 		Type:    ModelRouterConditionValidated,
 		Status:  metav1.ConditionFalse,
-		Reason:  validationFailureReason(valErrors),
+		Reason:  ModelRouterReasonSpecInvalid,
 		Message: formatValidationErrors(valErrors),
 	})
 	desired.Status.Phase = PhaseFailed

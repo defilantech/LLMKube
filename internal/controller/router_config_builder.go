@@ -679,6 +679,16 @@ func translatePolicy(p *inferencev1alpha1.RouterPolicy) router.Policy {
 		if out.Classification.Mode == "" {
 			out.Classification.Mode = "header-only"
 		}
+		if g := p.Classification.Guardrails; g != nil {
+			timeout := router.DefaultGuardrailsTimeout
+			if g.Timeout != nil {
+				timeout = g.Timeout.Duration
+			}
+			out.Classification.Guardrails = &router.Guardrails{
+				Address: g.Address,
+				Timeout: timeout,
+			}
+		}
 	}
 	if p.AuditLog != nil {
 		out.AuditLog = router.AuditLogPolicy{

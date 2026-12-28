@@ -365,14 +365,10 @@ func TestModelRouterValidator_ProxyModeStillRunsStaticChecks(t *testing.T) {
 	}
 }
 
-// TestModelRouterValidator_ProxyModeRejectsUnimplementedClassifier: a Proxy
-// router that asks for the detector or hybrid classifier is refused at apply
-// time, the way the gateway planes refuse a dataClassification match under
-// those modes, because the router-proxy has no classifier to run. An existing
-// router that already sets the mode stays updatable: a status or metadata
-// patch that leaves the spec alone is admitted, and so is the spec edit that
-// moves it to header-only.
-func TestModelRouterValidator_ProxyModeRejectsUnimplementedClassifier(t *testing.T) {
+// TestModelRouterValidator_AcceptsClassificationModes: a Proxy router with
+// detector or hybrid mode is admitted, while invalid guardrails config is
+// rejected at apply time.
+func TestModelRouterValidator_AcceptsClassificationModes(t *testing.T) {
 	v := &ModelRouterValidator{}
 	ctx := context.Background()
 
@@ -383,16 +379,8 @@ func TestModelRouterValidator_ProxyModeRejectsUnimplementedClassifier(t *testing
 		mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
 			Classification: &inferencev1alpha1.ClassificationPolicy{Mode: mode},
 		}
-
-		_, err := v.ValidateCreate(ctx, mr)
-		if err == nil {
-			t.Fatalf("%s: expected the webhook to reject an unimplemented classification mode", mode)
-		}
-		if !apierrors.IsInvalid(err) {
-			t.Fatalf("%s: expected an Invalid error, got %T: %v", mode, err, err)
-		}
-		if !strings.Contains(err.Error(), "spec.policy.classification.mode") {
-			t.Errorf("%s: error does not name spec.policy.classification.mode: %v", mode, err)
+		if _, err := v.ValidateCreate(ctx, mr); err != nil {
+			t.Fatalf("%s: Proxy mode router with classification mode %s was rejected: %v", mode, mode, err)
 		}
 
 		statusPatched := mr.DeepCopy()
@@ -401,11 +389,69 @@ func TestModelRouterValidator_ProxyModeRejectsUnimplementedClassifier(t *testing
 		if _, err := v.ValidateUpdate(ctx, mr.DeepCopy(), statusPatched); err != nil {
 			t.Errorf("%s: a status-only update of an existing router was rejected: %v", mode, err)
 		}
+	}
 
-		fixed := mr.DeepCopy()
-		fixed.Spec.Policy.Classification.Mode = classificationModeHeaderOnly
-		if _, err := v.ValidateUpdate(ctx, mr.DeepCopy(), fixed); err != nil {
-			t.Errorf("%s: the update to header-only was rejected: %v", mode, err)
+	invalid := validGatewayRouter()
+	invalid.Spec.DataPlane = inferencev1alpha1.ModelRouterDataPlaneProxy
+	invalid.Spec.GatewayRef = nil
+	invalid.Spec.Policy = &inferencev1alpha1.RouterPolicy{
+		Classification: &inferencev1alpha1.ClassificationPolicy{
+			Mode:       "detector",
+			Guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "not-a-host-port"},
+		},
+	}
+	if _, err := v.ValidateCreate(ctx, invalid); err == nil {
+		t.Fatal("expected invalid guardrails address to be rejected")
+	} else if !strings.Contains(err.Error(), "spec.policy.classification.guardrails.address") {
+		t.Errorf("error does not name guardrails.address: %v", err)
+	}
+}
+
+// TestModelRouterValidator_RejectsGuardrailsWithoutContentMode refuses a
+// guardrails block that no classification mode would consult.
+func TestModelRouterValidator_RejectsGuardrailsWithoutContentMode(t *testing.T) {
+	v := &ModelRouterValidator{}
+	mr := validGatewayRouter()
+	mr.Spec.DataPlane = inferencev1alpha1.ModelRouterDataPlaneProxy
+	mr.Spec.GatewayRef = nil
+	mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
+		Classification: &inferencev1alpha1.ClassificationPolicy{
+			Mode:       "header-only",
+			Guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:50051"},
+		},
+	}
+	_, err := v.ValidateCreate(context.Background(), mr)
+	if err == nil {
+		t.Fatal("expected guardrails with header-only mode to be rejected")
+	}
+	if !strings.Contains(err.Error(), "spec.policy.classification.guardrails") {
+		t.Errorf("error does not name guardrails: %v", err)
+	}
+}
+
+// TestModelRouterValidator_RejectsGuardrailsOnGateway refuses the Proxy-only
+// guardrails field on the Gateway and AgentGateway data planes.
+func TestModelRouterValidator_RejectsGuardrailsOnGateway(t *testing.T) {
+	v := &ModelRouterValidator{}
+	for _, plane := range []inferencev1alpha1.ModelRouterDataPlane{
+		inferencev1alpha1.ModelRouterDataPlaneGateway,
+		inferencev1alpha1.ModelRouterDataPlaneAgentGateway,
+	} {
+		mr := validGatewayRouter()
+		mr.Spec.DataPlane = plane
+		if plane == inferencev1alpha1.ModelRouterDataPlaneAgentGateway {
+			mr.Spec.AgentGatewayRef = &inferencev1alpha1.AgentGatewayReference{Name: "gw"}
+			mr.Spec.GatewayRef = nil
+		}
+		mr.Spec.Policy = &inferencev1alpha1.RouterPolicy{
+			Classification: &inferencev1alpha1.ClassificationPolicy{
+				Mode:       "detector",
+				Guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:50051"},
+			},
+		}
+		mr.Spec.Rules[0].Match = &inferencev1alpha1.RuleMatch{Models: []string{"qwen35-27b"}}
+		if _, err := v.ValidateCreate(context.Background(), mr); err == nil {
+			t.Errorf("%s: expected guardrails to be rejected", plane)
 		}
 	}
 }

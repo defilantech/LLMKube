@@ -87,6 +87,8 @@ const (
 
 	// slice 2e-core classification defaults.
 	classificationModeHeaderOnly   = "header-only"
+	classificationModeDetector     = "detector"
+	classificationModeHybrid       = "hybrid"
 	defaultClassificationHeaderKey = "x-llmkube-classification"
 
 	// slice 2c audit-log fail-loud reason. policy.auditLog is a Proxy-mode-only
@@ -100,6 +102,8 @@ const (
 	// are enforced only by the router-proxy, so in Gateway mode they are
 	// refused loudly rather than silently ignored.
 	modelRouterGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInGatewayMode"
+	// Guardrails classification callout is Proxy-mode only.
+	modelRouterGatewayReasonUnsupportedGuardrails = "UnsupportedClassificationGuardrailsInGatewayMode"
 )
 
 // defaultSensitiveClassifications mirrors the CRD default for
@@ -242,6 +246,14 @@ func (r *ModelRouterGatewayReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedFlowControl, msg)
 	}
 
+	// Fail-loud on the Proxy-mode classification guardrails callout: Gateway
+	// mode does not run the router-proxy, so a configured guardrails hook
+	// would be silently ignored.
+	if classificationGuardrailsSet(mr) {
+		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedGuardrails,
+			guardrailsUnsupportedMessage("Gateway"))
+	}
+
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and
 	// local-tier only: a rule that DECLARES a pii/phi dataClassification but lacks
 	// fail-closed, or routes to a cloud-tier backend, cannot be compiled. Placed
@@ -258,8 +270,8 @@ func (r *ModelRouterGatewayReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// rejects tier=cloud on InferenceServiceRef backends), so no cloud egress path
 	// is currently expressible. When Gateway mode gains cloud/external backends, the
 	// non-declaring egress paths (defaultRoute, model-only rules) need their own
-	// handling; the deferred in-proxy classifier (2e-detector) is where real
-	// content-based enforcement lands.
+	// handling; content-based classification runs on the Proxy data plane, and
+	// Gateway mode refuses dataClassification under detector and hybrid.
 	if msg := unsafeSensitiveRouteMessage(mr); msg != "" {
 		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsafeSensitiveRoute, msg)
 	}
@@ -715,7 +727,7 @@ func unsupportedBudgetMessage(mr *inferencev1alpha1.ModelRouter) (reason, messag
 // classificationMode returns the router's classification mode, defaulted to
 // header-only when policy.classification (or the policy itself) is unset. It
 // decides whether a dataClassification match is expressible (header-only) or
-// fail-loud (detector/hybrid; the in-proxy classifier is not built yet).
+// fail-loud (detector/hybrid classification runs only on the Proxy data plane).
 func classificationMode(mr *inferencev1alpha1.ModelRouter) string {
 	if mr.Spec.Policy == nil || mr.Spec.Policy.Classification == nil || mr.Spec.Policy.Classification.Mode == "" {
 		return classificationModeHeaderOnly
@@ -987,12 +999,12 @@ func unsupportedMatchMessage(mr *inferencev1alpha1.ModelRouter) string {
 // RuleMatch, in a stable order. The classification mode decides whether
 // dataClassification is expressible: in header-only mode it compiles to a header
 // match on the classification header key (slice 2e-core), so it is not listed;
-// in detector/hybrid mode the in-proxy classifier is not built yet, so it stays
-// fail-loud with a message pointing at header-only mode.
+// detector/hybrid classification runs on the Proxy data plane only, so on the
+// gateway planes it stays fail-loud with a message pointing at header-only mode.
 func unsupportedMatchFields(m *inferencev1alpha1.RuleMatch, classificationMode string) []string {
 	var fields []string
 	if len(m.DataClassification) > 0 && classificationMode != classificationModeHeaderOnly {
-		fields = append(fields, "dataClassification (detector/hybrid classifier not implemented; use header-only mode)")
+		fields = append(fields, "dataClassification (detector/hybrid classification runs only on the Proxy data plane; use header-only mode)")
 	}
 	if m.TaskComplexity != "" {
 		fields = append(fields, "taskComplexity")

@@ -23,9 +23,21 @@ type RequestFeatures struct {
 	Model string
 
 	// Classification is the resolved data classification of the request.
-	// Resolved by the proxy from the configured header (header-only mode)
-	// before the matcher runs.
+	// Resolved by the proxy before the matcher runs from the configured
+	// header in header-only mode, or from request content and guardrails in
+	// detector and hybrid modes.
 	Classification string
+
+	// ClassificationSource is the origin of Classification in detector and
+	// hybrid modes: "header", "detector" or "guardrails". Empty in
+	// header-only mode so audit lines and metrics stay unchanged there.
+	ClassificationSource string
+
+	// ClassificationConfidence is the classifier confidence score when the
+	// source scored one (detector or guardrails). ClassificationScored
+	// distinguishes a zero score from an unscored header classification.
+	ClassificationConfidence float64
+	ClassificationScored     bool
 
 	// TaskComplexity is the inbound x-llmkube-task-complexity hint.
 	TaskComplexity string

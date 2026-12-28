@@ -26,7 +26,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -595,18 +597,79 @@ type Budget struct {
 	MaxUSD float64 `json:"maxUSD,omitempty"`
 }
 
-// classificationModeHeaderOnly is the only classification mode the proxy
-// implements: the classification is the value of the classification header.
-const classificationModeHeaderOnly = "header-only"
+// Classification modes accepted by policy.classification.mode.
+const (
+	classificationModeHeaderOnly = "header-only"
+	classificationModeDetector   = "detector"
+	classificationModeHybrid     = "hybrid"
+)
+
+// Guardrails timeout defaults and bounds. The controller applies the same
+// bounds; Config.Validate guards a hand-edited ConfigMap.
+const (
+	DefaultGuardrailsTimeout = 2 * time.Second
+	MinGuardrailsTimeout     = 100 * time.Millisecond
+	MaxGuardrailsTimeout     = 30 * time.Second
+)
 
 // ClassificationPolicy configures how the proxy determines the
-// classification of an inbound request. "header-only" (or an empty Mode) is
-// the only implemented mode; "detector" and "hybrid" need an in-proxy
-// classifier that lands in #441, and Validate refuses them until it does.
+// classification of an inbound request. "header-only" (or empty Mode) reads
+// only the header; "detector" ignores the header and classifies request
+// content; "hybrid" prefers a sensitive header and otherwise or by elevation
+// uses request content. Guardrails is allowed only with detector or hybrid.
 type ClassificationPolicy struct {
-	Mode      string   `json:"mode"`
-	HeaderKey string   `json:"headerKey,omitempty"`
-	Sensitive []string `json:"sensitiveClassifications,omitempty"`
+	Mode       string      `json:"mode"`
+	HeaderKey  string      `json:"headerKey,omitempty"`
+	Sensitive  []string    `json:"sensitiveClassifications,omitempty"`
+	Guardrails *Guardrails `json:"guardrails,omitempty"`
+}
+
+// Guardrails configures the external gRPC classification callout. The
+// controller compiles it from ModelRouter.spec.policy.classification.guardrails.
+type Guardrails struct {
+	Address string        `json:"address"`
+	Timeout time.Duration `json:"timeout,omitempty"`
+}
+
+// TimeoutOrDefault returns the configured call timeout or the default.
+func (g *Guardrails) TimeoutOrDefault() time.Duration {
+	if g == nil || g.Timeout <= 0 {
+		return DefaultGuardrailsTimeout
+	}
+	return g.Timeout
+}
+
+// ValidateGuardrailsAddress checks that address is a host:port target.
+func ValidateGuardrailsAddress(address string) error {
+	if address == "" || strings.TrimSpace(address) != address ||
+		strings.ContainsAny(address, " \t\r\n/") {
+		return fmt.Errorf("address %q must be host:port", address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || port == "" {
+		return fmt.Errorf("address %q must be host:port", address)
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("address %q has invalid port", address)
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("address %q has invalid port", address)
+	}
+	return nil
+}
+
+// ValidateGuardrailsTimeout checks timeout; zero means the default.
+func ValidateGuardrailsTimeout(timeout time.Duration) error {
+	if timeout == 0 {
+		return nil
+	}
+	if timeout < MinGuardrailsTimeout || timeout > MaxGuardrailsTimeout {
+		return fmt.Errorf("timeout %s must be between %s and %s", timeout, MinGuardrailsTimeout, MaxGuardrailsTimeout)
+	}
+	return nil
 }
 
 // AuditLogPolicy configures audit log emission. The proxy always emits
@@ -720,19 +783,33 @@ func (c *Config) Validate() error {
 	return c.validateFlowControl()
 }
 
-// validateClassification refuses a classification mode the proxy does not
-// implement. extractFeatures reads the classification from the header alone,
-// so a config that asks for a content classifier (written by an older
-// controller, or by hand) would route a request carrying regulated data and
-// no header like any other request. The controller refuses the same modes
-// on the ModelRouter (validateClassificationMode).
+// validateClassification accepts the implemented classification modes and
+// validates guardrails only in modes that consult it. The controller applies
+// the same checks at admission; this guards a hand-edited ConfigMap.
 func (c *Config) validateClassification() error {
-	switch m := c.Policy.Classification.Mode; m {
+	mode := c.Policy.Classification.Mode
+	switch mode {
 	case "", classificationModeHeaderOnly:
+		if c.Policy.Classification.Guardrails != nil {
+			return fmt.Errorf("policy.classification.guardrails requires policy.classification.mode %q or %q",
+				classificationModeDetector, classificationModeHybrid)
+		}
+		return nil
+	case classificationModeDetector, classificationModeHybrid:
+		g := c.Policy.Classification.Guardrails
+		if g == nil {
+			return nil
+		}
+		if err := ValidateGuardrailsAddress(g.Address); err != nil {
+			return fmt.Errorf("policy.classification.guardrails: %w", err)
+		}
+		if err := ValidateGuardrailsTimeout(g.Timeout); err != nil {
+			return fmt.Errorf("policy.classification.guardrails: %w", err)
+		}
 		return nil
 	default:
-		return fmt.Errorf("policy.classification.mode %q is not implemented (#441): the proxy reads a request's "+
-			"classification only from the %s header; use %s", m, c.ClassificationHeader(), classificationModeHeaderOnly)
+		return fmt.Errorf("policy.classification.mode %q must be %q, %q or %q",
+			mode, classificationModeHeaderOnly, classificationModeDetector, classificationModeHybrid)
 	}
 }
 
@@ -990,6 +1067,32 @@ func (c *Config) SensitiveSet() map[string]bool {
 	out["pii"] = true
 	out["phi"] = true
 	return out
+}
+
+// classificationMetricLabel bounds the classification label on the
+// classified-requests metric. Unknown client-supplied header values collapse
+// to "other"; configured sensitive values, rule-declared values, and built-in
+// detector labels stay literal.
+func (c *Config) classificationMetricLabel(value string) string {
+	if value == "" {
+		return ""
+	}
+	if value == detectorClassificationPII || value == detectorClassificationPHI {
+		return value
+	}
+	for _, s := range c.Policy.Classification.Sensitive {
+		if value == s {
+			return value
+		}
+	}
+	for _, r := range c.Rules {
+		for _, s := range r.Match.DataClassification {
+			if value == s {
+				return value
+			}
+		}
+	}
+	return "other"
 }
 
 // ClassificationHeader returns the request header name carrying the

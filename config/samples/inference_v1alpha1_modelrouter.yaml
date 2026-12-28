@@ -96,11 +96,16 @@ spec:
 
   policy:
     classification:
-      # header-only is the only implemented mode: the classification is
-      # the header value, and the request body is never classified.
-      # detector and hybrid are reserved for the in-proxy classifier
-      # (#441) and are refused until it lands.
+      # header-only (default) trusts the classification header only.
+      # detector ignores the header and classifies request content.
+      # hybrid uses a sensitive header, elevates a non-sensitive header
+      # when content is sensitive, and otherwise uses content.
       mode: header-only
+      # guardrails configures an external gRPC classifier callout in
+      # detector or hybrid mode; any callout failure fails closed.
+      # guardrails:
+      #   address: guardrails.platform.svc:50051
+      #   timeout: 2s
       headerKey: x-llmkube-classification
       # Override the default sensitive set ({pii, phi}) if your
       # organization classifies data differently.

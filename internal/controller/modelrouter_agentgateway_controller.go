@@ -151,6 +151,7 @@ const (
 	modelRouterAgentGatewayReasonInvalidAuthz           = "InvalidAuthorization"
 	modelRouterAgentGatewayReasonUnsupportedAuditLog    = "UnsupportedAuditLogInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInAgentGatewayMode"
+	modelRouterAgentGatewayReasonUnsupportedGuardrails  = "UnsupportedClassificationGuardrailsInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsafeSensitiveRoute   = "UnsafeSensitiveRoute"
 )
 
@@ -529,6 +530,13 @@ func (r *ModelRouterAgentGatewayReconciler) Reconcile(ctx context.Context, req c
 	// CreateOrUpdate.
 	if msg := agentGatewayUnsupportedFlowControlMessage(mr); msg != "" {
 		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedFlowControl, msg)
+	}
+
+	// Fail-loud on the Proxy-mode classification guardrails callout:
+	// AgentGateway mode does not run the router-proxy.
+	if classificationGuardrailsSet(mr) {
+		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedGuardrails,
+			guardrailsUnsupportedMessage("AgentGateway"))
 	}
 
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and
@@ -1628,13 +1636,13 @@ func agentGatewayUnsupportedMatchMessage(mr *inferencev1alpha1.ModelRouter) stri
 // agentGatewayUnsupportedMatchFields lists the agentgateway-inexpressible match
 // fields set on a RuleMatch, in a stable order. The classification mode decides
 // whether dataClassification is expressible: in header-only mode it compiles to
-// a header match (an HTTPRoute header match), so it is not listed; in
-// detector/hybrid mode the in-proxy classifier is not built yet, so it stays
-// fail-loud.
+// a header match (an HTTPRoute header match), so it is not listed; detector and
+// hybrid classification run on the Proxy data plane only, so on agentgateway
+// they stay fail-loud.
 func agentGatewayUnsupportedMatchFields(m *inferencev1alpha1.RuleMatch, classificationMode string) []string {
 	var fields []string
 	if len(m.DataClassification) > 0 && classificationMode != classificationModeHeaderOnly {
-		fields = append(fields, "dataClassification (detector/hybrid classifier not implemented; use header-only mode)")
+		fields = append(fields, "dataClassification (detector/hybrid classification runs only on the Proxy data plane; use header-only mode)")
 	}
 	if m.TaskComplexity != "" {
 		fields = append(fields, "taskComplexity")

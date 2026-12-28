@@ -259,13 +259,9 @@ const canonicalJSON = `{
   }
 }`
 
-// TestLoadConfigRefusesUnimplementedClassifier: the proxy reads a request's
-// classification from the header alone, so a config that asks for the
-// detector or hybrid classifier (written by an older controller, or by hand)
-// would route a request carrying sensitive content and no header like any
-// other. The proxy refuses to start on it rather than serve it. The fixture is
-// the controller's wire JSON, not a Config built here.
-func TestLoadConfigRefusesUnimplementedClassifier(t *testing.T) {
+// TestLoadConfigAcceptsClassifierModes: detector and hybrid are implemented
+// modes now, so the proxy accepts the controller's wire JSON naming either.
+func TestLoadConfigAcceptsClassifierModes(t *testing.T) {
 	for _, mode := range []string{"detector", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "router.json")
@@ -276,23 +272,104 @@ func TestLoadConfigRefusesUnimplementedClassifier(t *testing.T) {
 			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 				t.Fatalf("write fixture: %v", err)
 			}
-			_, err := LoadConfig(path)
-			if err == nil {
-				t.Fatalf("LoadConfig accepted classification mode %q; want an error", mode)
-			}
-			for _, want := range []string{"policy.classification.mode", `"` + mode + `"`, "header-only", "#441"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not mention %s", err, want)
-				}
+			if _, err := LoadConfig(path); err != nil {
+				t.Fatalf("LoadConfig rejected classification mode %q: %v", mode, err)
 			}
 		})
 	}
-	for _, ok := range []string{"", "header-only"} {
+	for _, ok := range []string{"", "header-only", "detector", "hybrid"} {
 		cfg := validConfig()
 		cfg.Policy.Classification.Mode = ok
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("Validate rejected classification mode %q: %v", ok, err)
 		}
+	}
+	cfg := validConfig()
+	cfg.Policy.Classification.Mode = "bogus"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted unknown classification mode")
+	}
+}
+
+// TestConfigValidateClassificationGuardrails covers guardrails validation on
+// the proxy wire config: mode requirement, address host:port, timeout bounds,
+// and default timeout behavior.
+func TestConfigValidateClassificationGuardrails(t *testing.T) {
+	cases := []struct {
+		name       string
+		mode       string
+		guardrails *Guardrails
+		wantErr    string
+	}{
+		{
+			name:       "detector with valid guardrails",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails.svc:50051"},
+		},
+		{
+			name:       "hybrid with configured timeout",
+			mode:       "hybrid",
+			guardrails: &Guardrails{Address: "127.0.0.1:50051", Timeout: 500 * time.Millisecond},
+		},
+		{
+			name:       "guardrails requires content mode",
+			mode:       "header-only",
+			guardrails: &Guardrails{Address: "guardrails.svc:50051"},
+			wantErr:    "requires policy.classification.mode",
+		},
+		{
+			name:       "invalid address",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails"},
+			wantErr:    "host:port",
+		},
+		{
+			name:       "invalid port",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails:99999"},
+			wantErr:    "invalid port",
+		},
+		{
+			name:       "signed port",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails:+50051"},
+			wantErr:    "invalid port",
+		},
+		{
+			name:       "timeout too short",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails.svc:50051", Timeout: 50 * time.Millisecond},
+			wantErr:    "between",
+		},
+		{
+			name:       "timeout too long",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails.svc:50051", Timeout: time.Minute},
+			wantErr:    "between",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Policy.Classification.Mode = tc.mode
+			cfg.Policy.Classification.Guardrails = tc.guardrails
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+	if got := (&Guardrails{}).TimeoutOrDefault(); got != DefaultGuardrailsTimeout {
+		t.Errorf("TimeoutOrDefault() = %s, want %s", got, DefaultGuardrailsTimeout)
+	}
+	if got := (&Guardrails{Timeout: 500 * time.Millisecond}).TimeoutOrDefault(); got != 500*time.Millisecond {
+		t.Errorf("TimeoutOrDefault() = %s, want 500ms", got)
 	}
 }
 

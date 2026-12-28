@@ -124,6 +124,10 @@ func fullyPopulatedModelRouter() *ModelRouter {
 					Mode:                     "hybrid",
 					HeaderKey:                "x-llmkube-classification",
 					SensitiveClassifications: []string{"pii", "phi"},
+					Guardrails: &GuardrailsPolicy{
+						Address: "guardrails.platform.svc:50051",
+						Timeout: &metav1.Duration{Duration: 2 * time.Second},
+					},
 				},
 				AuditLog: &AuditLogPolicy{
 					Sink:               "stdout",

@@ -21,10 +21,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,11 +34,8 @@ import (
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
-// classifierRouter builds the router the #441 assessment ran on kind: a pii
-// rule fail-closed to a local backend, the defaultRoute on a cloud backend,
-// and the given classification mode. Under a mode the proxy cannot honor, a
-// request whose body holds an SSN and carries no classification header
-// matches no rule and goes to the cloud backend.
+// classifierRouter builds a pii fail-closed router to a local backend with a
+// cloud defaultRoute and the given classification mode.
 func classifierRouter(ns, name, isvcName, mode string) *inferencev1alpha1.ModelRouter {
 	return &inferencev1alpha1.ModelRouter{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
@@ -87,31 +84,28 @@ func makeLocalBackend(t *testing.T, c client.Client, ns, name string) {
 	}
 }
 
-// assertClassifierRefused checks the router reports the refusal: Validated is
-// False with reason ClassifierNotImplemented, the message names the mode,
-// header-only and #441, and the phase is Failed.
-func assertClassifierRefused(t *testing.T, c client.Client, ns, name, mode string) {
+// assertProxyProvisioned checks the router reports Validated=True and its
+// router-proxy ConfigMap and Deployment exist.
+func assertProxyProvisioned(t *testing.T, c client.Client, ns, name string) (*corev1.ConfigMap, *appsv1.Deployment) {
 	t.Helper()
 	fresh := &inferencev1alpha1.ModelRouter{}
 	if err := c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: ns}, fresh); err != nil {
 		t.Fatalf("get modelrouter: %v", err)
 	}
 	cond := apimeta.FindStatusCondition(fresh.Status.Conditions, ModelRouterConditionValidated)
-	if cond == nil {
-		t.Fatalf("no %s condition; conditions: %+v", ModelRouterConditionValidated, fresh.Status.Conditions)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Validated = %+v, want True", cond)
 	}
-	if cond.Status != metav1.ConditionFalse || cond.Reason != "ClassifierNotImplemented" {
-		t.Errorf("mode %q: Validated = %s/%s (%q), want False/ClassifierNotImplemented",
-			mode, cond.Status, cond.Reason, cond.Message)
+	key := types.NamespacedName{Name: routerProxyResourceName(name), Namespace: ns}
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(context.Background(), key, cm); err != nil {
+		t.Fatalf("router-proxy ConfigMap: %v", err)
 	}
-	for _, want := range []string{`"` + mode + `"`, "header-only", "#441"} {
-		if !strings.Contains(cond.Message, want) {
-			t.Errorf("Validated message %q does not mention %s", cond.Message, want)
-		}
+	deploy := &appsv1.Deployment{}
+	if err := c.Get(context.Background(), key, deploy); err != nil {
+		t.Fatalf("router-proxy Deployment: %v", err)
 	}
-	if fresh.Status.Phase != PhaseFailed {
-		t.Errorf("phase = %q, want %q", fresh.Status.Phase, PhaseFailed)
-	}
+	return cm, deploy
 }
 
 // compiledClassificationMode reads the classification mode out of the
@@ -131,11 +125,10 @@ func compiledClassificationMode(t *testing.T, cm *corev1.ConfigMap) string {
 	return wire.Policy.Classification.Mode
 }
 
-// TestModelRouterProxyRefusesUnimplementedClassifier: a new Proxy router that
-// asks for the detector or hybrid classifier is not Validated, and the
-// router-proxy is not provisioned, so no proxy ever serves a config that
-// claims a classifier it does not run.
-func TestModelRouterProxyRefusesUnimplementedClassifier(t *testing.T) {
+// TestModelRouterProxyCompilesClassificationModes: a Proxy router that asks
+// for detector or hybrid is Validated and gets a router-proxy config naming
+// that mode.
+func TestModelRouterProxyCompilesClassificationModes(t *testing.T) {
 	c, _, stop := startBudgetTestEnv(t)
 	defer stop()
 
@@ -151,31 +144,90 @@ func TestModelRouterProxyRefusesUnimplementedClassifier(t *testing.T) {
 			r := &ModelRouterReconciler{Client: c, Scheme: scheme.Scheme, RouterProxyImage: "test-image"}
 			reconcileRouterOnce(t, r, ns, mr.Name)
 
-			assertClassifierRefused(t, c, ns, mr.Name, mode)
-			name := routerProxyResourceName(mr.Name)
-			for _, obj := range []client.Object{&corev1.ConfigMap{}, &appsv1.Deployment{}} {
-				err := c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: ns}, obj)
-				if !apierrors.IsNotFound(err) {
-					t.Errorf("router-proxy %T %s/%s: want NotFound, got err=%v", obj, ns, name, err)
-				}
+			cm, _ := assertProxyProvisioned(t, c, ns, mr.Name)
+			if got := compiledClassificationMode(t, cm); got != mode {
+				t.Errorf("compiled mode = %q, want %q", got, mode)
 			}
 		})
 	}
 }
 
-// TestModelRouterProxyKeepsLastConfigWhenClassifierRefused: an invalid spec
-// leaves the router-proxy objects as they were (the reconciler's behavior for
-// every static validation failure), so a header-only router edited to
-// detector keeps serving its header-only config. The controller never writes
-// the detector mode into the ConfigMap, and the Deployment's config hash does
-// not move, so no rollout picks up the refused spec.
-func TestModelRouterProxyKeepsLastConfigWhenClassifierRefused(t *testing.T) {
+// TestModelRouterProxyCompilesClassificationGuardrails: guardrails address and
+// timeout reach the proxy config, with the default timeout applied when unset.
+func TestModelRouterProxyCompilesClassificationGuardrails(t *testing.T) {
 	c, _, stop := startBudgetTestEnv(t)
 	defer stop()
 	ns := newTestNamespace(t, c)
 
 	makeLocalBackend(t, c, ns, "qwen")
-	mr := classifierRouter(ns, "edited-router", "qwen", classificationModeHeaderOnly)
+	mr := classifierRouter(ns, "guardrails-router", "qwen", "hybrid")
+	mr.Spec.Policy.Classification.Guardrails = &inferencev1alpha1.GuardrailsPolicy{
+		Address: "guardrails.platform.svc:50051",
+	}
+	if err := c.Create(context.Background(), mr); err != nil {
+		t.Fatalf("create modelrouter: %v", err)
+	}
+	r := &ModelRouterReconciler{Client: c, Scheme: scheme.Scheme, RouterProxyImage: "test-image"}
+	reconcileRouterOnce(t, r, ns, mr.Name)
+
+	cm, deploy := assertProxyProvisioned(t, c, ns, mr.Name)
+	var wire struct {
+		Policy struct {
+			Classification struct {
+				Guardrails *struct {
+					Address string        `json:"address"`
+					Timeout time.Duration `json:"timeout"`
+				} `json:"guardrails"`
+			} `json:"classification"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal([]byte(cm.Data[routerProxyConfigKey]), &wire); err != nil {
+		t.Fatalf("parse router-proxy config: %v", err)
+	}
+	g := wire.Policy.Classification.Guardrails
+	if g == nil || g.Address != "guardrails.platform.svc:50051" {
+		t.Fatalf("compiled guardrails = %+v, want address guardrails.platform.svc:50051", g)
+	}
+	if g.Timeout != 2*time.Second {
+		t.Errorf("default guardrails timeout = %s, want 2s", g.Timeout)
+	}
+
+	hashBefore := deploy.Spec.Template.Annotations[routerProxyConfigHashAnnotation]
+	if hashBefore == "" {
+		t.Fatal("Deployment config hash annotation is empty")
+	}
+	fresh := &inferencev1alpha1.ModelRouter{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: mr.Name, Namespace: ns}, fresh); err != nil {
+		t.Fatalf("get modelrouter: %v", err)
+	}
+	fresh.Spec.Policy.Classification.Guardrails.Address = "guardrails.platform.svc:50052"
+	fresh.Spec.Policy.Classification.Guardrails.Timeout = &metav1.Duration{Duration: 3 * time.Second}
+	if err := c.Update(context.Background(), fresh); err != nil {
+		t.Fatalf("update guardrails config: %v", err)
+	}
+	reconcileRouterOnce(t, r, ns, mr.Name)
+	cmAfter, deployAfter := assertProxyProvisioned(t, c, ns, mr.Name)
+	if err := json.Unmarshal([]byte(cmAfter.Data[routerProxyConfigKey]), &wire); err != nil {
+		t.Fatalf("parse router-proxy config after update: %v", err)
+	}
+	if g := wire.Policy.Classification.Guardrails; g == nil || g.Address != "guardrails.platform.svc:50052" || g.Timeout != 3*time.Second {
+		t.Errorf("compiled guardrails after update = %+v, want address guardrails.platform.svc:50052 and timeout 3s", g)
+	}
+	if got := deployAfter.Spec.Template.Annotations[routerProxyConfigHashAnnotation]; got == hashBefore {
+		t.Errorf("Deployment config hash stayed %q after guardrails change", got)
+	}
+}
+
+// TestModelRouterProxyInvalidClassificationKeepsLastConfig: an invalid spec
+// leaves the router-proxy objects as they were, so an edit that breaks
+// guardrails validation keeps serving the last good config.
+func TestModelRouterProxyInvalidClassificationKeepsLastConfig(t *testing.T) {
+	c, _, stop := startBudgetTestEnv(t)
+	defer stop()
+	ns := newTestNamespace(t, c)
+
+	makeLocalBackend(t, c, ns, "qwen")
+	mr := classifierRouter(ns, "edited-router", "qwen", "detector")
 	if err := c.Create(context.Background(), mr); err != nil {
 		t.Fatalf("create modelrouter: %v", err)
 	}
@@ -185,45 +237,49 @@ func TestModelRouterProxyKeepsLastConfigWhenClassifierRefused(t *testing.T) {
 	key := types.NamespacedName{Name: routerProxyResourceName(mr.Name), Namespace: ns}
 	before := &corev1.ConfigMap{}
 	if err := c.Get(context.Background(), key, before); err != nil {
-		t.Fatalf("header-only router has no router-proxy ConfigMap: %v", err)
-	}
-	if got := compiledClassificationMode(t, before); got != classificationModeHeaderOnly {
-		t.Fatalf("compiled mode = %q, want %q", got, classificationModeHeaderOnly)
+		t.Fatalf("router-proxy ConfigMap: %v", err)
 	}
 	deployBefore := &appsv1.Deployment{}
 	if err := c.Get(context.Background(), key, deployBefore); err != nil {
-		t.Fatalf("header-only router has no router-proxy Deployment: %v", err)
+		t.Fatalf("router-proxy Deployment: %v", err)
 	}
 
 	fresh := &inferencev1alpha1.ModelRouter{}
 	if err := c.Get(context.Background(), types.NamespacedName{Name: mr.Name, Namespace: ns}, fresh); err != nil {
 		t.Fatalf("get modelrouter: %v", err)
 	}
-	fresh.Spec.Policy.Classification.Mode = "detector"
+	fresh.Spec.Policy.Classification.Guardrails = &inferencev1alpha1.GuardrailsPolicy{
+		Address: "not-a-host-port",
+	}
 	if err := c.Update(context.Background(), fresh); err != nil {
-		t.Fatalf("edit mode to detector: %v", err)
+		t.Fatalf("edit guardrails invalid: %v", err)
 	}
 	reconcileRouterOnce(t, r, ns, mr.Name)
 
-	assertClassifierRefused(t, c, ns, mr.Name, "detector")
+	got := &inferencev1alpha1.ModelRouter{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: mr.Name, Namespace: ns}, got); err != nil {
+		t.Fatalf("get modelrouter: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(got.Status.Conditions, ModelRouterConditionValidated)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ModelRouterReasonSpecInvalid {
+		t.Fatalf("Validated = %+v, want False/SpecInvalid", cond)
+	}
+	if !strings.Contains(cond.Message, "spec.policy.classification.guardrails.address") {
+		t.Errorf("Validated message %q does not name guardrails.address", cond.Message)
+	}
 	after := &corev1.ConfigMap{}
 	if err := c.Get(context.Background(), key, after); err != nil {
-		t.Fatalf("router-proxy ConfigMap gone after the refused edit: %v", err)
-	}
-	if got := compiledClassificationMode(t, after); got != classificationModeHeaderOnly {
-		t.Errorf("compiled mode after the refused edit = %q, want the last good %q", got, classificationModeHeaderOnly)
+		t.Fatalf("router-proxy ConfigMap after invalid edit: %v", err)
 	}
 	if after.Data[routerProxyConfigKey] != before.Data[routerProxyConfigKey] {
-		t.Errorf("router-proxy config changed after the refused edit:\nbefore: %s\nafter:  %s",
-			before.Data[routerProxyConfigKey], after.Data[routerProxyConfigKey])
+		t.Errorf("router-proxy config changed after the refused edit")
 	}
 	deployAfter := &appsv1.Deployment{}
 	if err := c.Get(context.Background(), key, deployAfter); err != nil {
-		t.Fatalf("router-proxy Deployment gone after the refused edit: %v", err)
+		t.Fatalf("router-proxy Deployment after invalid edit: %v", err)
 	}
-	hashBefore := deployBefore.Spec.Template.Annotations[routerProxyConfigHashAnnotation]
-	hashAfter := deployAfter.Spec.Template.Annotations[routerProxyConfigHashAnnotation]
-	if hashBefore == "" || hashAfter != hashBefore {
-		t.Errorf("Deployment config hash moved from %q to %q; the refused spec would roll the proxy", hashBefore, hashAfter)
+	if hashBefore, hashAfter := deployBefore.Spec.Template.Annotations[routerProxyConfigHashAnnotation],
+		deployAfter.Spec.Template.Annotations[routerProxyConfigHashAnnotation]; hashAfter != hashBefore {
+		t.Errorf("Deployment config hash moved from %q to %q", hashBefore, hashAfter)
 	}
 }
