@@ -196,6 +196,19 @@ type Backend struct {
 	// produced whose InferenceService is scaled to zero or suspended, never for
 	// an explicit entry or a ModelPool member.
 	Hidden bool `json:"hidden,omitempty"`
+
+	// AdapterProbe names a runtime endpoint the proxy polls per pod to learn
+	// which LoRA adapters it advertises (typically /v1/models). Set by the
+	// controller only for endpoint-resolution LoadAware vLLM or SGLang
+	// backends. Nil keeps base behavior: no adapter polling or adapter-aware
+	// placement.
+	AdapterProbe *AdapterProbe `json:"adapterProbe,omitempty"`
+}
+
+// AdapterProbe names the path the proxy polls on each pod to read the LoRA
+// adapters it advertises.
+type AdapterProbe struct {
+	Path string `json:"path"`
 }
 
 // EndpointSource identifies the Service behind an endpoint-resolution backend.

@@ -232,6 +232,27 @@ func (p *Proxy) observeShadow(f RequestFeatures, dec *MatchResult, b *Backend, o
 	p.logger.Info("router.shadow", attrs...)
 }
 
+// mirrorEndpoint chooses the shadow target like place does for adapters: a
+// request naming a fresh adapter advertisement goes to an advertising pod when
+// any exists, then round-robins among those; otherwise it round-robins the
+// full endpoint set as before.
+func (d *Dispatcher) mirrorEndpoint(backend *Backend, requestBody []byte) string {
+	eps := d.liveEndpoints(backend)
+	if model := requestModel(requestBody); model != "" {
+		now := d.nowFn()
+		var advertisers []string
+		for _, ep := range eps {
+			if d.endpointAdvertisesAdapter(backend.Name, ep, model, now) {
+				advertisers = append(advertisers, ep)
+			}
+		}
+		if len(advertisers) > 0 {
+			return d.roundRobin(backend, advertisers)
+		}
+	}
+	return d.roundRobin(backend, eps)
+}
+
 // Mirror sends a shadow copy of a request to backend and returns the response
 // for the caller to drain and close. It shapes the request exactly as Dispatch
 // does (endpoint choice, model rewrite, forwarded headers without hop-by-hop
@@ -248,9 +269,9 @@ func (d *Dispatcher) Mirror(
 	requestBody []byte,
 	headerTimeout time.Duration,
 ) (*http.Response, error) {
-	endpoint := d.roundRobin(backend, d.liveEndpoints(backend))
+	endpoint := d.mirrorEndpoint(backend, requestBody)
 	url := joinURL(dispatchTarget(backend, endpoint), path)
-	outboundBody := applyModelOverride(requestBody, backend.outboundModel())
+	outboundBody := d.outboundBody(backend, requestBody)
 	reqCancel, req, _, err := d.newUpstreamRequest(ctx, backend, method, url, headers, outboundBody, new(atomic.Bool))
 	if err != nil {
 		return nil, err

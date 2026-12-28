@@ -192,6 +192,20 @@ func (d *Dispatcher) place(backend *Backend, headers http.Header, body []byte) (
 		return d.roundRobin(backend, eps), picker.Fallback, picker.ReasonNone, 0
 	}
 	now := d.nowFn()
+	// A request naming a fresh adapter advertisement is restricted to the
+	// endpoints that advertise it; when none does, the base placement is
+	// untouched.
+	if model := requestModel(body); model != "" {
+		var advertisers []picker.Candidate
+		for _, c := range cands {
+			if d.endpointAdvertisesAdapter(backend.Name, c.Endpoint, model, now) {
+				advertisers = append(advertisers, c)
+			}
+		}
+		if len(advertisers) > 0 {
+			cands = advertisers
+		}
+	}
 	// The tie start shares the round-robin cursor so equal loads rotate; the
 	// pickers accept any int, so a wrapped conversion is fine.
 	tie := int(d.endpointCursor(backend.Name).Add(1) - 1) //nolint:gosec // wraps harmlessly, the pickers take any int
