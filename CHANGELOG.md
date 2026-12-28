@@ -5,6 +5,31 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.5](https://github.com/defilantech/LLMKube/compare/v0.11.4...v0.11.5) (2026-12-28)
+
+
+### Features
+
+* **attestation:** bump socair-verify to v0.2.0 for LEAD-reviewed attestations ([#2726](https://github.com/defilantech/LLMKube/issues/2726)) ([867fcd4](https://github.com/defilantech/LLMKube/commit/867fcd46afbeb3009edb91698b6746150caaf969))
+* **cli:** show runtime settings in catalog info ([#2723](https://github.com/defilantech/LLMKube/issues/2723)) ([0026688](https://github.com/defilantech/LLMKube/commit/00266887bcd500305ded9c87d417212889595318))
+* **lora:** multi-runtime LoRAAdapter and adapter-aware routing ([#2739](https://github.com/defilantech/LLMKube/issues/2739)) ([7687e7a](https://github.com/defilantech/LLMKube/commit/7687e7a0145b54ecb4ffcc9bada3debdbd517c97))
+* **metal:** remove model downloads no Model references ([#2721](https://github.com/defilantech/LLMKube/issues/2721)) ([65fb7a4](https://github.com/defilantech/LLMKube/commit/65fb7a42519a32f8b2e6f3a7a647a1fc89e179e4))
+* **modelrouter:** report when the Gateway namespace is not watched ([#2724](https://github.com/defilantech/LLMKube/issues/2724)) ([0572970](https://github.com/defilantech/LLMKube/commit/05729702e89639cdf350f1ea79f1e3606418d9c1))
+* **router:** add AnyLoaded ModelPool activation mode ([#2737](https://github.com/defilantech/LLMKube/issues/2737)) ([74d00b6](https://github.com/defilantech/LLMKube/commit/74d00b6807bfcb6b1e39b3fe22dcec82af614b53))
+* **router:** follow a ModelPool's spec.activeMember ([#2728](https://github.com/defilantech/LLMKube/issues/2728)) ([8803565](https://github.com/defilantech/LLMKube/commit/8803565f24a44827be67c2f3e7b55ff6ef322a01))
+* **router:** request-level flow control with priority tiers and load shedding ([#2738](https://github.com/defilantech/LLMKube/issues/2738)) ([f3fe4c4](https://github.com/defilantech/LLMKube/commit/f3fe4c440ec5e0446fe180a9242323e36d38b54d))
+
+
+### Bug Fixes
+
+* **router:** hand off quarantine during pooled dispatch retries ([#2699](https://github.com/defilantech/LLMKube/issues/2699)) ([90f92ee](https://github.com/defilantech/LLMKube/commit/90f92eeb1cc865b84f6301e248bc3882c9feed4b))
+
+
+### Documentation
+
+* add M5 GPU efficiency milestone and refresh M3 governance scope ([#2736](https://github.com/defilantech/LLMKube/issues/2736)) ([efe6baa](https://github.com/defilantech/LLMKube/commit/efe6baa5055de7bfbd1c4829221799a616716da2))
+* clarify CPU-only install notes and uninstall cleanup ([#2725](https://github.com/defilantech/LLMKube/issues/2725)) ([8e2da4c](https://github.com/defilantech/LLMKube/commit/8e2da4c322afa191b26456a1185844f894b08633))
+
 ## [0.11.4](https://github.com/defilantech/LLMKube/compare/v0.11.3...v0.11.4) (2026-12-22)
 
 
