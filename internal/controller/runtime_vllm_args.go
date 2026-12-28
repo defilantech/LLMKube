@@ -282,6 +282,56 @@ type vllmSpeculativeConfig struct {
 // draft model without a token count.
 const vllmDefaultSpeculativeTokens int32 = 4
 
+// vllmExtraArgsSetsFlag reports whether extraArgs carries any spelling of the
+// named vLLM flags, normalizing underscores and dotted names as vLLM's parser
+// does.
+func vllmExtraArgsSetsFlag(extraArgs []string, names ...string) bool {
+	return hasMatchingExtraArgAny(vllmFlagNames(extraArgs), names...)
+}
+
+// vllmLoraEnabled reports whether vLLM LoRA handling is effectively on for
+// this spec: --no-enable-lora in extraArgs wins; --enable-lora in extraArgs or
+// the typed enableLora field turns it on.
+func vllmLoraEnabled(cfg *inferencev1alpha1.VLLMConfig, extraArgs []string) bool {
+	if vllmExtraArgsSetsFlag(extraArgs, "no-enable-lora") {
+		return false
+	}
+	if vllmExtraArgsSetsFlag(extraArgs, "enable-lora") {
+		return true
+	}
+	return cfg != nil && cfg.EnableLora != nil && *cfg.EnableLora
+}
+
+func appendVLLMEnableLora(args []string, cfg *inferencev1alpha1.VLLMConfig, extraArgs []string) []string {
+	if cfg == nil || cfg.EnableLora == nil || !*cfg.EnableLora {
+		return args
+	}
+	if vllmExtraArgsSetsFlag(extraArgs, "enable-lora", "no-enable-lora") {
+		return args
+	}
+	return append(args, "--enable-lora")
+}
+
+func appendVLLMMaxLoras(args []string, maxLoras *int32, extraArgs []string) []string {
+	if maxLoras == nil || *maxLoras <= 0 {
+		return args
+	}
+	if vllmExtraArgsSetsFlag(extraArgs, "max-loras") {
+		return args
+	}
+	return append(args, "--max-loras", fmt.Sprintf("%d", *maxLoras))
+}
+
+func appendVLLMMaxLoraRank(args []string, maxLoraRank *int32, extraArgs []string) []string {
+	if maxLoraRank == nil || *maxLoraRank <= 0 {
+		return args
+	}
+	if vllmExtraArgsSetsFlag(extraArgs, "max-lora-rank") {
+		return args
+	}
+	return append(args, "--max-lora-rank", fmt.Sprintf("%d", *maxLoraRank))
+}
+
 func appendTensorParallelSize(args []string, tensorParallelSize *int32) []string {
 	if tensorParallelSize != nil && *tensorParallelSize > 1 {
 		return append(args, "--tensor-parallel-size", fmt.Sprintf("%d", *tensorParallelSize))

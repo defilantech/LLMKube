@@ -1091,3 +1091,46 @@ func TestResolveStagedCompanions_FileDestinations(t *testing.T) {
 		}
 	})
 }
+
+func TestLlamaCppBuilder_LoraAdaptersFlags(t *testing.T) {
+	backend := &LlamaCppBackend{}
+	model := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
+	scale := 0.5
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			Runtime: llamaCppRuntimeName,
+			LoraAdapters: []inferencev1alpha1.LlamaCppLoRAAdapter{
+				{Path: "/loras/a"},
+				{Path: "/loras/b", Scale: &scale},
+			},
+		},
+	}
+	args := backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+	if !containsArg(args, "--lora", "/loras/a") {
+		t.Errorf("missing --lora /loras/a: %v", args)
+	}
+	if !containsArg(args, "--lora-scaled", "/loras/b:0.5") {
+		t.Errorf("missing --lora-scaled /loras/b:0.5: %v", args)
+	}
+	t.Run("extraArgs owns adapter flags", func(t *testing.T) {
+		isvc.Spec.ExtraArgs = []string{"--lora", "/custom"}
+		args := backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+		if countArg(args, "--lora") != 1 || countArg(args, "--lora-scaled") != 0 {
+			t.Errorf("extraArgs guard failed: %v", args)
+		}
+	})
+}
+
+func TestLlamaCppBuilder_LoraUnsetPreservesArgs(t *testing.T) {
+	backend := &LlamaCppBackend{}
+	model := &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m", Namespace: "default"}}
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec:       inferencev1alpha1.InferenceServiceSpec{Runtime: llamaCppRuntimeName},
+	}
+	args := backend.BuildArgs(isvc, model, "/models/m", "", 8000)
+	if indexOfFlag(args, "--lora") >= 0 || indexOfFlag(args, "--lora-scaled") >= 0 {
+		t.Errorf("empty loraAdapters emitted adapter flags: %v", args)
+	}
+}

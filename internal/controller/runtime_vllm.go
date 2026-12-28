@@ -185,6 +185,9 @@ func (b *VLLMBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, model 
 		args = appendEnableExpertParallel(args, cfg.EnableExpertParallel)
 		args = appendToolCallParser(args, cfg.ToolCallParser, isvc.Spec.ExtraArgs)
 		args = appendReasoningParser(args, cfg.ReasoningParser, isvc.Spec.ExtraArgs)
+		args = appendVLLMEnableLora(args, cfg, isvc.Spec.ExtraArgs)
+		args = appendVLLMMaxLoras(args, cfg.MaxLoras, isvc.Spec.ExtraArgs)
+		args = appendVLLMMaxLoraRank(args, cfg.MaxLoraRank, isvc.Spec.ExtraArgs)
 
 		args, err = appendCPUOffloadGB(args, cfg.CPUOffloadGB, hasGPUPresent(isvc, model))
 		if err != nil {
@@ -355,6 +358,13 @@ func (b *VLLMBackend) BuildEnv(isvc *inferencev1alpha1.InferenceService) []corev
 	}
 	if ref := endpointAPIKeyRef(isvc); ref != nil {
 		env = append(env, apiKeyEnvVar(vllmAPIKeyEnv, ref))
+	}
+	if cfg != nil && cfg.EnableLora != nil && *cfg.EnableLora &&
+		!vllmExtraArgsSetsFlag(isvc.Spec.ExtraArgs, "no-enable-lora") {
+		env = append(env, corev1.EnvVar{
+			Name:  "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+			Value: "True",
+		})
 	}
 	return env
 }

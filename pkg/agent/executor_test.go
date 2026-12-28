@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/internal/controller"
 )
 
 // extractFlags returns the set of flag tokens from an arg slice,
@@ -721,6 +722,7 @@ func TestDownloadFile_ContextCancellation(t *testing.T) {
 func TestBuildLlamaServerArgsRuntimeArgParity(t *testing.T) {
 	// Representative spec with every runtime-affecting field set. This is the
 	// single source of truth the parity test feeds into both arg builders.
+	scale := 0.5
 	isvc := &inferencev1alpha1.InferenceService{
 		ObjectMeta: metav1.ObjectMeta{Name: "parity-test", Namespace: "default"},
 		Spec: inferencev1alpha1.InferenceServiceSpec{
@@ -741,6 +743,10 @@ func TestBuildLlamaServerArgsRuntimeArgParity(t *testing.T) {
 			ReasoningBudgetMessage: "think carefully",
 			TensorOverrides:        []string{"foo=bar"},
 			MetadataOverrides:      []string{"key=val"},
+			LoraAdapters: []inferencev1alpha1.LlamaCppLoRAAdapter{
+				{Path: "/loras/a"},
+				{Path: "/loras/b", Scale: &scale},
+			},
 			RopeScaling: &inferencev1alpha1.RopeScalingSpec{
 				Type:            "yarn",
 				Factor:          "2.0",
@@ -757,11 +763,15 @@ func TestBuildLlamaServerArgsRuntimeArgParity(t *testing.T) {
 	const modelPath = "/models/test"
 	const port = 8000
 	metalArgs := buildLlamaServerArgs(modelPath, port, cfg)
+	controllerArgs := (&controller.LlamaCppBackend{}).BuildArgs(isvc,
+		&inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "parity-model", Namespace: "default"}},
+		modelPath, "", port)
 
 	// Extract just the flag portion (every even-indexed entry) from the metal
 	// side so we can compare sets of flags regardless of argument order or
 	// value differences (e.g. port, model path).
 	metalFlags := extractFlags(metalArgs)
+	controllerFlags := extractFlags(controllerArgs)
 
 	// The parity set: every flag that buildLlamaServerArgs must emit when the
 	// corresponding spec field is set. These are the runtime-affecting fields
@@ -787,6 +797,8 @@ func TestBuildLlamaServerArgsRuntimeArgParity(t *testing.T) {
 		"--no-kv-offload",
 		"--override-tensor",
 		"--override-kv",
+		"--lora",
+		"--lora-scaled",
 		// NOTE: --threads is intentionally NOT a parity flag. The metal-agent
 		// auto-detects it from Apple-Silicon performance cores
 		// (detectPerfCoreCount, which returns 0 on non-darwin), while the
@@ -805,6 +817,11 @@ func TestBuildLlamaServerArgsRuntimeArgParity(t *testing.T) {
 	for _, flag := range parityFlags {
 		if !slices.Contains(metalFlags, flag) {
 			t.Errorf("buildLlamaServerArgs missing flag %q with parity spec; args: %v", flag, metalArgs)
+		}
+	}
+	for _, flag := range []string{"--lora", "--lora-scaled"} {
+		if !slices.Contains(controllerFlags, flag) {
+			t.Errorf("LlamaCppBackend.BuildArgs missing flag %q with parity spec; args: %v", flag, controllerArgs)
 		}
 	}
 }
@@ -891,6 +908,7 @@ func buildExecutorConfigForTest(isvc *inferencev1alpha1.InferenceService) Execut
 		NoKvOffload:            derefBool(isvc.Spec.NoKvOffload),
 		TensorOverrides:        isvc.Spec.TensorOverrides,
 		MetadataOverrides:      isvc.Spec.MetadataOverrides,
+		LoraAdapters:           isvc.Spec.LoraAdapters,
 		NoWarmup:               derefBool(isvc.Spec.NoWarmup),
 		ReasoningBudget:        derefInt32(isvc.Spec.ReasoningBudget),
 		ReasoningBudgetMessage: isvc.Spec.ReasoningBudgetMessage,

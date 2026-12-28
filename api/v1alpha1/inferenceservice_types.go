@@ -1057,6 +1057,17 @@ type InferenceServiceSpec struct {
 	// +optional
 	ExtraArgs []string `json:"extraArgs,omitempty"`
 
+	// LoraAdapters lists LoRA adapters llama.cpp loads at startup: each path
+	// becomes --lora, or --lora-scaled when scale is set. Adapter files are
+	// not downloaded by the operator; mount them with extraVolumes and
+	// extraVolumeMounts or stage them through the Model's file list. Ignored by
+	// runtimes other than llamacpp. Skipped entirely when spec.extraArgs
+	// already carries --lora or --lora-scaled.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:XValidation:rule="self.all(a, !a.path.contains(',') && (!has(a.scale) || !a.path.contains(':')))",message="loraAdapters path cannot contain a comma, or a colon when scale is set: llama.cpp splits its --lora/--lora-scaled values on those characters"
+	// +optional
+	LoraAdapters []LlamaCppLoRAAdapter `json:"loraAdapters,omitempty"`
+
 	// TurboQuantBits sets the KV cache quantization bit width for the oMLX
 	// runtime (3, 6, or 8). Maps to oMLX --kv-cache-quant. When set, the
 	// oMLX daemon uses TurboQuant to compress the KV cache, reducing memory
@@ -2054,6 +2065,27 @@ type VLLMConfig struct {
 	// when not enabled.
 	// +optional
 	StallDetection *VLLMStallDetection `json:"stallDetection,omitempty"`
+
+	// EnableLora turns on vLLM LoRA adapter support: emits --enable-lora and
+	// sets VLLM_ALLOW_RUNTIME_LORA_UPDATING=True so the LoRAAdapter controller
+	// can load and unload adapters dynamically. Only emitted when true;
+	// --enable-lora or --no-enable-lora in spec.extraArgs wins.
+	// +optional
+	EnableLora *bool `json:"enableLora,omitempty"`
+
+	// MaxLoras sets the maximum number of LoRA adapters in one batch. Maps to
+	// vLLM --max-loras and is emitted when set unless spec.extraArgs already
+	// carries the flag.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxLoras *int32 `json:"maxLoras,omitempty"`
+
+	// MaxLoraRank sets the maximum LoRA rank vLLM accepts. Maps to vLLM
+	// --max-lora-rank; the allowed values match vLLM v0.32.0's
+	// LoRAConfig.max_lora_rank choices.
+	// +kubebuilder:validation:Enum=1;8;16;32;64;128;256;320;512
+	// +optional
+	MaxLoraRank *int32 `json:"maxLoraRank,omitempty"`
 }
 
 // VLLMStallDetection configures the stall-detecting exec liveness probe.
@@ -2764,6 +2796,21 @@ type SGLangStallDetection struct {
 	// +kubebuilder:validation:Maximum=3600
 	// +optional
 	WindowSeconds *int32 `json:"windowSeconds,omitempty"`
+}
+
+// LlamaCppLoRAAdapter names a LoRA adapter llama.cpp loads at startup. Path is
+// passed to llama.cpp as --lora, or as --lora-scaled when Scale is set.
+type LlamaCppLoRAAdapter struct {
+	// Path is the adapter file path inside the llama.cpp container.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=1024
+	// +required
+	Path string `json:"path"`
+
+	// Scale is the adapter scale factor. When unset the adapter is loaded
+	// with llama.cpp's default scale (1) via --lora.
+	// +optional
+	Scale *float64 `json:"scale,omitempty"`
 }
 
 // SGLangLoRAAdapter names a single LoRA adapter for SGLang's --lora-paths

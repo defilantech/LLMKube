@@ -3800,6 +3800,40 @@ spec:
                   Jinja enables Jinja2 chat template rendering for tool/function calling support.
                   Required when using the OpenAI-compatible API with tools. Maps to llama.cpp --jinja flag.
                 type: boolean
+              loraAdapters:
+                description: |-
+                  LoraAdapters lists LoRA adapters llama.cpp loads at startup: each path
+                  becomes --lora, or --lora-scaled when scale is set. Adapter files are
+                  not downloaded by the operator; mount them with extraVolumes and
+                  extraVolumeMounts or stage them through the Model's file list. Ignored by
+                  runtimes other than llamacpp. Skipped entirely when spec.extraArgs
+                  already carries --lora or --lora-scaled.
+                items:
+                  description: |-
+                    LlamaCppLoRAAdapter names a LoRA adapter llama.cpp loads at startup. Path is
+                    passed to llama.cpp as --lora, or as --lora-scaled when Scale is set.
+                  properties:
+                    path:
+                      description: Path is the adapter file path inside the llama.cpp
+                        container.
+                      maxLength: 1024
+                      minLength: 1
+                      type: string
+                    scale:
+                      description: |-
+                        Scale is the adapter scale factor. When unset the adapter is loaded
+                        with llama.cpp's default scale (1) via --lora.
+                      type: number
+                  required:
+                  - path
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-validations:
+                - message: 'loraAdapters path cannot contain a comma, or a colon when
+                    scale is set: llama.cpp splits its --lora/--lora-scaled values
+                    on those characters'
+                  rule: self.all(a, !a.path.contains(',') && (!has(a.scale) || !a.path.contains(':')))
               maxPodLifetimeIdleTimeoutSeconds:
                 description: |-
                   MaxPodLifetimeIdleTimeoutSeconds bounds how long recycling will wait for
@@ -7182,6 +7216,13 @@ spec:
                       instead of replicating them. Only meaningful for MoE models.
                       Maps to vLLM --enable-expert-parallel flag.
                     type: boolean
+                  enableLora:
+                    description: |-
+                      EnableLora turns on vLLM LoRA adapter support: emits --enable-lora and
+                      sets VLLM_ALLOW_RUNTIME_LORA_UPDATING=True so the LoRAAdapter controller
+                      can load and unload adapters dynamically. Only emitted when true;
+                      --enable-lora or --no-enable-lora in spec.extraArgs wins.
+                    type: boolean
                   enablePrefixCaching:
                     description: |-
                       EnablePrefixCaching turns on vLLM's automatic prefix caching for repeated prompts.
@@ -7257,6 +7298,31 @@ spec:
                     - float16
                     - bfloat16
                     type: string
+                  maxLoraRank:
+                    description: |-
+                      MaxLoraRank sets the maximum LoRA rank vLLM accepts. Maps to vLLM
+                      --max-lora-rank; the allowed values match vLLM v0.32.0's
+                      LoRAConfig.max_lora_rank choices.
+                    enum:
+                    - 1
+                    - 8
+                    - 16
+                    - 32
+                    - 64
+                    - 128
+                    - 256
+                    - 320
+                    - 512
+                    format: int32
+                    type: integer
+                  maxLoras:
+                    description: |-
+                      MaxLoras sets the maximum number of LoRA adapters in one batch. Maps to
+                      vLLM --max-loras and is emitted when set unless spec.extraArgs already
+                      carries the flag.
+                    format: int32
+                    minimum: 1
+                    type: integer
                   maxModelLen:
                     description: MaxModelLen sets the maximum model context length.
                     format: int32

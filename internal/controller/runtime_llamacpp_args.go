@@ -171,6 +171,29 @@ func appendNoWarmupArgs(args []string, noWarmup *bool) []string {
 	return args
 }
 
+// appendLlamaCppLoraArgs emits --lora and --lora-scaled for each configured
+// adapter. llama.cpp accepts repeated adapter flags and splits each value on
+// comma (FNAME[,FNAME...]) and on colon (FNAME:SCALE), so paths cannot
+// contain those characters. extraArgs owns the adapter flags when it already
+// carries --lora or --lora-scaled.
+func appendLlamaCppLoraArgs(args []string, adapters []inferencev1alpha1.LlamaCppLoRAAdapter, extraArgs []string) []string {
+	if len(adapters) == 0 {
+		return args
+	}
+	if hasMatchingExtraArg(extraArgs, "lora") || hasMatchingExtraArg(extraArgs, "lora-scaled") {
+		return args
+	}
+	for _, adapter := range adapters {
+		if adapter.Scale == nil {
+			args = append(args, "--lora", adapter.Path)
+			continue
+		}
+		args = append(args, "--lora-scaled",
+			adapter.Path+":"+strconv.FormatFloat(*adapter.Scale, 'f', -1, 64))
+	}
+	return args
+}
+
 // appendModeArgs wires the llama.cpp flags for embedding and rerank serving.
 // A reranker needs both --reranking and --embedding. Flags already in extraArgs
 // win and are not duplicated, so hand-wired manifests are left untouched; chat
