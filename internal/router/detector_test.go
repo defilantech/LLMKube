@@ -33,6 +33,8 @@ func TestDetectorSSN(t *testing.T) {
 		"my ssn is 123-45-6789",
 		"SSN: 001-01-0001",
 		"857-80-1234",
+		"my ssn is 123456789",
+		"my ssn is 123 45 6789",
 	}
 	for _, text := range valid {
 		d, ok := detectOne(text)
@@ -46,6 +48,13 @@ func TestDetectorSSN(t *testing.T) {
 		"900-12-3456",
 		"123-00-6789",
 		"123-45-0000",
+		"000123456",
+		"666123456",
+		"900123456",
+		"123006789",
+		"123450000",
+		"1234567890",
+		"123 45 67890",
 		"not an ssn",
 	}
 	for _, text := range invalid {

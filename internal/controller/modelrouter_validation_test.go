@@ -319,6 +319,8 @@ func TestValidateModelRouterClassificationGuardrails(t *testing.T) {
 			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "host:port"},
 		{name: "address bad port", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:70000"},
 			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "invalid port"},
+		{name: "address signed port", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "guardrails:+50051"},
+			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "invalid port"},
 		{name: "address scheme rejected", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{Address: "http://guardrails:50051"},
 			wantField: "spec.policy.classification.guardrails.address", wantSubstr: "host:port"},
 		{name: "timeout zero", mode: "detector", guardrails: &inferencev1alpha1.GuardrailsPolicy{

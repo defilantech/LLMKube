@@ -649,6 +649,11 @@ func ValidateGuardrailsAddress(address string) error {
 	if err != nil || host == "" || port == "" {
 		return fmt.Errorf("address %q must be host:port", address)
 	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("address %q has invalid port", address)
+		}
+	}
 	n, err := strconv.Atoi(port)
 	if err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("address %q has invalid port", address)

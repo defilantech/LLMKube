@@ -99,7 +99,9 @@ func TestRepro441DetectorClassifiesSensitiveContent(t *testing.T) {
 		name    string
 		content string
 	}{
-		{name: "ssn", content: "my ssn is 123-45-6789"},
+		{name: "ssn hyphenated", content: "my ssn is 123-45-6789"},
+		{name: "ssn nine digits", content: "my ssn is 123456789"},
+		{name: "ssn spaced", content: "my ssn is 123 45 6789"},
 		{name: "payment card", content: "card 4111 1111 1111 1111"},
 		{name: "phi keyword", content: "patient MRN 123456"},
 	}

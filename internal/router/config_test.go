@@ -330,6 +330,12 @@ func TestConfigValidateClassificationGuardrails(t *testing.T) {
 			wantErr:    "invalid port",
 		},
 		{
+			name:       "signed port",
+			mode:       "detector",
+			guardrails: &Guardrails{Address: "guardrails:+50051"},
+			wantErr:    "invalid port",
+		},
+		{
 			name:       "timeout too short",
 			mode:       "detector",
 			guardrails: &Guardrails{Address: "guardrails.svc:50051", Timeout: 50 * time.Millisecond},

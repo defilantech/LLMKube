@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	ssnPattern        = regexp.MustCompile(`\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b`)
+	ssnPattern        = regexp.MustCompile(`\b(?:[0-9]{3}-[0-9]{2}-[0-9]{4}|[0-9]{3} [0-9]{2} [0-9]{4}|[0-9]{9})\b`)
 	cardPattern       = regexp.MustCompile(`\b[0-9](?:[0-9 -]{11,25})[0-9]\b`)
 	openAIPattern     = regexp.MustCompile(`\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b`)
 	awsKeyPattern     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
@@ -112,13 +112,13 @@ func betterDetection(a, b detection) bool {
 
 func hasValidSSN(text string) bool {
 	for _, candidate := range ssnPattern.FindAllString(text, -1) {
-		parts := strings.Split(candidate, "-")
-		if len(parts) != 3 {
+		digits := strings.NewReplacer("-", "", " ", "").Replace(candidate)
+		if len(digits) != 9 {
 			continue
 		}
-		area, errA := strconv.Atoi(parts[0])
-		group, errB := strconv.Atoi(parts[1])
-		serial, errC := strconv.Atoi(parts[2])
+		area, errA := strconv.Atoi(digits[:3])
+		group, errB := strconv.Atoi(digits[3:5])
+		serial, errC := strconv.Atoi(digits[5:])
 		if errA != nil || errB != nil || errC != nil {
 			continue
 		}

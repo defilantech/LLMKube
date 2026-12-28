@@ -878,9 +878,11 @@ type ClassificationPolicy struct {
 	SensitiveClassifications []string `json:"sensitiveClassifications,omitempty"`
 
 	// Guardrails configures an external gRPC classifier the router-proxy
-	// calls on every request in detector or hybrid mode. Any call failure
-	// rejects the request with HTTP 503 rather than bypassing policy.
-	// Proxy data plane only; requires mode detector or hybrid.
+	// calls on every request in detector or hybrid mode. Transport, timeout,
+	// invalid-response, and guardrails request-text failures reject the
+	// request with HTTP 503 rather than bypassing policy; client cancellation
+	// remains 499, and a malformed request body rejected before classification
+	// returns 400. Proxy data plane only; requires mode detector or hybrid.
 	// +optional
 	Guardrails *GuardrailsPolicy `json:"guardrails,omitempty"`
 }
