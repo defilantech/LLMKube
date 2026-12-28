@@ -1,6 +1,6 @@
 # LLMKube Roadmap
 
-**Last Updated:** 2026-12-11, at v0.11.1 (released 2026-12-07). For the current release, see the [latest release](https://github.com/defilantech/LLMKube/releases/latest) and [CHANGELOG.md](CHANGELOG.md).
+**Last Updated:** 2026-12-27, at v0.11.4. For the current release, see the [latest release](https://github.com/defilantech/LLMKube/releases/latest) and [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -100,9 +100,9 @@ Its last two issues moved out when it closed: making Envoy AI Gateway fleet-awar
 Delivered: the ModelRouter epic (#437), with routing metrics (#433) and hierarchical token and dollar budgets with an audit log (#434); per-CR runtimes on the metal-agent (#525); speculative decoding (#502); a ROCm HIP tier for AMD (#701); cross-pod model swapping with `ModelPool` (#1111); drain-before-roll (#856); and OCI ImageVolume model sources (#1379).
 
 Open:
-- **SLO-aware routing and scheduling** that turns SLOs from a dashboard into enforcement (#629)
-- **InferCost token budgets as synchronous admission gates** rather than retrospective reports (#631), and persistent budget and SLO state (#440)
-- An MCP server endpoint and inline data classifier on the router (#441)
+- **SLO-aware routing** that surfaces `SLOBreached` on `InferenceService` and redistributes `ModelRouter` traffic off breached backends (#629)
+- **InferCost token budgets as synchronous admission gates** on `ModelRouter` rather than retrospective reports (#631), and persistent budget and SLO state (#440)
+- **Inline data classifier and pluggable guardrails hook** (#441) and an **MCP server endpoint (`/mcp`)** (#2730) on the router
 - Multi-cluster federation (#630): cross-cluster model distribution (#1236) and a federation router for tier overflow and data residency (#1237)
 - The NVIDIA Blackwell B200 (sm_100) validation matrix (#413, executed in #1377)
 - A position on GPU Dynamic Resource Allocation that keeps cross-pod GPU sharing (#1378)
@@ -112,8 +112,17 @@ Open:
 ### [M4: Foundation + depth](https://github.com/defilantech/LLMKube/milestone/4) - ongoing · open
 Testing, coverage and depth on the Apple Silicon / TurboQuant path. Delivered: broader unit test coverage (#89), an audit of controller tests that assert implementation rather than spec (#378), the docs sprint (#628), and the oMLX TurboQuant KV and paged SSD cache settings on the metal-agent (#277, #278). Open: a macOS CI runner for metal-agent coverage (#455), and a TurboQuant KV spike on consumer Blackwell (sm_120) (#601).
 
+### [M5: GPU efficiency & elastic serving](https://github.com/defilantech/LLMKube/milestone/7) - open
+*Make finite on-prem GPU fleets elastic, fast-switching, and high-density.*
+
+Tracked under epic #2735:
+- **Scale-to-zero (`minReplicas: 0`) and vLLM/SGLang GPU sleep mode** so idle standalone services reclaim GPUs and `ModelPool` swaps wake in seconds instead of cold pod restarts (#2731)
+- **Request-level flow control on `ModelRouter`**: priority tiers, interactive queue-skipping, per-tenant fair-share queuing, and load shedding under saturation (#2732)
+- **Multi-runtime `LoRAAdapter` (vLLM and llama.cpp) and LoRA-aware routing** to pack fine-tuned adapters onto shared base-model replicas (#2733)
+- **Tiered KV cache offloading (`LMCache`) and zero-copy S3 weight streaming (`runai_streamer`)** to cut cold-start weight loads toward the `<30 s` target and reduce multi-turn TTFT (#2734)
+
 ### [Backlog (Q1 2027+)](https://github.com/defilantech/LLMKube/milestone/5)
-Real value, wrong moment: an NVIDIA Dynamo runtime for `InferenceService` (#517), a signed private model registry (#22), LoRA adapters for the other runtimes (#12; the SGLang `LoRAAdapter` CRD shipped in v0.9.6), and a fleet-aware Envoy AI Gateway integration, once it is re-scoped (#661). Advanced SLO auto-remediation (#10) was closed as not planned.
+Real value, wrong moment: an NVIDIA Dynamo runtime for `InferenceService` (#517), a signed private model registry (#22), LoRA fine-tuning workflows (#12; multi-runtime LoRA serving is tracked in M5 #2733), and a fleet-aware Envoy AI Gateway integration, once it is re-scoped (#661). Advanced SLO auto-remediation (#10) was closed as not planned.
 
 ---
 
@@ -174,6 +183,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
 Contributions are welcome, especially on the open milestone themes:
 
+- GPU efficiency and elastic serving (M5, #2735): scale-to-zero and sleep mode (#2731), router flow control (#2732), multi-runtime LoRA (#2733), and LMCache / S3 weight streaming (#2734)
 - Multi-cluster federation: cross-cluster model distribution (#1236) and the federation router (#1237)
 - SLO contracts and SLO-aware routing (#629)
 - GPU Dynamic Resource Allocation that keeps cross-pod GPU sharing (#1378)
