@@ -507,27 +507,13 @@ var _ = Describe("Model attestation gate", func() {
 				result, m := reconcileModel(name, policy)
 				expectRefused(m, result, why)
 			},
-			Entry("unpinned file in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
-				attestationCM("dir-unpinned", string(socairFixture("dir-authorized.dsse.json")))
-				ref := "dir-unpinned"
-				digests := pinnedMap("config.json", "model.safetensors")
-				return "dir-unpinned", stagedFiles, digests, &ref, nil
-			}, enforce, "unpinned: 1_Pooling/config.json, tokenizer.json, tokenizer_config.json"),
-			Entry("unpinned spec.mmproj", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
-				attestationCM("dir-mmproj-unpinned", string(socairFixture("dir-authorized.dsse.json")))
-				ref := "dir-mmproj-unpinned"
-				files := []string{"config.json", "model.safetensors"}
-				return "dir-mmproj-unpinned", files, pinnedMap(files...), &ref, func(s *inferencev1alpha1.ModelSpec) {
-					s.Mmproj = "tokenizer.json"
-				}
-			}, enforce, "unpinned: tokenizer.json"),
 			Entry("spec.mmproj without spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
 				attestationCM("dir-mmproj-only", string(socairFixture("dir-authorized.dsse.json")))
 				ref := "dir-mmproj-only"
 				return "dir-mmproj-only", nil, nil, &ref, func(s *inferencev1alpha1.ModelSpec) {
 					s.Mmproj = "tokenizer.json"
 				}
-			}, enforce, "requires spec.files and spec.fileSha256"),
+			}, enforce, "requires spec.files when spec.mmproj is set"),
 			Entry("mismatched fileSha256 digest", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
 				attestationCM("dir-wrong-sha", string(socairFixture("dir-authorized.dsse.json")))
 				ref := "dir-wrong-sha"
@@ -558,11 +544,11 @@ var _ = Describe("Model attestation gate", func() {
 					}
 				}
 			}, enforce, "spec.fileDestinations is not supported"),
-			Entry("glob pattern in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
+			Entry("glob that matches no attested file", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
 				attestationCM("dir-glob", string(socairFixture("dir-authorized.dsse.json")))
 				ref := "dir-glob"
-				return "dir-glob", []string{"*.safetensors"}, nil, &ref, nil
-			}, enforce, "glob pattern"),
+				return "dir-glob", []string{"config.json", "*.jinja"}, nil, &ref, nil
+			}, enforce, `pattern "*.jinja" matches no file in the attested model directory`),
 			Entry("explicit URL in spec.files", func() (string, []string, map[string]inferencev1alpha1.SHA256Digest, *string, func(*inferencev1alpha1.ModelSpec)) {
 				attestationCM("dir-url", string(socairFixture("dir-authorized.dsse.json")))
 				ref := "dir-url"
@@ -592,8 +578,9 @@ var _ = Describe("Model attestation gate", func() {
 		It("leaves no Deployment for an InferenceService over a refused multi-file Model", func() {
 			attestationCM("dir-deploy-refused", string(socairFixture("dir-authorized.dsse.json")))
 			ref := "dir-deploy-refused"
-			// Omit config.json from fileSha256 so the Model is refused.
-			newMultiFileModel("dir-deploy-refused", stagedFiles, pinnedMap("model.safetensors"), &ref, nil)
+			digests := pinnedMap(stagedFiles...)
+			digests["config.json"] = inferencev1alpha1.SHA256Digest(strings.Repeat("b", 64))
+			newMultiFileModel("dir-deploy-refused", stagedFiles, digests, &ref, nil)
 			_, m := reconcileModel("dir-deploy-refused", enforce)
 			Expect(m.Status.Phase).To(Equal(PhaseFailed))
 

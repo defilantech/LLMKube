@@ -34,7 +34,7 @@ ConfigMap.
 {{- $namespaces = append $namespaces $dashboards.namespace -}}
 {{- end -}}
 {{- $att := $.Values.modelAttestation | default dict -}}
-{{- if and $att.mode (ne (toString $att.mode) "off") (contains "/" (toString $att.trustedKeysConfigMap)) -}}
+{{- if contains "/" (toString $att.trustedKeysConfigMap) -}}
 {{- $namespaces = append $namespaces (splitList "/" $att.trustedKeysConfigMap | first) -}}
 {{- end -}}
 {{- $namespaces = $namespaces | uniq | sortAlpha -}}

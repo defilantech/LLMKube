@@ -100,14 +100,37 @@ func ParseAttestationMode(s string) (AttestationMode, error) {
 // the policy) is operator-controlled.
 func (r *ModelReconciler) checkAttestation(ctx context.Context, model *inferencev1alpha1.Model) (handled bool, result ctrl.Result, err error) {
 	p := r.Attestation
+	// The attestation is this Model's file list, so it is verified in every
+	// mode: warn and off have no unattested list to go on with.
+	if model.Spec.FilesFrom == inferencev1alpha1.FilesFromAttestation {
+		return r.resolveAttestedFiles(ctx, model)
+	}
 	if p.Mode == "" || p.Mode == AttestationOff {
-		return false, ctrl.Result{}, nil
+		clearErr := r.clearAttestedFiles(ctx, model)
+		return clearErr != nil, ctrl.Result{}, clearErr
 	}
 	logger := log.FromContext(ctx)
 
-	att, rejectErr := r.admitAttestation(ctx, model)
+	att, set, rejectErr := r.admitAttestation(ctx, model)
+	if rejectErr == nil && set != nil && p.Mode == AttestationEnforce {
+		return r.adoptAttestedFiles(ctx, model, att, set)
+	}
+	if clearErr := r.clearAttestedFiles(ctx, model); clearErr != nil {
+		return true, ctrl.Result{}, clearErr
+	}
+	if rejectErr == nil && set != nil {
+		// Pinning the files would let a changed one fail its download, and warn
+		// never blocks. Unpinned, nothing checks them, so this is not Verified.
+		msg := verifiedMessage(att) + "; spec.files has globs or files without a spec.fileSha256 digest, which are checked against the attestation only in enforce mode"
+		if !conditionIs(model, ConditionAttestationVerified, metav1.ConditionUnknown, msg) {
+			if statusErr := r.updateStatus(ctx, model, ConditionAttestationVerified, metav1.ConditionUnknown, "FilesNotPinned", msg); statusErr != nil {
+				return true, ctrl.Result{}, statusErr
+			}
+		}
+		return false, ctrl.Result{}, nil
+	}
 	if rejectErr == nil {
-		msg := fmt.Sprintf("signed by trusted key %s, state %s, attestation %s", shortKeyID(att.KeyID), att.State, att.DocumentID)
+		msg := verifiedMessage(att)
 		if !conditionIs(model, ConditionAttestationVerified, metav1.ConditionTrue, msg) {
 			if statusErr := r.updateStatus(ctx, model, ConditionAttestationVerified, metav1.ConditionTrue, "Verified", msg); statusErr != nil {
 				return true, ctrl.Result{}, statusErr
@@ -116,8 +139,8 @@ func (r *ModelReconciler) checkAttestation(ctx context.Context, model *inference
 		return false, ctrl.Result{}, nil
 	}
 
-	msg := "attestation rejected: " + rejectErr.Error()
 	if p.Mode == AttestationWarn {
+		msg := attestationRejectedMessage(rejectErr)
 		logger.Info("model attestation not admitted (warn mode, not blocking)", "reason", rejectErr.Error())
 		if !conditionIs(model, ConditionAttestationVerified, metav1.ConditionFalse, msg) {
 			if statusErr := r.updateStatus(ctx, model, ConditionAttestationVerified, metav1.ConditionFalse, inferencev1alpha1.ReasonModelAttestationRejected, msg); statusErr != nil {
@@ -127,7 +150,13 @@ func (r *ModelReconciler) checkAttestation(ctx context.Context, model *inference
 		return false, ctrl.Result{}, nil
 	}
 
-	logger.Error(rejectErr, "model refused by attestation policy")
+	return r.refuseAttestation(ctx, model, rejectErr)
+}
+
+// refuseAttestation fails the Model with rejectErr as the reason and requeues.
+func (r *ModelReconciler) refuseAttestation(ctx context.Context, model *inferencev1alpha1.Model, rejectErr error) (handled bool, result ctrl.Result, err error) {
+	log.FromContext(ctx).Error(rejectErr, "model refused by attestation policy")
+	msg := attestationRejectedMessage(rejectErr)
 	llmkubemetrics.ReconcileTotal.WithLabelValues("model", "error").Inc()
 	model.Status.Phase = PhaseFailed
 	setCondition(model, ConditionAttestationVerified, metav1.ConditionFalse, inferencev1alpha1.ReasonModelAttestationRejected, msg)
@@ -137,34 +166,70 @@ func (r *ModelReconciler) checkAttestation(ctx context.Context, model *inference
 	return true, ctrl.Result{RequeueAfter: attestationRetry}, nil
 }
 
+func attestationRejectedMessage(rejectErr error) string {
+	return "attestation rejected: " + rejectErr.Error()
+}
+
+func verifiedMessage(att *verify.Attestation) string {
+	return fmt.Sprintf("signed by trusted key %s, state %s, attestation %s", shortKeyID(att.KeyID), att.State, att.DocumentID)
+}
+
 // admitAttestation loads the trusted keys and the Model's attestation and
 // applies the policy. Every error names what to fix.
 //
 // Single-file Models bind the attestation subject to spec.sha256. Multi-file
 // Models (spec.files or spec.mmproj) bind a Socair model-directory attestation:
-// every staged file must be a concrete repo-relative path pinned in
-// spec.fileSha256, and every pinned digest must match the file recorded in the
-// attested directory's canonical manifest.
-func (r *ModelReconciler) admitAttestation(ctx context.Context, model *inferencev1alpha1.Model) (*verify.Attestation, error) {
+// every staged file must be in the attested directory, with the digest
+// spec.fileSha256 pins it to. When spec.files holds a glob or a file without a
+// digest, the returned set is what it resolves to in the attested directory;
+// the set is nil when the spec already pins every file.
+func (r *ModelReconciler) admitAttestation(ctx context.Context, model *inferencev1alpha1.Model) (*verify.Attestation, *inferencev1alpha1.AttestedFileSet, error) {
 	multiFile := len(model.Spec.Files) > 0 || model.Spec.Mmproj != ""
 	var staged []string
 	if multiFile {
 		var err error
 		staged, err = validateMultiFileAttestationSpec(model)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else if model.Spec.SHA256 == "" {
-		return nil, fmt.Errorf("the attestation policy requires spec.sha256, the digest the attestation must be for")
+		return nil, nil, fmt.Errorf("the attestation policy requires spec.sha256, the digest the attestation must be for")
 	}
+	policy, envelope, err := r.loadAttestation(ctx, model)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !multiFile {
+		att, err := policy.Admit(envelope, model.Spec.SHA256)
+		return att, nil, err
+	}
+	if specPinsEveryFile(model, staged) {
+		att, err := admitDirectoryAttestation(policy, envelope, staged, model.Spec.FileSHA256)
+		return att, nil, err
+	}
+	att, err := admitDirectoryAttestation(policy, envelope, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	set, err := attestedSpecFiles(model, att)
+	if err != nil {
+		return nil, nil, err
+	}
+	return att, set, nil
+}
+
+// loadAttestation reads the operator's trusted keys and the Model's envelope,
+// and returns the policy to admit the envelope with.
+func (r *ModelReconciler) loadAttestation(ctx context.Context, model *inferencev1alpha1.Model) (verify.Policy, []byte, error) {
+	var none verify.Policy
 	if model.Spec.Attestation == nil {
-		return nil, fmt.Errorf("spec.attestation is not set; sign the model's Socair report with `socair sign` and reference the envelope from a ConfigMap")
+		return none, nil, fmt.Errorf("spec.attestation is not set; sign the model's Socair report with `socair sign` and reference the envelope from a ConfigMap")
 	}
 	reader := r.attestationReader()
 
 	var keysCM corev1.ConfigMap
 	if err := reader.Get(ctx, r.Attestation.TrustedKeys, &keysCM); err != nil {
-		return nil, fmt.Errorf("read trusted keys ConfigMap %s: %w", r.Attestation.TrustedKeys, err)
+		return none, nil, fmt.Errorf("read trusted keys ConfigMap %s: %w", r.Attestation.TrustedKeys, err)
 	}
 	var pems [][]byte
 	for k, v := range keysCM.Data {
@@ -179,38 +244,34 @@ func (r *ModelReconciler) admitAttestation(ctx context.Context, model *inference
 	}
 	ring, err := verify.ParseKeyring(pems...)
 	if err != nil {
-		return nil, fmt.Errorf("trusted keys ConfigMap %s: %w", r.Attestation.TrustedKeys, err)
+		return none, nil, fmt.Errorf("trusted keys ConfigMap %s: %w", r.Attestation.TrustedKeys, err)
 	}
 
 	ref := model.Spec.Attestation.ConfigMapKeyRef
 	var envCM corev1.ConfigMap
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: model.Namespace, Name: ref.Name}, &envCM); err != nil {
-		return nil, fmt.Errorf("read attestation ConfigMap %s/%s: %w", model.Namespace, ref.Name, err)
+		return none, nil, fmt.Errorf("read attestation ConfigMap %s/%s: %w", model.Namespace, ref.Name, err)
 	}
 	envelope, ok := envCM.Data[ref.Key]
 	if !ok {
 		b, bok := envCM.BinaryData[ref.Key]
 		if !bok {
-			return nil, fmt.Errorf("attestation ConfigMap %s/%s has no key %q", model.Namespace, ref.Name, ref.Key)
+			return none, nil, fmt.Errorf("attestation ConfigMap %s/%s has no key %q", model.Namespace, ref.Name, ref.Key)
 		}
 		envelope = string(b)
 	}
 
 	policy := verify.Policy{Keys: ring, AllowConditions: r.Attestation.AllowConditions, MaxAge: r.Attestation.MaxAge}
-	if !multiFile {
-		return policy.Admit([]byte(envelope), model.Spec.SHA256)
-	}
-	return admitDirectoryAttestation(policy, []byte(envelope), staged, model.Spec.FileSHA256)
+	return policy, []byte(envelope), nil
 }
 
 // validateMultiFileAttestationSpec checks that every file a multi-file Model
 // stages can be bound to an entry in a Socair model-directory attestation:
-// concrete repo-relative paths, no destination renaming (Socair classifies and
-// checks files by path and extension), and every staged entry pinned in
-// spec.fileSha256 so the downloader verifies the exact attested bytes.
+// repo-relative paths or globs, and no destination renaming (Socair classifies
+// and checks files by path and extension). It returns the entries to bind.
 func validateMultiFileAttestationSpec(model *inferencev1alpha1.Model) ([]string, error) {
 	if len(model.Spec.Files) == 0 {
-		return nil, fmt.Errorf("the attestation policy requires spec.files and spec.fileSha256 when spec.mmproj is set, so every staged file is pinned to an attested digest")
+		return nil, fmt.Errorf("the attestation policy requires spec.files when spec.mmproj is set, so every staged file is matched to an attested one")
 	}
 	if len(model.Spec.FileDestinations) > 0 {
 		return nil, fmt.Errorf("spec.fileDestinations is not supported with model attestations: renaming staged files changes the directory layout Socair scanned")
@@ -229,33 +290,34 @@ func validateMultiFileAttestationSpec(model *inferencev1alpha1.Model) ([]string,
 		entries = append(entries, model.Spec.Mmproj)
 	}
 
-	var unpinned []string
 	for _, entry := range entries {
 		if err := validateAttestedFilePath(entry); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(string(model.Spec.FileSHA256[entry])) == "" {
-			unpinned = append(unpinned, entry)
-		}
-	}
-	if len(unpinned) > 0 {
-		return nil, fmt.Errorf("the attestation policy requires every entry in spec.files (and spec.mmproj) to be pinned in spec.fileSha256; unpinned: %s", strings.Join(unpinned, ", "))
 	}
 	return entries, nil
 }
 
-// validateAttestedFilePath rejects globs, explicit URLs, and non-canonical
-// paths in spec.files / spec.mmproj: every staged file must name a concrete
-// repo-relative path matching Socair's directory manifest.
+// specPinsEveryFile reports whether spec.files and spec.fileSha256 alone say
+// what to stage: concrete paths, each with a digest.
+func specPinsEveryFile(model *inferencev1alpha1.Model, entries []string) bool {
+	for _, entry := range entries {
+		if hasGlob(entry) || strings.TrimSpace(string(model.Spec.FileSHA256[entry])) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// validateAttestedFilePath rejects explicit URLs and non-canonical paths in
+// spec.files / spec.mmproj: every entry is matched against the repo-relative
+// paths of Socair's directory manifest.
 func validateAttestedFilePath(entry string) error {
 	if entry == "" {
 		return fmt.Errorf("spec.files contains an empty entry")
 	}
 	if strings.Contains(entry, "://") {
 		return fmt.Errorf("explicit URL %q in spec.files is not supported with model attestations: use repo-relative paths against spec.source so each entry matches the attested directory", entry)
-	}
-	if strings.ContainsAny(entry, "*?[") {
-		return fmt.Errorf("glob pattern %q in spec.files is not supported with model attestations: list concrete file paths and pin each in spec.fileSha256", entry)
 	}
 	if strings.ContainsAny(entry, "\\\r\n\t ") || strings.HasPrefix(entry, "/") || path.Clean(entry) != entry || entry == "." || entry == ".." || strings.HasPrefix(entry, "../") {
 		return fmt.Errorf("staged file %q must be a clean repo-relative path to match an attested model directory", entry)
@@ -267,8 +329,11 @@ func validateAttestedFilePath(entry string) error {
 // report predicate (socair.report/v1).
 type attestedDirPredicate struct {
 	Artifact struct {
-		Format string            `json:"format"`
-		Files  []attestedDirFile `json:"files"`
+		Format      string            `json:"format"`
+		RepoURL     string            `json:"repo_url"`
+		CommitOrTag string            `json:"commit_or_tag"`
+		CommitSHA   string            `json:"commit_sha"`
+		Files       []attestedDirFile `json:"files"`
 	} `json:"artifact"`
 }
 
@@ -277,6 +342,7 @@ type attestedDirFile struct {
 	Path      string `json:"path"`
 	SHA256    string `json:"sha256"`
 	SizeBytes int64  `json:"size_bytes"`
+	Role      string `json:"role"`
 }
 
 // admitDirectoryAttestation verifies env as a Socair model-directory

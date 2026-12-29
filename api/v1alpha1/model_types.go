@@ -28,7 +28,19 @@ type ModelAttestation struct {
 	// attestation.dsse.json that `socair sign` writes).
 	// +kubebuilder:validation:Required
 	ConfigMapKeyRef corev1.ConfigMapKeySelector `json:"configMapKeyRef"`
+
+	// AllowCodeFiles lets spec.filesFrom: Attestation stage files the
+	// attestation gives the role "code" (Python a loader would import, as
+	// trust_remote_code does). Unset, an attested set that holds one is
+	// refused and the files are named, and so is a file the attestation gives
+	// no role. It has no effect on a Model that lists spec.files itself.
+	// +optional
+	AllowCodeFiles bool `json:"allowCodeFiles,omitempty"`
 }
+
+// FilesFromAttestation is the spec.filesFrom value that stages exactly the
+// files the Model's Socair attestation lists.
+const FilesFromAttestation = "Attestation"
 
 // SHA256Digest is a hex-encoded SHA256 digest (64 characters, either case).
 // +kubebuilder:validation:Pattern=`^[a-fA-F0-9]{64}$`
@@ -62,9 +74,12 @@ type CacheDestPath string
 // +kubebuilder:validation:XValidation:rule="!has(self.fileDestinations) || self.fileDestinations.size() == 0 || self.fileDestinations.all(k, !k.matches('[[:space:]]'))",message="fileDestinations keys must not contain whitespace"
 // +kubebuilder:validation:XValidation:rule="!has(self.prefetchOCI) || !has(self.fileDestinations) || self.fileDestinations.size() == 0",message="prefetchOCI cannot be combined with fileDestinations: the published artifact layout is not stageable yet"
 // +kubebuilder:validation:XValidation:rule="!has(self.downloadMaxInFlightSize) || (has(self.downloadConcurrency) && self.downloadConcurrency > 1)",message="downloadMaxInFlightSize caps what the downloadConcurrency workers hold at once: it requires downloadConcurrency above 1"
-// +kubebuilder:validation:XValidation:rule="!has(self.downloadConcurrency) || (has(self.files) && self.files.size() > 0 && (!has(self.source) || (!self.source.startsWith('pvc://') && !self.source.startsWith('oci://'))))",message="downloadConcurrency sets how many spec.files the downloader stages at once: it requires spec.files, and a pvc:// or oci:// source is not downloaded"
+// +kubebuilder:validation:XValidation:rule="!has(self.downloadConcurrency) || (((has(self.files) && self.files.size() > 0) || has(self.filesFrom)) && (!has(self.source) || (!self.source.startsWith('pvc://') && !self.source.startsWith('oci://'))))",message="downloadConcurrency sets how many spec.files the downloader stages at once: it requires spec.files, and a pvc:// or oci:// source is not downloaded"
 // +kubebuilder:validation:XValidation:rule="!(has(self.prefetch) && self.prefetch && has(self.modelCache) && has(self.modelCache.persistence) && self.modelCache.persistence == 'Ephemeral')",message="prefetch cannot be combined with modelCache.persistence Ephemeral: there is no cache volume to stage into"
 // +kubebuilder:validation:XValidation:rule="!has(self.prefetchOCI) || !has(self.modelCache)",message="prefetchOCI cannot be combined with modelCache; configure service caches on InferenceService"
+// +kubebuilder:validation:XValidation:rule="!has(self.filesFrom) || has(self.attestation)",message="filesFrom: Attestation requires spec.attestation: it names the signed file list to stage"
+// +kubebuilder:validation:XValidation:rule="!has(self.filesFrom) || ((!has(self.files) || self.files.size() == 0) && (!has(self.fileSha256) || self.fileSha256.size() == 0) && (!has(self.fileDestinations) || self.fileDestinations.size() == 0) && (!has(self.sha256) || self.sha256.size() == 0))",message="filesFrom: Attestation takes the files and their digests from the attestation: it cannot be combined with files, fileSha256, fileDestinations or sha256"
+// +kubebuilder:validation:XValidation:rule="!has(self.filesFrom) || !has(self.hardware) || !has(self.hardware.accelerator) || self.hardware.accelerator != 'metal'",message="filesFrom: Attestation requires in-cluster staging: the metal-agent does not stage a file set"
 // +kubebuilder:validation:XValidation:rule="!has(self.modelCache) || !has(self.modelCache.runtimeCache) || !has(self.modelCache.runtimeCache.storage)",message="modelCache.runtimeCache.storage is supported on the InferenceService only; set it on each service"
 type ModelSpec struct {
 	// Source defines where to obtain the model. It may be omitted when every
@@ -322,6 +337,24 @@ type ModelSpec struct {
 	// +kubebuilder:validation:items:MaxLength=512
 	// +optional
 	Files []string `json:"files,omitempty"`
+
+	// FilesFrom takes the file list from somewhere other than spec.files.
+	// "Attestation" stages exactly the files the Socair model-directory
+	// attestation in spec.attestation lists, each verified against its attested
+	// SHA256, from the attested repository at the attested commit.
+	//
+	// The list is used only once the attestation passes the operator's policy,
+	// so the operator needs trusted keys (--model-attestation-trusted-keys)
+	// whatever --model-attestation is, and a rejected attestation fails the
+	// Model in warn and off modes too: there is no other list to fall back to.
+	// spec.source must be the Hugging Face repository the attestation names; a
+	// revision in it must be the attested commit, or the branch or tag that
+	// was scanned. The resolved set is recorded in status.attestedFiles. It
+	// is mutually exclusive with files, fileSha256, fileDestinations and
+	// sha256; spec.mmproj may name one of the attested files.
+	// +kubebuilder:validation:Enum=Attestation
+	// +optional
+	FilesFrom string `json:"filesFrom,omitempty"`
 
 	// Mmproj is an optional multimodal projector file to stage from Source and
 	// pass to runtimes that support projector arguments.
@@ -765,6 +798,38 @@ type PrefetchStatus struct {
 	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
+// AttestedFileSet is what a verified Socair model-directory attestation says
+// to stage.
+type AttestedFileSet struct {
+	// Source is where the files are downloaded from. For spec.filesFrom:
+	// Attestation it is the attested repository pinned to the attested commit,
+	// hf://<org>/<name>@<commit>, so a re-pushed branch cannot change them; for
+	// a Model that lists spec.files it is spec.source.
+	Source string `json:"source"`
+
+	// DocumentID is the attestation's document ID.
+	// +optional
+	DocumentID string `json:"documentID,omitempty"`
+
+	// Files are the files to stage, the primary file first.
+	// +listType=atomic
+	Files []AttestedFile `json:"files"`
+
+	// ObservedGeneration is the Model generation the set was resolved for.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+}
+
+// AttestedFile is one file of an attested model directory.
+type AttestedFile struct {
+	// Path is relative to the repository root.
+	Path string `json:"path"`
+	// SHA256 is the attested digest the download is verified against.
+	SHA256 SHA256Digest `json:"sha256"`
+	// SizeBytes is the attested size.
+	SizeBytes int64 `json:"sizeBytes"`
+}
+
 // ModelStatus defines the observed state of Model.
 type ModelStatus struct {
 	// Phase represents the current lifecycle phase of the model.
@@ -799,6 +864,14 @@ type ModelStatus struct {
 	// spec.mmproj are set.
 	// +optional
 	StagedFiles []string `json:"stagedFiles,omitempty"`
+
+	// AttestedFiles is the file set a verified attestation resolved to: every
+	// attested file for spec.filesFrom: Attestation, or, with
+	// --model-attestation=enforce, what spec.files selects when it has globs or
+	// files without a spec.fileSha256 digest. The downloads are built from it,
+	// and a consumer uses it only while the Model is Ready.
+	// +optional
+	AttestedFiles *AttestedFileSet `json:"attestedFiles,omitempty"`
 
 	// Prefetch reports every cache claim this Model has been, or is being,
 	// prefetched into: one entry per claim, whether the Model asked for it

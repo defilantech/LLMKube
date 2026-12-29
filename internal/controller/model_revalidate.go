@@ -325,14 +325,14 @@ func (r *ModelReconciler) handleRevalidation(
 		// In sync (or freshly baselined): ensure the drift condition is clear
 		// and persist the updated LastRevalidated / baseline fields.
 		r.setSourceDrifted(model, false)
-		if statusErr := r.Status().Update(ctx, model); statusErr != nil {
+		if statusErr := r.writeStatus(ctx, model); statusErr != nil {
 			return false, requeueAfter, statusErr
 		}
 		return false, requeueAfter, nil
 
 	case revalidateDrifted:
 		r.setSourceDrifted(model, true)
-		if statusErr := r.Status().Update(ctx, model); statusErr != nil {
+		if statusErr := r.writeStatus(ctx, model); statusErr != nil {
 			return false, requeueAfter, statusErr
 		}
 		if model.Spec.RefreshPolicy == RefreshPolicyOnChange {

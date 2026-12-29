@@ -34,6 +34,23 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --model-attestation-max-age=2160h
 
+  # spec.filesFrom: Attestation verifies its file list whatever the mode, so
+  # the keys and the policy that goes with them render with the mode off too.
+  - it: renders the trusted keys with the policy off
+    set:
+      modelAttestation.trustedKeysConfigMap: llmkube-system/socair-trusted-keys
+      modelAttestation.maxAge: 2160h
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-attestation-trusted-keys=llmkube-system/socair-trusted-keys
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --model-attestation-max-age=2160h
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --model-attestation=off
+
   # warn or enforce without trusted keys would start an operator that refuses
   # every Model (or reports every one rejected); fail the install instead.
   - it: fails when a policy is set without trusted keys

@@ -1161,6 +1161,8 @@ func (r *ModelReconciler) reconcileRuntimeResolvedSource(ctx context.Context, mo
 		model.Status.StagedFiles = plan.Files
 		if total, ok := hfTotalSize(repoFiles, plan.originNames()); ok {
 			stagedSize = formatBytes(total)
+		} else if total := attestedSize(model); total > 0 {
+			stagedSize = formatBytes(total)
 		}
 	} else {
 		r.setUnmatchedFilePatterns(model, nil)
@@ -1394,7 +1396,7 @@ func (r *ModelReconciler) updateStatus(ctx context.Context, model *inferencev1al
 		model.Status.Conditions = append(model.Status.Conditions, condition)
 	}
 
-	return r.Status().Update(ctx, model)
+	return r.writeStatus(ctx, model)
 }
 
 // checkAcceleratorAvailability reports whether the accelerator the Model

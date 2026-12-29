@@ -285,3 +285,25 @@ func TestModelSourceKeyURLsAndDestinations(t *testing.T) {
 		t.Errorf("ModelSourceKey = %q, want source, URLs and destination pairs %q", got, want)
 	}
 }
+
+// A spec.filesFrom Model lists no files in its spec, so without its resolved
+// set `cache clear --orphaned` would see no key and remove its directory.
+func TestEffectiveKeyAttestedFiles(t *testing.T) {
+	model := &inferencev1alpha1.Model{Spec: inferencev1alpha1.ModelSpec{
+		Source: "org/tiny", FilesFrom: inferencev1alpha1.FilesFromAttestation,
+	}}
+	if got := EffectiveKey(model); got != "" {
+		t.Errorf("EffectiveKey before the set is resolved = %q, want empty", got)
+	}
+	model.Status.AttestedFiles = &inferencev1alpha1.AttestedFileSet{
+		Source: "hf://org/tiny@abc",
+		Files:  []inferencev1alpha1.AttestedFile{{Path: "config.json"}},
+	}
+	want := Compute("hf://org/tiny@abc")
+	if got := EffectiveKey(model); got != want {
+		t.Errorf("EffectiveKey = %q, want the key of the pinned source %q", got, want)
+	}
+	if got := ModelSourceKey(model); got != want {
+		t.Errorf("ModelSourceKey = %q, want %q", got, want)
+	}
+}

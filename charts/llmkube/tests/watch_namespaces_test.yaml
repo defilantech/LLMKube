@@ -276,3 +276,16 @@ tests:
           apiVersion: rbac.authorization.k8s.io/v1
           namespace: keys
           any: true
+
+  # spec.filesFrom: Attestation reads the keys whatever the mode.
+  - it: renders a Role in the trusted-keys namespace with the policy off
+    template: manager-namespaced-rbac.yaml
+    set:
+      controllerManager.watchNamespaces: [team-a]
+      modelAttestation.trustedKeysConfigMap: keys/trusted
+    asserts:
+      - containsDocument:
+          kind: Role
+          apiVersion: rbac.authorization.k8s.io/v1
+          namespace: keys
+          any: true

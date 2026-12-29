@@ -135,10 +135,15 @@ spec:
         - --allowed-host-path-roots={{ join "," . }}
         {{- end }}
         {{- $att := .Values.modelAttestation | default dict }}
-        {{- if and $att.mode (ne (toString $att.mode) "off") }}
+        {{- $attOn := and $att.mode (ne (toString $att.mode) "off") }}
+        {{- if or $attOn $att.trustedKeysConfigMap }}
+        {{- if $attOn }}
         # Socair attestation policy: warn reports on the AttestationVerified
         # condition; enforce fails a Model without an admitted attestation.
         - --model-attestation={{ $att.mode }}
+        {{- end }}
+        # With the policy off, the keys still verify the Models that take their
+        # file list from the attestation (spec.filesFrom: Attestation).
         - --model-attestation-trusted-keys={{ required "modelAttestation.trustedKeysConfigMap (namespace/name) is required when modelAttestation.mode is warn or enforce" $att.trustedKeysConfigMap }}
         {{- if $att.allowConditions }}
         - --model-attestation-allow-conditions
