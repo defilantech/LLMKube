@@ -1172,15 +1172,17 @@ type MCPServerSpec struct {
 
 	// TeamClaim names the access token claim whose value is mapped onto
 	// HeaderKey for team budgets, flow control, rule matching and
-	// policy.auth.allowlists. The token's introspection response must carry
-	// the claim as a non-empty string. Defaults to "team".
+	// policy.auth.allowlists. A present claim in the introspection response
+	// must be a non-empty string; an absent claim leaves no team identity.
+	// Defaults to "team".
 	// +optional
 	TeamClaim string `json:"teamClaim,omitempty"`
 
 	// HeaderKey is the trusted request header the verified TeamClaim value is
 	// written to for team budgets, flow control and rule matching. On /mcp the
 	// verified value also overwrites every header a team-scoped budget or the
-	// flow-control tenant selector reads. Defaults to "x-llmkube-team".
+	// flow-control tenant selector reads; those headers are removed when the
+	// claim is absent. Defaults to "x-llmkube-team".
 	// +optional
 	HeaderKey string `json:"headerKey,omitempty"`
 }

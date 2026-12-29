@@ -1235,14 +1235,6 @@ func TestMCPReproStrictIntrospectionClaims(t *testing.T) {
 			},
 		},
 		{
-			name: "missing team claim",
-			mutate: func(as *mcpFakeAS) map[string]any {
-				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
-				delete(resp, "team")
-				return resp
-			},
-		},
-		{
 			name: "non-string team claim",
 			mutate: func(as *mcpFakeAS) map[string]any {
 				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
@@ -1319,9 +1311,37 @@ func TestMCPReproStrictIntrospectionClaims(t *testing.T) {
 			t.Errorf("backends contacted: local=%d cloud=%d, want 1/0", local.count(), cloud.count())
 		}
 	})
+
+	t.Run("absent team claim accepted with no team policies", func(t *testing.T) {
+		as := newMCPFakeAS(t)
+		as.setIntrospectFunc(func(string) map[string]any {
+			resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+			delete(resp, "team")
+			return resp
+		})
+		local := newMCPFakeUpstream(t, "reply")
+		cloud := newMCPFakeUpstream(t, "reply")
+		cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+			mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+			mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+		})
+		h, _ := mcpTestProxy(t, cfg)
+		headers := mcpBearer("token")
+		headers["X-LLMKube-Team"] = "spoofed"
+		res, rpcErr, _ := mcpCallTool(t, h, headers, "local", map[string]any{"prompt": "hi"})
+		if rpcErr != nil || res.IsError {
+			t.Fatalf("tool call failed: err=%+v res=%+v", rpcErr, res)
+		}
+		if local.count() != 1 || cloud.count() != 0 {
+			t.Fatalf("backends contacted: local=%d cloud=%d, want 1/0", local.count(), cloud.count())
+		}
+		if got := local.captured()[0].Header.Get("X-LLMKube-Team"); got != "" {
+			t.Errorf("backend X-LLMKube-Team = %q, want empty header", got)
+		}
+	})
 }
 
-func mcpAllowlistFixture(t *testing.T, rule map[string]any, defaultRoute string) (*mcpFakeUpstream, *mcpFakeUpstream, http.Handler, *bytes.Buffer) {
+func mcpAllowlistFixture(t *testing.T, rule map[string]any, defaultRoute string) (*mcpFakeUpstream, *mcpFakeUpstream, http.Handler, *bytes.Buffer, *Proxy) {
 	t.Helper()
 	t.Setenv("OAUTH_CLIENT_ID", "router-client")
 	t.Setenv("OAUTH_CLIENT_SECRET", "router-secret")
@@ -1350,15 +1370,27 @@ func mcpAllowlistFixture(t *testing.T, rule map[string]any, defaultRoute string)
 			map[string]any{"team": "platform", "models": []string{"qwen-local"}},
 		},
 	}
-	h, logs := mcpTestProxy(t, cfg)
-	return local, cloud, h, logs
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	var parsed Config
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	var logs bytes.Buffer
+	p := NewProxy(&parsed, slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(p.Close)
+	mux := http.NewServeMux()
+	p.Mount(mux)
+	return local, cloud, mux, &logs, p
 }
 
 // TestMCPReproAllowlistBlocksReroutedBackend is the #2730 reproduction: a
 // tool call whose model is allowed cannot contact a denied backend via a rule
 // that routes that model elsewhere.
 func TestMCPReproAllowlistBlocksReroutedBackend(t *testing.T) {
-	local, cloud, h, logs := mcpAllowlistFixture(t, map[string]any{
+	local, cloud, h, logs, _ := mcpAllowlistFixture(t, map[string]any{
 		"name":  "misroute",
 		"match": map[string]any{"models": []string{"qwen-local"}},
 		"route": map[string]any{"backends": []string{"cloud"}},
@@ -1378,7 +1410,7 @@ func TestMCPReproAllowlistBlocksReroutedBackend(t *testing.T) {
 // TestMCPReproAllowlistBlocksShadowMirror is the #2730 reproduction: a
 // shadow rule must not mirror an MCP tool call to a denied backend.
 func TestMCPReproAllowlistBlocksShadowMirror(t *testing.T) {
-	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+	local, cloud, h, _, p := mcpAllowlistFixture(t, map[string]any{
 		"name":  "shadow-local",
 		"match": map[string]any{"models": []string{"qwen-local"}},
 		"route": map[string]any{"backends": []string{"local", "cloud"}, "strategy": "shadow"},
@@ -1387,6 +1419,7 @@ func TestMCPReproAllowlistBlocksShadowMirror(t *testing.T) {
 	if rpcErr != nil || res.IsError {
 		t.Fatalf("shadow tool call failed: err=%+v res=%+v", rpcErr, res)
 	}
+	p.Close()
 	if local.count() != 1 {
 		t.Errorf("local calls = %d, want 1", local.count())
 	}
@@ -1399,7 +1432,7 @@ func TestMCPReproAllowlistBlocksShadowMirror(t *testing.T) {
 // reproduction: a weighted rule cannot select a denied backend for an MCP
 // tool call.
 func TestMCPReproAllowlistBlocksWeightedDeniedBackend(t *testing.T) {
-	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+	local, cloud, h, _, _ := mcpAllowlistFixture(t, map[string]any{
 		"name":  "weighted-local",
 		"match": map[string]any{"models": []string{"qwen-local"}},
 		"route": map[string]any{"backends": []string{"cloud", "local"}, "strategy": "weighted"},
@@ -1422,7 +1455,7 @@ func TestMCPReproAllowlistBlocksWeightedDeniedBackend(t *testing.T) {
 // reproduction: fallback must not contact a denied backend after the allowed
 // backend fails.
 func TestMCPReproAllowlistBlocksFallbackDeniedBackend(t *testing.T) {
-	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+	local, cloud, h, _, _ := mcpAllowlistFixture(t, map[string]any{
 		"name":  "fallback-local",
 		"match": map[string]any{"models": []string{"qwen-local"}},
 		"route": map[string]any{"backends": []string{"local", "cloud"}, "strategy": "primary-fallback"},

@@ -208,7 +208,7 @@ func parseIntrospectionResponse(data []byte, teamClaim string) (*introspectionRe
 	}
 	rawTeam, ok := claims[teamClaim]
 	if !ok {
-		return nil, fmt.Errorf("%w: introspection response has no %q claim", auth.ErrInvalidToken, teamClaim)
+		return out, nil
 	}
 	if err := json.Unmarshal(rawTeam, &out.Team); err != nil || out.Team == "" {
 		return nil, fmt.Errorf("%w: introspection claim %q must be a non-empty string", auth.ErrInvalidToken, teamClaim)

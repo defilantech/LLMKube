@@ -39,6 +39,10 @@ const mcpCapabilityVision = "vision"
 // tool call was disallowed by the team allowlist.
 var errMCPBackendDenied = errors.New("mcp allowlist denied backend")
 
+// errMCPResponseTooLarge is returned by mcpCaptureResponse once its buffer
+// reaches the limit, so the completion handler stops reading the upstream.
+var errMCPResponseTooLarge = errors.New("mcp response exceeds capture limit")
+
 // mcpRequestInfoKey carries the original HTTP request metadata into tool
 // handlers for audit attribution.
 type mcpRequestInfoKey struct{}
@@ -86,6 +90,24 @@ func mcpBackendAllowed(ctx context.Context, b *Backend) bool {
 		return true
 	}
 	return allowlistAllows(a.allowlists, a.team, publishedID(b))
+}
+
+// filterMCPShadowDecision removes denied backends from a shadow decision so a
+// mirror copy cannot contact a backend outside the verified team's allowlist.
+func (p *Proxy) filterMCPShadowDecision(ctx context.Context, dec *MatchResult) *MatchResult {
+	if _, ok := ctx.Value(mcpAllowanceKey{}).(*mcpAllowance); !ok {
+		return dec
+	}
+	filtered := *dec
+	filtered.Backends = nil
+	for _, name := range dec.Backends {
+		b := p.matcher.BackendByName(name)
+		if b == nil || !mcpBackendAllowed(ctx, b) {
+			continue
+		}
+		filtered.Backends = append(filtered.Backends, name)
+	}
+	return &filtered
 }
 
 // mcpToolArgs is the typed input of a backend tool.
@@ -382,7 +404,6 @@ func (p *Proxy) auditMCPDenied(info *mcpRequestInfo, b *Backend, headers http.He
 		TaskComplexity: strings.ToLower(headers.Get("x-llmkube-task-complexity")),
 		Headers:        headerFeatureMap(headers),
 	}
-	f.mcpMetricClassification = p.cfg.classificationMetricLabel(f.Classification)
 	req := &http.Request{RemoteAddr: "", Header: headers}
 	if req.Header == nil {
 		req.Header = make(http.Header)
@@ -394,7 +415,8 @@ func (p *Proxy) auditMCPDenied(info *mcpRequestInfo, b *Backend, headers http.He
 	var dec MatchResult
 	elapsed := time.Duration(0)
 	p.audit(f, dec, b, http.StatusForbidden, outcome, elapsed, budgetAudit{})
-	p.observeRequest(&f, &dec, b, outcome, elapsed)
+	ctx := withMCPAllowance(context.Background(), p.cfg.MCP.Allowlists, "")
+	p.observeRequest(ctx, &f, &dec, b, outcome, elapsed)
 }
 
 func headerFeatureMap(h http.Header) map[string]string {
@@ -467,19 +489,22 @@ func (w *mcpCaptureResponse) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if w.limit <= 0 {
 		_, _ = w.body.Write(p)
 		return len(p), nil
 	}
 	if w.body.Len() >= w.limit {
 		w.truncated = true
-		return len(p), nil
+		return 0, errMCPResponseTooLarge
 	}
 	remaining := w.limit - w.body.Len()
 	if len(p) > remaining {
 		_, _ = w.body.Write(p[:remaining])
 		w.truncated = true
-		return len(p), nil
+		return remaining, errMCPResponseTooLarge
 	}
 	_, _ = w.body.Write(p)
 	return len(p), nil

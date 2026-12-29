@@ -51,11 +51,6 @@ type RequestFeatures struct {
 	// configured caller header's sanitized value. Rules never match on them.
 	ClientAddr string
 	Caller     string
-
-	// mcpMetricClassification bounds the classification label of
-	// llmkube_router_requests_total for MCP tool calls; audit keeps
-	// Classification raw.
-	mcpMetricClassification string
 }
 
 // MatchResult records the outcome of evaluating the rule set for one

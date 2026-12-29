@@ -300,8 +300,9 @@ On `dataPlane: Proxy`, the opt-in `spec.mcpServer` endpoint authenticates its
 `/mcp` requests with OAuth 2.1 bearer tokens validated by introspection, then
 overwrites the trusted team header (`headerKey`, default `x-llmkube-team`) and
 every team identity header read by a team-scoped budget or flow-control tenant
-selector with the verified claim (`teamClaim`, default `team`). That applies to `/mcp` tool
-calls only: `/v1` requests through the same proxy stay unauthenticated and
+selector with the verified claim (`teamClaim`, default `team`), removing them
+when the claim is absent. That applies to `/mcp` tool calls only: `/v1`
+requests through the same proxy stay unauthenticated and
 still trust any client-supplied team header, so the gateway and NetworkPolicy
 advice above remains necessary for `/v1` team budgets. `policy.auth.allowlists`
 is enforced on `/mcp` only; `/v1` requests ignore it. See [the MCP server

@@ -832,9 +832,10 @@ The proxy discovers authorization server metadata from the issuer, requires an
 introspection with `client_secret_basic`. A token is accepted only when the
 introspection response says `active: true`, its `iss` matches the configured
 issuer when present (a present `iss` must be a non-empty string), its `aud`
-authorizes `resourceURL`, it has an `exp` in the future, and it carries the
-configured `teamClaim` as a non-empty string. Malformed claims are rejected.
-Invalid tokens get `401` with `WWW-Authenticate: Bearer
+authorizes `resourceURL`, and it has an `exp` in the future. A present
+`teamClaim` must be a non-empty string; an absent claim leaves no team identity
+and removes the team headers from the synthetic request. Malformed claims are
+rejected. Invalid tokens get `401` with `WWW-Authenticate: Bearer
 error="invalid_token"`; an unavailable authorization server, introspection
 endpoint, or unset client registration fails closed with `500` and contacts no
 backend.
@@ -860,8 +861,9 @@ synthetic request strips hop-by-hop headers, `Authorization`, `Content-Type`,
 `Mcp-Name`. It writes the value of the token claim named by `teamClaim`
 (default `team`) to the trusted header named by `headerKey` (default
 `x-llmkube-team`) and to every header a team-scoped budget or the flow-control
-tenant selector reads, removing any client-supplied value. That header is what
-team budgets, flow control, and rule matching read on `/mcp`. The synthetic request keeps the
+tenant selector reads, removing any client-supplied value; when the claim is
+absent, those headers are removed. That header is what team budgets, flow
+control, and rule matching read on `/mcp`. The synthetic request keeps the
 original client address and caller header for audit attribution.
 
 `policy.auth.allowlists` is enforced on `/mcp` only: no entries allows every
@@ -874,7 +876,9 @@ and a call denied by the allowlist returns a JSON-RPC error with audit outcome
 `authorization_denied`. Direct `/v1` requests keep ignoring `spec.policy.auth`.
 Upstream non-2xx responses or empty assistant content return a tool result with
 `isError: true`; response buffering is capped at 32 MiB, and a larger
-response returns `isError: true` without growing proxy memory past the cap.
+response stops reading the upstream response, records audit outcome
+`upstream_error`, leaves any applicable budget uncharged, and returns
+`isError: true` without growing proxy memory past the cap.
 
 ## Shape compatibility
 
