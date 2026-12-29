@@ -118,9 +118,29 @@ and benchmark their endpoints.
 Only add production entries after an end-to-end run on the intended hardware.
 Include `validated: {hardware: "actual hardware", llmkube: "actual version"}` and
 the existing descriptive fields (size, tags, use cases, VRAM estimate, homepage).
-The current catalog retains its 17 GGUF entries; vLLM/SGLang seed entries still
-need hardware validation. Unit and API-server tests do not establish that a
-checkpoint loads or its parsers work on real requests.
+Unit and API-server tests do not establish that a checkpoint loads or its
+parsers work on real requests. `TestValidatedEntriesKeepTheSettingsThatWereRun`
+pins each entry to the settings that were run, so changing one means running it
+again.
+
+### Validated entries
+
+`qwen-3-4b-awq` (vLLM) and `qwen-3-4b-awq-sglang` (SGLang) serve the same
+[Qwen3-4B-AWQ](https://huggingface.co/Qwen/Qwen3-4B-AWQ) weights, about 2.67 GB.
+With 36 layers, 8 KV heads and a head dimension of 128, the f16 KV cache uses
+147,456 bytes per token: 1.12 GiB at the default 8,192 tokens. Both ran on one
+RTX 3050 Laptop GPU (6 GB):
+
+| Entry | Default image | KV cache | Peak GPU memory |
+|---|---|---|---|
+| `qwen-3-4b-awq` | `vllm/vllm-openai:v0.32.0` | 12,880 tokens | 4,977 MiB |
+| `qwen-3-4b-awq-sglang` | `lmsysorg/sglang:v0.5.22-cu130` | 11,564 tokens | 5,303 MiB |
+
+Both servers size the cache as a fraction of GPU memory, so a larger card uses
+more than this. The SGLang entry's `extra_args` are sized for 6 GB: the automatic
+memory fraction leaves no KV cache there, and prefill CUDA graphs run out of
+memory. SGLang also compiles its AWQ kernels each time a pod starts, which took
+about 4 minutes on this GPU; `llmkube deploy` waits up to 10 minutes by default.
 
 ### Validating an entry
 

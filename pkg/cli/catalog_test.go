@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestLoadCatalog(t *testing.T) {
 	}
 
 	// Verify we have the expected number of models
-	expectedModelCount := 17
+	expectedModelCount := 19
 	if len(catalog.Models) != expectedModelCount {
 		t.Errorf("Expected %d models, got %d", expectedModelCount, len(catalog.Models))
 	}
@@ -814,6 +815,64 @@ func TestNewCatalogInfoCommand(t *testing.T) {
 
 	if cmd.Use != "info MODEL_ID" {
 		t.Errorf("Use = %q, want %q", cmd.Use, "info MODEL_ID")
+	}
+}
+
+// A validated block vouches for the exact settings that were run. This pins
+// what reaches the server for each vLLM/SGLang entry, so changing one of them
+// means running the entry again and updating both places.
+func TestValidatedEntriesKeepTheSettingsThatWereRun(t *testing.T) {
+	ran := map[string]Model{
+		"qwen-3-4b-awq": {
+			Runtime: "vllm", Source: "Qwen/Qwen3-4B-AWQ", Quantization: "AWQ", ContextSize: 8192,
+			Files:           []string{"*.safetensors", "*.json", "merges.txt"},
+			GPU:             &CatalogGPU{Count: 1},
+			ServedModelName: "qwen3-4b",
+			Parsers:         &CatalogParsers{ToolCall: "hermes", Reasoning: "qwen3"},
+			ExtraArgs:       []string{"--max-num-seqs", "16"},
+			Resources:       ResourceSpec{CPU: "2", Memory: "6Gi", GPUMemory: "6Gi"},
+			Validated: &CatalogValidation{
+				Hardware: "1x NVIDIA GeForce RTX 3050 Laptop GPU (6 GB)", LLMKube: "0.11.5",
+			},
+		},
+		"qwen-3-4b-awq-sglang": {
+			Runtime: "sglang", Source: "Qwen/Qwen3-4B-AWQ", Quantization: "AWQ", ContextSize: 8192,
+			Files:           []string{"*.safetensors", "*.json", "merges.txt"},
+			GPU:             &CatalogGPU{Count: 1},
+			ServedModelName: "qwen3-4b",
+			Parsers:         &CatalogParsers{ToolCall: "qwen25", Reasoning: "qwen3"},
+			ExtraArgs: []string{
+				"--max-running-requests", "16", "--mem-fraction-static", "0.75",
+				"--cuda-graph-backend-prefill", "disabled", "--chunked-prefill-size", "1024",
+			},
+			Resources: ResourceSpec{CPU: "2", Memory: "6Gi", GPUMemory: "6Gi"},
+			Validated: &CatalogValidation{
+				Hardware: "1x NVIDIA GeForce RTX 3050 Laptop GPU (6 GB)", LLMKube: "0.11.5",
+			},
+		},
+	}
+	catalog, err := LoadCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, model := range catalog.Models {
+		if model.Runtime == "llamacpp" {
+			continue
+		}
+		want, ok := ran[id]
+		if !ok {
+			t.Errorf("%s has no recorded run; add the settings it was validated with", id)
+			continue
+		}
+		got := Model{
+			Runtime: model.Runtime, Source: model.Source, Quantization: model.Quantization,
+			ContextSize: model.ContextSize, Files: model.Files, GPU: model.GPU,
+			ServedModelName: model.ServedModelName, Parsers: model.Parsers, ExtraArgs: model.ExtraArgs,
+			Resources: model.Resources, Validated: model.Validated,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %+v, validated with %+v", id, got, want)
+		}
 	}
 }
 
