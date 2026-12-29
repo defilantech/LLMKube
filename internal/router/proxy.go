@@ -254,6 +254,9 @@ func (p *Proxy) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", p.handleHealth)
 	mux.HandleFunc("GET /healthz", p.handleHealth)
 	mux.HandleFunc("GET /readyz", p.handleReady)
+	if p.cfg.MCP != nil {
+		p.mountMCP(mux)
+	}
 }
 
 // handleHealth always returns 200. The Kubernetes liveness probe uses

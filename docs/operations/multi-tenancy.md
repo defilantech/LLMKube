@@ -296,6 +296,16 @@ and copies a verified claim into a header (`policy.auth.jwt.headerKey`,
 default `x-llmkube-team`) that team budgets can key on. The router-proxy does
 not read `spec.policy.auth`.
 
+On `dataPlane: Proxy`, the opt-in `spec.mcpServer` endpoint authenticates its
+`/mcp` requests with OAuth 2.1 bearer tokens validated by introspection, then
+overwrites the trusted team header (`headerKey`, default `x-llmkube-team`) with
+the verified claim (`teamClaim`, default `team`). That applies to `/mcp` tool
+calls only: `/v1` requests through the same proxy stay unauthenticated and
+still trust any client-supplied team header, so the gateway and NetworkPolicy
+advice above remains necessary for `/v1` team budgets. `policy.auth.allowlists`
+is enforced on `/mcp` only; `/v1` requests ignore it. See [the MCP server
+endpoint](../site/concepts/model-router.md#mcp-server-endpoint).
+
 ## Cost-budget integration
 
 The `costBudgetRef` field on `GPUQuotaSpec` references a `CostBudget` resource
