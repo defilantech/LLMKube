@@ -171,6 +171,16 @@ func (r *ModelRouterReconciler) compileRouterConfig(
 		out.Rules = append(out.Rules, translateRule(&mr.Spec.Rules[i]))
 	}
 	out.Policy = translatePolicy(mr.Spec.Policy)
+	out.MCP = translateMCPServer(mr)
+	if out.MCP != nil {
+		ref := mr.Spec.MCPServer.CredentialsSecretRef
+		if ref == nil || ref.Name == "" {
+			return nil, fmt.Errorf("mcpServer.credentialsSecretRef: required when mcpServer.enabled is true")
+		}
+		if err := r.assertMCPSecret(ctx, mr.Namespace, ref.Name); err != nil {
+			return nil, fmt.Errorf("mcpServer.credentialsSecretRef: %w", err)
+		}
+	}
 
 	if err := out.Validate(); err != nil {
 		if mr.Spec.BackendSelector != nil && errors.Is(err, router.ErrUnknownBackend) {
@@ -610,6 +620,43 @@ func (r *ModelRouterReconciler) assertCredentialsSecretExists(
 		return fmt.Errorf("credentials Secret %q missing key %q", name, expectedKey)
 	}
 	return nil
+}
+
+// assertMCPSecret verifies the referenced Secret is present and carries both
+// keys the proxy reads as environment variables.
+func (r *ModelRouterReconciler) assertMCPSecret(ctx context.Context, namespace, name string) error {
+	for _, key := range []string{router.MCPClientIDEnv, router.MCPClientSecretEnv} {
+		if err := r.assertCredentialsSecretExists(ctx, namespace, name, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// translateMCPServer maps spec.mcpServer into the proxy wire shape. Nil
+// unless MCP is enabled, so a disabled router compiles byte-identically to
+// base. Policy allowlists are copied only for MCP enforcement; /v1 requests
+// keep ignoring policy.auth on the Proxy data plane.
+func translateMCPServer(mr *inferencev1alpha1.ModelRouter) *router.MCPServer {
+	m := mr.Spec.MCPServer
+	if m == nil || !m.Enabled {
+		return nil
+	}
+	out := &router.MCPServer{
+		Issuer:      m.Issuer,
+		ResourceURL: m.ResourceURL,
+		TeamClaim:   m.TeamClaim,
+		HeaderKey:   m.HeaderKey,
+	}
+	if mr.Spec.Policy != nil && mr.Spec.Policy.Auth != nil {
+		for _, entry := range mr.Spec.Policy.Auth.Allowlists {
+			out.Allowlists = append(out.Allowlists, router.TeamModelAllowlist{
+				Team:   entry.Team,
+				Models: append([]string(nil), entry.Models...),
+			})
+		}
+	}
+	return out
 }
 
 // wellKnownCredEnv maps a provider name to the conventional environment

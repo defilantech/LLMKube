@@ -212,8 +212,8 @@ type ModelRouterSpec struct {
 	Proxy *RouterProxySpec `json:"proxy,omitempty"`
 
 	// MCPServer optionally exposes this router as a Model Context Protocol
-	// endpoint. Inactive until the Phase 3 MCP feature lands; the field is
-	// reserved in the schema for forward compatibility.
+	// endpoint at /mcp. Opt-in; inactive unless enabled. Proxy data plane
+	// only.
 	// +optional
 	MCPServer *MCPServerSpec `json:"mcpServer,omitempty"`
 }
@@ -1141,14 +1141,46 @@ type RouterProxySpec struct {
 }
 
 // MCPServerSpec configures a Model Context Protocol endpoint on the
-// router-proxy. Reserved for the Phase 3 MCP feature; setting it before
-// that feature ships has no runtime effect.
+// router-proxy. Setting it with Enabled false has no runtime effect.
 type MCPServerSpec struct {
-	// Enabled toggles MCP exposure. Default false. When true (after Phase
-	// 3 lands), the router-proxy serves an MCP endpoint at /mcp using
-	// Streamable HTTP transport and OAuth 2.1.
+	// Enabled toggles MCP exposure. Default false. When true, the router-proxy
+	// serves an MCP endpoint at /mcp using stateless Streamable HTTP transport
+	// and requires an OAuth 2.1 access token validated at Issuer.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
+
+	// Issuer is the authorization server's issuer identifier URL. The proxy
+	// discovers authorization server metadata from
+	// <issuer>/.well-known/oauth-authorization-server and publishes Issuer in
+	// the Protected Resource Metadata. Required when Enabled.
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
+	// ResourceURL is the canonical URI MCP clients use to reach this server
+	// (for example https://router.example.com/mcp). It is published as the
+	// Protected Resource Metadata resource and must match the access token's
+	// audience. Required when Enabled.
+	// +optional
+	ResourceURL string `json:"resourceURL,omitempty"`
+
+	// CredentialsSecretRef points to a Kubernetes Secret holding this proxy's
+	// OAuth client registration: the keys OAUTH_CLIENT_ID and
+	// OAUTH_CLIENT_SECRET, injected as environment variables like external
+	// provider credentials. Required when Enabled.
+	// +optional
+	CredentialsSecretRef *corev1.LocalObjectReference `json:"credentialsSecretRef,omitempty"`
+
+	// TeamClaim names the access token claim whose value is mapped onto
+	// HeaderKey for team budgets, flow control, rule matching and
+	// policy.auth.allowlists. Defaults to "team".
+	// +optional
+	TeamClaim string `json:"teamClaim,omitempty"`
+
+	// HeaderKey is the trusted request header the verified TeamClaim value is
+	// written to for team budgets, flow control and rule matching. Defaults to
+	// "x-llmkube-team".
+	// +optional
+	HeaderKey string `json:"headerKey,omitempty"`
 }
 
 // AgentGatewayRouting selects what a dataPlane: AgentGateway ModelRouter

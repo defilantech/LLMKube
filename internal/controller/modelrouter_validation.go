@@ -100,7 +100,92 @@ func validateModelRouter(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidat
 	errs = append(errs, validateProxyServiceName(mr)...)
 	errs = append(errs, validateClassificationGuardrails(mr)...)
 	errs = append(errs, validateFlowControl(mr, nameSet, hasSelector)...)
+	errs = append(errs, validateMCPServer(mr)...)
 
+	return errs
+}
+
+// mcpServerEnabled reports whether spec.mcpServer opts into the endpoint.
+func mcpServerEnabled(mr *inferencev1alpha1.ModelRouter) bool {
+	return mr.Spec.MCPServer != nil && mr.Spec.MCPServer.Enabled
+}
+
+// mcpServerUnsupportedMessage returns the refusal message for an enabled
+// spec.mcpServer on a non-Proxy data plane.
+func mcpServerUnsupportedMessage(dataPlane string) string {
+	return fmt.Sprintf("spec.mcpServer is a Proxy-mode field with no enforcement in dataPlane: %s; "+
+		"the router-proxy is not provisioned in %s mode. Use dataPlane: Proxy, or disable spec.mcpServer", dataPlane, dataPlane)
+}
+
+// validateMCPServer performs the Proxy-mode checks on spec.mcpServer. Non-Proxy
+// data planes refuse the field in their own honest-boundary checks, so they are
+// skipped here. Disabled or nil MCP server keeps base behavior without checks.
+func validateMCPServer(mr *inferencev1alpha1.ModelRouter) []ModelRouterValidationError {
+	switch mr.Spec.DataPlane {
+	case "", inferencev1alpha1.ModelRouterDataPlaneProxy:
+	default:
+		return nil
+	}
+	m := mr.Spec.MCPServer
+	if m == nil || !m.Enabled {
+		return nil
+	}
+	var errs []ModelRouterValidationError
+	if err := router.ValidateMCPIssuer(m.Issuer); err != nil {
+		errs = append(errs, ModelRouterValidationError{Field: "spec.mcpServer.issuer", Message: err.Error()})
+	}
+	if err := router.ValidateMCPResourceURL(m.ResourceURL); err != nil {
+		errs = append(errs, ModelRouterValidationError{Field: "spec.mcpServer.resourceURL", Message: err.Error()})
+	}
+	if err := router.ValidateMCPHeaderKey(m.HeaderKey); err != nil {
+		errs = append(errs, ModelRouterValidationError{Field: "spec.mcpServer.headerKey", Message: err.Error()})
+	}
+	if m.TeamClaim != "" && strings.TrimSpace(m.TeamClaim) != m.TeamClaim {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.mcpServer.teamClaim",
+			Message: fmt.Sprintf("%q must not have surrounding whitespace", m.TeamClaim),
+		})
+	}
+	if m.CredentialsSecretRef == nil || m.CredentialsSecretRef.Name == "" {
+		errs = append(errs, ModelRouterValidationError{
+			Field:   "spec.mcpServer.credentialsSecretRef",
+			Message: "is required when spec.mcpServer.enabled is true; name a Secret with keys " + router.MCPClientIDEnv + " and " + router.MCPClientSecretEnv,
+		})
+	}
+	if mr.Spec.Policy != nil && mr.Spec.Policy.Auth != nil && len(mr.Spec.Policy.Auth.Allowlists) > 0 {
+		errs = append(errs, validateMCPAllowlists(mr.Spec.Policy.Auth.Allowlists)...)
+	}
+	return errs
+}
+
+// validateMCPAllowlists applies the Gateway allowlist well-formedness rules to
+// policy.auth.allowlists when enforced on /mcp.
+func validateMCPAllowlists(allowlists []inferencev1alpha1.TeamModelAllowlist) []ModelRouterValidationError {
+	seen := make(map[string]struct{}, len(allowlists))
+	var errs []ModelRouterValidationError
+	for i, entry := range allowlists {
+		path := fmt.Sprintf("spec.policy.auth.allowlists[%d]", i)
+		if strings.TrimSpace(entry.Team) == "" {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".team",
+				Message: "every allowlist entry must name the verified team it grants access to",
+			})
+			continue
+		}
+		if entry.Team != strings.TrimSpace(entry.Team) {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".team",
+				Message: fmt.Sprintf("team %q has leading or trailing whitespace and would never match the exact claim", entry.Team),
+			})
+		}
+		if _, dup := seen[entry.Team]; dup {
+			errs = append(errs, ModelRouterValidationError{
+				Field:   path + ".team",
+				Message: fmt.Sprintf("duplicate team %q; list all its models in a single entry", entry.Team),
+			})
+		}
+		seen[entry.Team] = struct{}{}
+	}
 	return errs
 }
 
