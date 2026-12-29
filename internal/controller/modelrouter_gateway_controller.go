@@ -104,6 +104,8 @@ const (
 	modelRouterGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInGatewayMode"
 	// Guardrails classification callout is Proxy-mode only.
 	modelRouterGatewayReasonUnsupportedGuardrails = "UnsupportedClassificationGuardrailsInGatewayMode"
+	// MCP server endpoint is Proxy-mode only.
+	modelRouterGatewayReasonUnsupportedMCP = "UnsupportedMCPServerInGatewayMode"
 )
 
 // defaultSensitiveClassifications mirrors the CRD default for
@@ -252,6 +254,14 @@ func (r *ModelRouterGatewayReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if classificationGuardrailsSet(mr) {
 		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedGuardrails,
 			guardrailsUnsupportedMessage("Gateway"))
+	}
+
+	// Fail-loud on the Proxy-mode MCP server endpoint: Gateway mode does not
+	// run the router-proxy, so an enabled MCP server would be silently
+	// ignored.
+	if mcpServerEnabled(mr) {
+		return ctrl.Result{}, r.setGatewayNotReady(ctx, mr, modelRouterGatewayReasonUnsupportedMCP,
+			mcpServerUnsupportedMessage("Gateway"))
 	}
 
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and

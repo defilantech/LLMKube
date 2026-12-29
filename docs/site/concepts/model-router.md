@@ -714,7 +714,7 @@ A per-backend `url` always wins over the cluster default.
 - `rule`: requests that match the rule named in `ruleName`.
 - `team`: requests that carry a team header (`headerKey`, default `x-llmkube-team`). Each header value is charged separately.
 
-Team budgets bind only callers that cannot choose the header. The router-proxy does not authenticate callers, so a caller that omits the header is held to no team budget, and one that sends a different value is charged to that value instead. Rule matching also reads the model name and headers the client sends. Only a `router` budget applies to every request. To enforce team budgets, put an authenticating gateway in front of the router-proxy that sets the team header from the caller's identity and overwrites any value the client sent (the [APISIX guide](/docs/guides/apisix#client-authentication) covers per-client keys), and use NetworkPolicy so callers reach the router-proxy only through that gateway and cannot call the backend Services directly. On `dataPlane: Gateway`, `spec.policy.auth.jwt` copies a verified JWT claim into the header instead; the router-proxy does not read `spec.policy.auth`. The [multi-tenancy notes](https://github.com/defilantech/LLMKube/blob/main/docs/operations/multi-tenancy.md#modelrouter-budgets-and-caller-identity) cover this in more detail.
+Team budgets bind only callers that cannot choose the header. The router-proxy does not authenticate callers on `/v1`, so a caller that omits the header is held to no team budget, and one that sends a different value is charged to that value instead. Rule matching also reads the model name and headers the client sends. Only a `router` budget applies to every request. To enforce team budgets, put an authenticating gateway in front of the router-proxy that sets the team header from the caller's identity and overwrites any value the client sent (the [APISIX guide](/docs/guides/apisix#client-authentication) covers per-client keys), and use NetworkPolicy so callers reach the router-proxy only through that gateway and cannot call the backend Services directly. On `dataPlane: Gateway`, `spec.policy.auth.jwt` copies a verified JWT claim into the header instead; the router-proxy does not read `spec.policy.auth`. The opt-in [MCP server endpoint](#mcp-server-endpoint) does authenticate its `/mcp` requests and overwrites the team header from the verified claim there; `/v1` requests stay unauthenticated. The [multi-tenancy notes](https://github.com/defilantech/LLMKube/blob/main/docs/operations/multi-tenancy.md#modelrouter-budgets-and-caller-identity) cover this in more detail.
 
 ### How the proxy bounds team counters
 
@@ -812,6 +812,74 @@ reason). The tenant label is normalized like team budget values. At most
 never released, so further new values share `__overflow__` for the life of
 the process.
 
+## MCP server endpoint
+
+`spec.mcpServer` is an opt-in, stateless Model Context Protocol endpoint on the
+router-proxy (`dataPlane: Proxy`; Gateway and AgentGateway refuse it loudly).
+When `enabled` is false or the block is absent, the proxy compiles the same
+config and serves the same routes as before.
+
+Enabling it requires:
+
+- `issuer`: the authorization server issuer identifier URL;
+- `resourceURL`: the canonical URI clients use to reach this server, such as
+  `https://router.example.com/mcp`; its path must be `/mcp`;
+- `credentialsSecretRef`: a Secret with `OAUTH_CLIENT_ID` and
+  `OAUTH_CLIENT_SECRET`, injected into the proxy pod as environment variables.
+
+The proxy discovers authorization server metadata from the issuer, requires an
+`introspection_endpoint`, and validates each bearer token by RFC 7662
+introspection with `client_secret_basic`. A token is accepted only when the
+introspection response says `active: true`, its `iss` matches the configured
+issuer when present (a present `iss` must be a non-empty string), its `aud`
+authorizes `resourceURL`, and it has an `exp` in the future. A present
+`teamClaim` must be a non-empty string; an absent claim leaves no team identity
+and removes the team headers from the synthetic request. Malformed claims are
+rejected. Invalid tokens get `401` with `WWW-Authenticate: Bearer
+error="invalid_token"`; an unavailable authorization server, introspection
+endpoint, or unset client registration fails closed with `500` and contacts no
+backend.
+
+The proxy serves protected resource metadata (RFC 9728) at
+`/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/mcp`, and the endpoint at `/mcp` as
+stateless Streamable HTTP: POST only (`GET` and `DELETE` return `405` once
+authenticated), JSON responses, and no `Mcp-Session-Id`. Unsafe cross-origin
+browser requests are rejected with `403`.
+
+`tools/list` advertises one tool per non-hidden backend, named after the
+backend. Every tool takes a required `prompt` string and an optional `system`
+string; a backend that lists the `vision` capability also accepts an optional
+`images` array of URLs or data URIs. Unknown or malformed arguments return a
+JSON-RPC error.
+
+`tools/call` dispatches through the router's `/v1/chat/completions` path with
+the backend's published model id, so rules, classification, the fail-closed
+gate, budgets, flow control, and the audit log apply as they do to `/v1`. The
+synthetic request strips hop-by-hop headers, `Authorization`, `Content-Type`,
+`Content-Length`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`, and
+`Mcp-Name`. It writes the value of the token claim named by `teamClaim`
+(default `team`) to the trusted header named by `headerKey` (default
+`x-llmkube-team`) and to every header a team-scoped budget or the flow-control
+tenant selector reads, removing any client-supplied value; when the claim is
+absent, those headers are removed. That header is what team budgets, flow
+control, and rule matching read on `/mcp`. The synthetic request keeps the
+original client address and caller header for audit attribution.
+
+`policy.auth.allowlists` is enforced on `/mcp` only: no entries allows every
+model; with entries, a team not listed is denied (JSON-RPC error and audit
+outcome `authorization_denied`), an entry with no models allows all models for
+that team, and an entry listing models allows only those published model ids.
+The allowlist is checked against the tool's model and against every backend
+the synthetic request can dispatch or mirror to; denied backends are skipped,
+and a call denied by the allowlist returns a JSON-RPC error with audit outcome
+`authorization_denied`. Direct `/v1` requests keep ignoring `spec.policy.auth`.
+Upstream non-2xx responses or empty assistant content return a tool result with
+`isError: true`; response buffering is capped at 32 MiB, and a larger
+response stops reading the upstream response, records audit outcome
+`upstream_error`, leaves any applicable budget uncharged, and returns
+`isError: true` without growing proxy memory past the cap.
+
 ## Shape compatibility
 
 The router-proxy forwards the inbound OpenAI chat-completion request body to upstream backends verbatim. For backends that already speak OpenAI (local `InferenceService` pods, LiteLLM, an in-cluster vLLM or oMLX), this is correct. For first-party providers whose native API does not match (Anthropic's `/v1/messages`, Bedrock's per-region shapes, Vertex AI's structured Content payloads), put a LiteLLM proxy in front and reference it via `provider: litellm` — LiteLLM handles the per-provider translation.
@@ -829,7 +897,7 @@ When you specify `provider: anthropic` or `provider: openai` without `url`, the 
 - OpenAI-compatible request / response, including streaming SSE
 - Structured audit log to stdout (other sinks roadmap)
 - Token and dollar budgets per router, rule or team (see [Budgets](#budgets))
-- MCP server endpoint (roadmap)
+- Opt-in stateless MCP server endpoint at `/mcp` with OAuth 2.1 token introspection (see [MCP server endpoint](#mcp-server-endpoint))
 
 **Out of scope:**
 

@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -77,6 +78,192 @@ type Config struct {
 	// Policy holds cross-cutting controls (classification, audit, budgets).
 	// Budget persistence lands in #440.
 	Policy Policy `json:"policy"`
+
+	// MCP, when non-nil, exposes the stateless Model Context Protocol
+	// endpoint at /mcp and its OAuth discovery documents. Nil omits every
+	// MCP route and leaves the compiled config identical to base.
+	MCP *MCPServer `json:"mcp,omitempty"`
+}
+
+// MCPServer is the compiled MCP endpoint configuration. Pointer presence
+// means enabled; the controller emits it only for spec.mcpServer.enabled.
+type MCPServer struct {
+	// Issuer is the authorization server issuer identifier URL.
+	Issuer string `json:"issuer"`
+
+	// ResourceURL is the canonical URI of this MCP endpoint, used as the
+	// Protected Resource Metadata resource and expected token audience.
+	ResourceURL string `json:"resourceURL"`
+
+	// TeamClaim names the token claim carrying the team identity. Empty
+	// means DefaultMCPTeamClaim.
+	TeamClaim string `json:"teamClaim,omitempty"`
+
+	// HeaderKey is the trusted header the verified team claim overwrites.
+	// Empty means DefaultMCPHeaderKey.
+	HeaderKey string `json:"headerKey,omitempty"`
+
+	// Allowlists restricts which verified team may reach which published
+	// model id on /mcp. Empty disables authorization.
+	Allowlists []TeamModelAllowlist `json:"allowlists,omitempty"`
+}
+
+// TeamModelAllowlist grants one team access to a set of model ids.
+type TeamModelAllowlist struct {
+	Team   string   `json:"team"`
+	Models []string `json:"models,omitempty"`
+}
+
+// MCP credential environment variable names and defaults. The controller's
+// Secret key checks and Deployment envFrom use the same names.
+const (
+	MCPClientIDEnv      = "OAUTH_CLIENT_ID"
+	MCPClientSecretEnv  = "OAUTH_CLIENT_SECRET" //nolint:gosec // G101: env var name, not a credential value
+	DefaultMCPTeamClaim = "team"
+	DefaultMCPHeaderKey = "x-llmkube-team"
+)
+
+// TeamClaimOrDefault returns the configured claim name or the default.
+func (m *MCPServer) TeamClaimOrDefault() string {
+	if m != nil && strings.TrimSpace(m.TeamClaim) != "" {
+		return strings.TrimSpace(m.TeamClaim)
+	}
+	return DefaultMCPTeamClaim
+}
+
+// HeaderKeyOrDefault returns the configured trusted team header or the default.
+func (m *MCPServer) HeaderKeyOrDefault() string {
+	if m != nil && strings.TrimSpace(m.HeaderKey) != "" {
+		return strings.TrimSpace(m.HeaderKey)
+	}
+	return DefaultMCPHeaderKey
+}
+
+// ValidateMCPIssuer checks an authorization server issuer identifier URL:
+// absolute https, or http only on a loopback host, with no query, fragment
+// or userinfo.
+func ValidateMCPIssuer(issuer string) error {
+	if issuer == "" {
+		return fmt.Errorf("issuer is required")
+	}
+	if strings.TrimSpace(issuer) != issuer {
+		return fmt.Errorf("issuer %q must not have surrounding whitespace", issuer)
+	}
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return fmt.Errorf("issuer %q is not a valid URL: %v", issuer, err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("issuer %q must use https (or http on loopback)", issuer)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("issuer %q must have a host", issuer)
+	}
+	if u.User != nil {
+		return fmt.Errorf("issuer %q must not carry userinfo", issuer)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("issuer %q must not have a query or fragment", issuer)
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("issuer %q must use https unless the host is loopback", issuer)
+	}
+	return nil
+}
+
+// ValidateMCPResourceURL checks the canonical MCP resource URI: absolute
+// http or https with a host, path /mcp, and no query, fragment or userinfo.
+func ValidateMCPResourceURL(resource string) error {
+	if resource == "" {
+		return fmt.Errorf("resourceURL is required")
+	}
+	if strings.TrimSpace(resource) != resource {
+		return fmt.Errorf("resourceURL %q must not have surrounding whitespace", resource)
+	}
+	u, err := url.Parse(resource)
+	if err != nil {
+		return fmt.Errorf("resourceURL %q is not a valid URL: %v", resource, err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("resourceURL %q must be an absolute http or https URL", resource)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("resourceURL %q must have a host", resource)
+	}
+	if u.User != nil {
+		return fmt.Errorf("resourceURL %q must not carry userinfo", resource)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("resourceURL %q must not have a query or fragment", resource)
+	}
+	if u.Path != "/mcp" || u.RawPath != "" {
+		return fmt.Errorf("resourceURL %q must have path /mcp", resource)
+	}
+	return nil
+}
+
+// ValidateMCPHeaderKey checks the trusted team header name. Empty is allowed
+// and means DefaultMCPHeaderKey.
+func ValidateMCPHeaderKey(header string) error {
+	if header == "" {
+		return nil
+	}
+	if len(header) > maxFlowHeaderLen || !httpguts.ValidHeaderFieldName(header) {
+		return fmt.Errorf("headerKey %q must be an HTTP header token of at most %d characters", header, maxFlowHeaderLen)
+	}
+	if IsCredentialHeader(header) {
+		return fmt.Errorf("headerKey %q carries a credential", header)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateMCPAllowlists(allowlists []TeamModelAllowlist) error {
+	seen := make(map[string]struct{}, len(allowlists))
+	for i, entry := range allowlists {
+		if strings.TrimSpace(entry.Team) == "" {
+			return fmt.Errorf("policy.auth.allowlists[%d] has an empty team", i)
+		}
+		if entry.Team != strings.TrimSpace(entry.Team) {
+			return fmt.Errorf("policy.auth.allowlists team %q has leading or trailing whitespace", entry.Team)
+		}
+		if _, dup := seen[entry.Team]; dup {
+			return fmt.Errorf("policy.auth.allowlists has duplicate team %q", entry.Team)
+		}
+		seen[entry.Team] = struct{}{}
+	}
+	return nil
+}
+
+// validateMCP guards a hand-edited ConfigMap with an mcp block.
+func (c *Config) validateMCP() error {
+	m := c.MCP
+	if m == nil {
+		return nil
+	}
+	if err := ValidateMCPIssuer(m.Issuer); err != nil {
+		return fmt.Errorf("mcp: %w", err)
+	}
+	if err := ValidateMCPResourceURL(m.ResourceURL); err != nil {
+		return fmt.Errorf("mcp: %w", err)
+	}
+	if err := ValidateMCPHeaderKey(m.HeaderKey); err != nil {
+		return fmt.Errorf("mcp: %w", err)
+	}
+	if tc := m.TeamClaim; tc != "" && strings.TrimSpace(tc) != tc {
+		return fmt.Errorf("mcp: teamClaim %q must not have surrounding whitespace", tc)
+	}
+	if err := validateMCPAllowlists(m.Allowlists); err != nil {
+		return fmt.Errorf("mcp: %w", err)
+	}
+	return nil
 }
 
 // Backend is one dispatch destination. The controller resolves an
@@ -778,6 +965,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateBudgets(ruleNames); err != nil {
+		return err
+	}
+	if err := c.validateMCP(); err != nil {
 		return err
 	}
 	return c.validateFlowControl()

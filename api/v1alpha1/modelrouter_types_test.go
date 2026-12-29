@@ -148,7 +148,12 @@ func fullyPopulatedModelRouter() *ModelRouter {
 				DrainTimeout: &metav1.Duration{Duration: 600 * time.Second},
 			},
 			MCPServer: &MCPServerSpec{
-				Enabled: false,
+				Enabled:              false,
+				Issuer:               "https://auth.example.com",
+				ResourceURL:          "https://router.example.com/mcp",
+				CredentialsSecretRef: &corev1.LocalObjectReference{Name: "router-oauth"},
+				TeamClaim:            "team",
+				HeaderKey:            "x-llmkube-team",
 			},
 		},
 		Status: ModelRouterStatus{
@@ -222,12 +227,16 @@ func TestModelRouterDeepCopyIndependence(t *testing.T) {
 	// Mutate maps and pointer fields on the clone.
 	clone.Spec.Rules[1].Match.Headers["x-team"] = testMutationMarker
 	*clone.Spec.Backends[0].Weight = 0
+	clone.Spec.MCPServer.CredentialsSecretRef.Name = testMutationMarker
 
 	if got := orig.Spec.Rules[1].Match.Headers["x-team"]; got != "research" {
 		t.Errorf("original Spec.Rules[1].Match.Headers[x-team] = %q; want %q", got, "research")
 	}
 	if got := *orig.Spec.Backends[0].Weight; got != 80 {
 		t.Errorf("original Spec.Backends[0].Weight = %d; want 80", got)
+	}
+	if got := orig.Spec.MCPServer.CredentialsSecretRef.Name; got != "router-oauth" {
+		t.Errorf("original Spec.MCPServer.CredentialsSecretRef.Name = %q; want %q", got, "router-oauth")
 	}
 }
 

@@ -254,6 +254,9 @@ func (p *Proxy) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", p.handleHealth)
 	mux.HandleFunc("GET /healthz", p.handleHealth)
 	mux.HandleFunc("GET /readyz", p.handleReady)
+	if p.cfg.MCP != nil {
+		p.mountMCP(mux)
+	}
 }
 
 // handleHealth always returns 200. The Kubernetes liveness probe uses
@@ -413,7 +416,7 @@ func (p *Proxy) handleOtherV1(w http.ResponseWriter, r *http.Request) {
 	if isAdapterAdminPath(r.URL.Path) {
 		writeError(w, http.StatusForbidden, "the router blocks runtime LoRA adapter administration paths; use a LoRAAdapter resource instead")
 		p.audit(RequestFeatures{}, MatchResult{}, nil, http.StatusForbidden, "blocked_adapter_admin", 0, budgetAudit{})
-		p.observeRequest(&RequestFeatures{}, &MatchResult{}, nil, "blocked_adapter_admin", 0)
+		p.observeRequest(r.Context(), &RequestFeatures{}, &MatchResult{}, nil, "blocked_adapter_admin", 0)
 		return
 	}
 	p.handleCompletion(r.URL.EscapedPath())(w, r)
@@ -425,7 +428,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 		if err != nil {
 			writeErrorFor(anthropic, w, http.StatusBadRequest, "request body: "+err.Error())
-			p.observeRequest(&RequestFeatures{}, &MatchResult{}, nil, "bad_request", 0)
+			p.observeRequest(r.Context(), &RequestFeatures{}, &MatchResult{}, nil, "bad_request", 0)
 			return
 		}
 
@@ -436,7 +439,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			// answering 503 "no rule matched" would send the caller to their
 			// routing config instead of their request (issue #2074).
 			writeErrorFor(anthropic, w, http.StatusBadRequest, "request body: "+err.Error())
-			p.observeRequest(&RequestFeatures{}, &MatchResult{}, nil, "bad_request", 0)
+			p.observeRequest(r.Context(), &RequestFeatures{}, &MatchResult{}, nil, "bad_request", 0)
 			return
 		}
 		p.attributeRequest(&features, r)
@@ -449,13 +452,13 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			if r.Context().Err() != nil && errors.Is(cerr, context.Canceled) {
 				p.audit(features, MatchResult{}, nil, statusClientClosedRequest,
 					"client_cancelled", 0, budgetAudit{}, "error", cerr.Error())
-				p.observeRequest(&features, &MatchResult{}, nil, "client_cancelled", 0)
+				p.observeRequest(r.Context(), &features, &MatchResult{}, nil, "client_cancelled", 0)
 				return
 			}
 			writeErrorFor(anthropic, w, http.StatusServiceUnavailable, "classification unavailable")
 			p.audit(features, MatchResult{}, nil, http.StatusServiceUnavailable,
 				"classification_unavailable", 0, budgetAudit{}, "error", cerr.Error())
-			p.observeRequest(&features, &MatchResult{}, nil, "classification_unavailable", 0)
+			p.observeRequest(r.Context(), &features, &MatchResult{}, nil, "classification_unavailable", 0)
 			p.observeClassifierError(cerr.Reason)
 			return
 		}
@@ -464,15 +467,15 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		if len(decision.Backends) == 0 {
 			writeErrorFor(anthropic, w, http.StatusServiceUnavailable, "no rule matched and no defaultRoute configured")
 			p.audit(features, decision, nil, http.StatusServiceUnavailable, "no_route", 0, budgetAudit{})
-			p.observeRequest(&features, &decision, nil, "no_route", 0)
+			p.observeRequest(r.Context(), &features, &decision, nil, "no_route", 0)
 			return
 		}
 
 		if err := p.enforceFailClosed(&features, &decision); err != nil {
 			writeErrorFor(anthropic, w, http.StatusServiceUnavailable, err.Error())
 			p.audit(features, decision, nil, http.StatusServiceUnavailable, "fail_closed", 0, budgetAudit{})
-			p.observeRequest(&features, &decision, nil, "fail_closed", 0)
-			p.observeFailClosed(&features, &decision)
+			p.observeRequest(r.Context(), &features, &decision, nil, "fail_closed", 0)
+			p.observeFailClosed(r.Context(), &features, &decision)
 			return
 		}
 
@@ -491,7 +494,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 				}
 				w.Header().Set("Retry-After", strconv.Itoa(secs))
 				writeErrorFor(anthropic, w, http.StatusTooManyRequests, "budget exhausted: "+exhausted)
-				p.observeRequest(&features, &decision, nil, "budget_exceeded", 0)
+				p.observeRequest(r.Context(), &features, &decision, nil, "budget_exceeded", 0)
 				p.audit(features, decision, nil, http.StatusTooManyRequests, "budget_exceeded", 0,
 					budgetAudit{Exhausted: exhausted})
 				return
@@ -535,7 +538,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		// one has answered the client. The copies run on their own and
 		// never delay or change this response.
 		if decision.Strategy == strategyShadow {
-			p.mirror(&features, &decision, chosen, r.Header, body, upstreamPath)
+			p.mirror(&features, p.filterMCPShadowDecision(ctx, &decision), chosen, r.Header, body, upstreamPath)
 		}
 
 		span.SetAttributes(
@@ -569,7 +572,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			if p.hasUSDBudget && !chosen.pricesTokens() {
 				prommetrics.RouterBudgetUnchargedTotal.WithLabelValues(p.routerName, "no_pricing").Inc()
 			}
-			prompt, completion, usageOK := parseUsageFor(anthropic, captured.Bytes(), streamed)
+			prompt, completion, usageOK := responseUsage(anthropic, captured.Bytes(), streamed, copyErr)
 			if usageOK {
 				usd := CostUSD(prompt, completion, chosen.CostPerMillionTokens)
 				p.budgets.Charge(scopeKeys, prompt+completion, usd)
@@ -583,7 +586,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		}
 
 		p.audit(features, decision, chosen, resp.StatusCode, outcome, fullElapsed, ba, auditErr...)
-		p.observeRequest(&features, &decision, chosen, outcome, fullElapsed)
+		p.observeRequest(r.Context(), &features, &decision, chosen, outcome, fullElapsed)
 
 		// Record TTFT for streaming responses. The first token is the
 		// first body byte forwarded to the client, not the arrival of the
@@ -645,7 +648,17 @@ func (p *Proxy) writeDispatchError(
 	if errors.Is(r.Context().Err(), context.Canceled) {
 		p.audit(*features, *decision, nil, statusClientClosedRequest,
 			"client_cancelled", elapsed, budgetAudit{}, "error", err.Error())
-		p.observeRequest(features, decision, last, "client_cancelled", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "client_cancelled", elapsed)
+		return
+	}
+	if errors.Is(err, errMCPBackendDenied) {
+		if marker, ok := w.(interface{ markMCPAllowlistDenied() }); ok {
+			marker.markMCPAllowlistDenied()
+		}
+		writeErrorFor(anthropic, w, http.StatusForbidden, err.Error())
+		p.audit(*features, *decision, last, http.StatusForbidden,
+			"authorization_denied", elapsed, budgetAudit{}, "error", err.Error())
+		p.observeRequest(r.Context(), features, decision, last, "authorization_denied", elapsed)
 		return
 	}
 	// Flow control rejected the request before any backend attempt: 429 when
@@ -663,7 +676,7 @@ func (p *Proxy) writeDispatchError(
 		p.audit(*features, *decision, nil, status, flowRej.outcome, elapsed, budgetAudit{},
 			"flowPriority", flowRej.priority, "flowTenant", flowRej.tenant,
 			"flowReason", flowRej.reason, "flowBackend", flowRej.backend)
-		p.observeRequest(features, decision, last, flowRej.outcome, elapsed)
+		p.observeRequest(r.Context(), features, decision, last, flowRej.outcome, elapsed)
 		return
 	}
 	// ModelPool cold-start hold exceeded its budget: the client's request
@@ -678,7 +691,7 @@ func (p *Proxy) writeDispatchError(
 			"model pool activation did not complete within the request budget; retry")
 		p.audit(*features, *decision, nil, http.StatusServiceUnavailable,
 			"pool_activation_timeout", elapsed, budgetAudit{})
-		p.observeRequest(features, decision, last, "pool_activation_timeout", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "pool_activation_timeout", elapsed)
 		return
 	}
 	// Every backend in an IfIdle rule skipped because its ModelPool incumbent
@@ -693,7 +706,7 @@ func (p *Proxy) writeDispatchError(
 			"model pool incumbent busy; no preferred member is warm, retry")
 		p.audit(*features, *decision, nil, http.StatusServiceUnavailable,
 			"pool_incumbent_busy", elapsed, budgetAudit{})
-		p.observeRequest(features, decision, last, "pool_incumbent_busy", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "pool_incumbent_busy", elapsed)
 		return
 	}
 	// spec.activeMember forces another member into the slot. The request is
@@ -705,7 +718,7 @@ func (p *Proxy) writeDispatchError(
 			"model pool slot is forced to another member; the requested model is unavailable until the force is released")
 		p.audit(*features, *decision, nil, http.StatusServiceUnavailable,
 			"pool_pinned", elapsed, budgetAudit{})
-		p.observeRequest(features, decision, last, "pool_pinned", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "pool_pinned", elapsed)
 		return
 	}
 	// The request's path is one the router forwards only to local-tier
@@ -718,7 +731,7 @@ func (p *Proxy) writeDispatchError(
 		writeErrorFor(anthropic, w, http.StatusNotFound, ErrPathLocalOnly.Error()+", and this request's route has none")
 		p.audit(*features, *decision, nil, http.StatusNotFound, "path_local_only", elapsed, budgetAudit{},
 			"error", err.Error())
-		p.observeRequest(features, decision, last, "path_local_only", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "path_local_only", elapsed)
 		return
 	}
 	// The last backend tried does not implement this path or method (a 501).
@@ -728,7 +741,7 @@ func (p *Proxy) writeDispatchError(
 		writeErrorFor(anthropic, w, http.StatusNotImplemented, err.Error())
 		p.audit(*features, *decision, nil, http.StatusNotImplemented, "not_implemented", elapsed, budgetAudit{},
 			"error", err.Error())
-		p.observeRequest(features, decision, last, "not_implemented", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "not_implemented", elapsed)
 		return
 	}
 	// Runtime fail-closed: when every backend in a fail-closed
@@ -745,8 +758,8 @@ func (p *Proxy) writeDispatchError(
 			"fail-closed: all rule backends unhealthy: "+err.Error())
 		p.audit(*features, *decision, nil, http.StatusServiceUnavailable,
 			"fail_closed_runtime", elapsed, budgetAudit{})
-		p.observeRequest(features, decision, last, "fail_closed_runtime", elapsed)
-		p.observeFailClosed(features, decision)
+		p.observeRequest(r.Context(), features, decision, last, "fail_closed_runtime", elapsed)
+		p.observeFailClosed(r.Context(), features, decision)
 		return
 	}
 	// The last attempt ran out its header deadline (the rule, backend
@@ -755,12 +768,12 @@ func (p *Proxy) writeDispatchError(
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeErrorFor(anthropic, w, http.StatusGatewayTimeout, "backend timed out: "+err.Error())
 		p.audit(*features, *decision, nil, http.StatusGatewayTimeout, "timeout", elapsed, budgetAudit{}, "error", err.Error())
-		p.observeRequest(features, decision, last, "timeout", elapsed)
+		p.observeRequest(r.Context(), features, decision, last, "timeout", elapsed)
 		return
 	}
 	writeErrorFor(anthropic, w, http.StatusBadGateway, "all backends failed: "+err.Error())
 	p.audit(*features, *decision, nil, http.StatusBadGateway, "all_backends_failed", elapsed, budgetAudit{}, "error", err.Error())
-	p.observeRequest(features, decision, last, "all_backends_failed", elapsed)
+	p.observeRequest(r.Context(), features, decision, last, "all_backends_failed", elapsed)
 }
 
 // attributeRequest records who sent r on its features for the audit line,
@@ -842,6 +855,13 @@ func (p *Proxy) budgetScopeKeys(f *RequestFeatures, dec *MatchResult) []string {
 // usage in its own fields. Streaming and non-streaming bodies need different
 // parsers; a streamed response or a body that looks like SSE goes through the
 // SSE scanner, everything else through the JSON parser.
+func responseUsage(anthropic bool, body []byte, streamed bool, copyErr error) (prompt, completion int64, ok bool) {
+	if errors.Is(copyErr, errMCPResponseTooLarge) {
+		return 0, 0, false
+	}
+	return parseUsageFor(anthropic, body, streamed)
+}
+
 func parseUsageFor(anthropic bool, body []byte, streamed bool) (prompt, completion int64, ok bool) {
 	if anthropic && len(body) > 0 {
 		if streamed || looksLikeSSE(body) {
@@ -1138,6 +1158,13 @@ func (p *Proxy) dispatchWithFallback(
 			allIncumbentBusy = false
 			continue
 		}
+		if !mcpBackendAllowed(ctx, b) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%w: backend %q", errMCPBackendDenied, name)
+			}
+			allIncumbentBusy = false
+			continue
+		}
 		last = b
 		if !p.disp.IsHealthy(name) {
 			p.updateBackendHealthMetrics(name, false)
@@ -1262,6 +1289,12 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 		if !reachesBackend(b, path) {
 			if lastErr == nil {
 				lastErr = fmt.Errorf("%w; backend %q is %s-tier", ErrPathLocalOnly, name, b.Tier)
+			}
+			continue
+		}
+		if !mcpBackendAllowed(ctx, b) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%w: backend %q", errMCPBackendDenied, name)
 			}
 			continue
 		}
@@ -1930,10 +1963,19 @@ func (p *Proxy) audit(
 	p.logger.Info("router.dispatch", attrs...)
 }
 
+// metricClassification returns the classification metric label: raw for
+// non-MCP requests, bounded by config for MCP tool calls.
+func (p *Proxy) metricClassification(ctx context.Context, f *RequestFeatures) string {
+	if isMCPRequestContext(ctx) {
+		return p.cfg.classificationMetricLabel(f.Classification)
+	}
+	return f.Classification
+}
+
 // observeRequest records the llmkube_router_requests_total counter and
 // llmkube_router_request_duration_seconds histogram for a request the router
 // answered, served or not.
-func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Backend, outcome string, elapsed time.Duration) {
+func (p *Proxy) observeRequest(ctx context.Context, f *RequestFeatures, dec *MatchResult, chosen *Backend, outcome string, elapsed time.Duration) {
 	ruleName := ""
 	if dec.Rule != nil {
 		ruleName = dec.Rule.Name
@@ -1942,8 +1984,9 @@ func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Bac
 	if chosen != nil {
 		backendName = chosen.Name
 	}
+	classification := p.metricClassification(ctx, f)
 	prommetrics.RouterRequestsTotal.WithLabelValues(
-		p.routerName, ruleName, backendName, f.Classification, outcome,
+		p.routerName, ruleName, backendName, classification, outcome,
 	).Inc()
 	prommetrics.RouterRequestDuration.WithLabelValues(
 		p.routerName, ruleName, backendName,
@@ -1979,13 +2022,13 @@ func (p *Proxy) observeClassifierError(reason string) {
 
 // observeFailClosed records the llmkube_router_fail_closed_total counter
 // when a request is rejected by the fail-closed gate.
-func (p *Proxy) observeFailClosed(f *RequestFeatures, dec *MatchResult) {
+func (p *Proxy) observeFailClosed(ctx context.Context, f *RequestFeatures, dec *MatchResult) {
 	ruleName := ""
 	if dec.Rule != nil {
 		ruleName = dec.Rule.Name
 	}
 	prommetrics.RouterFailClosedTotal.WithLabelValues(
-		p.routerName, ruleName, f.Classification,
+		p.routerName, ruleName, p.metricClassification(ctx, f),
 	).Inc()
 }
 
@@ -2078,6 +2121,8 @@ func responseOutcome(ctx context.Context, streamed bool, copyErr error) string {
 		return "ok_stream"
 	case copyErr == nil:
 		return "ok"
+	case errors.Is(copyErr, errMCPResponseTooLarge):
+		return "upstream_error"
 	case errors.Is(ctx.Err(), context.Canceled), errors.Is(copyErr, errClientWrite):
 		return "client_cancelled"
 	case errors.Is(copyErr, ErrStreamIdle):

@@ -299,21 +299,17 @@ func (r *ModelRouterReconciler) newRouterDeployment(
 }
 
 // credentialsEnvFrom builds the envFrom list that injects every cloud
-// backend's credentials into the proxy pod. We use secretRef so the
-// proxy reads the values via os.Getenv at request time. Optional=true
-// keeps the pod schedulable even when a referenced Secret hasn't been
-// created yet; the proxy reports the backend unhealthy until it is.
+// backend's credentials and an enabled MCP server's OAuth client registration
+// into the proxy pod. We use secretRef so the proxy reads the values via
+// os.Getenv at request time. Optional=true keeps the pod schedulable even
+// when a referenced Secret hasn't been created yet; the compile fails until
+// it is.
 func credentialsEnvFrom(mr *inferencev1alpha1.ModelRouter) []corev1.EnvFromSource {
 	seen := make(map[string]bool)
-	out := make([]corev1.EnvFromSource, 0, len(mr.Spec.Backends))
-	for i := range mr.Spec.Backends {
-		b := &mr.Spec.Backends[i]
-		if b.External == nil || b.External.CredentialsSecretRef == nil {
-			continue
-		}
-		name := b.External.CredentialsSecretRef.Name
-		if seen[name] {
-			continue
+	out := make([]corev1.EnvFromSource, 0, len(mr.Spec.Backends)+1)
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
 		}
 		seen[name] = true
 		optional := true
@@ -323,6 +319,16 @@ func credentialsEnvFrom(mr *inferencev1alpha1.ModelRouter) []corev1.EnvFromSourc
 				Optional:             &optional,
 			},
 		})
+	}
+	for i := range mr.Spec.Backends {
+		b := &mr.Spec.Backends[i]
+		if b.External == nil || b.External.CredentialsSecretRef == nil {
+			continue
+		}
+		add(b.External.CredentialsSecretRef.Name)
+	}
+	if mr.Spec.MCPServer != nil && mr.Spec.MCPServer.Enabled && mr.Spec.MCPServer.CredentialsSecretRef != nil {
+		add(mr.Spec.MCPServer.CredentialsSecretRef.Name)
 	}
 	return out
 }

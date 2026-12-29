@@ -152,6 +152,7 @@ const (
 	modelRouterAgentGatewayReasonUnsupportedAuditLog    = "UnsupportedAuditLogInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsupportedFlowControl = "UnsupportedFlowControlInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsupportedGuardrails  = "UnsupportedClassificationGuardrailsInAgentGatewayMode"
+	modelRouterAgentGatewayReasonUnsupportedMCP         = "UnsupportedMCPServerInAgentGatewayMode"
 	modelRouterAgentGatewayReasonUnsafeSensitiveRoute   = "UnsafeSensitiveRoute"
 )
 
@@ -537,6 +538,13 @@ func (r *ModelRouterAgentGatewayReconciler) Reconcile(ctx context.Context, req c
 	if classificationGuardrailsSet(mr) {
 		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedGuardrails,
 			guardrailsUnsupportedMessage("AgentGateway"))
+	}
+
+	// Fail-loud on the Proxy-mode MCP server endpoint: AgentGateway mode does
+	// not run the router-proxy.
+	if mcpServerEnabled(mr) {
+		return ctrl.Result{}, r.setAgentGatewayNotReady(ctx, mr, modelRouterAgentGatewayReasonUnsupportedMCP,
+			mcpServerUnsupportedMessage("AgentGateway"))
 	}
 
 	// Fail-loud on a sensitive-classification rule that is not fail-closed and
