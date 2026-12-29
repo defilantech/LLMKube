@@ -172,7 +172,7 @@ func ValidateMCPIssuer(issuer string) error {
 }
 
 // ValidateMCPResourceURL checks the canonical MCP resource URI: absolute
-// http or https with a host and no query, fragment or userinfo.
+// http or https with a host, path /mcp, and no query, fragment or userinfo.
 func ValidateMCPResourceURL(resource string) error {
 	if resource == "" {
 		return fmt.Errorf("resourceURL is required")
@@ -195,6 +195,9 @@ func ValidateMCPResourceURL(resource string) error {
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("resourceURL %q must not have a query or fragment", resource)
+	}
+	if u.Path != "/mcp" || u.RawPath != "" {
+		return fmt.Errorf("resourceURL %q must have path /mcp", resource)
 	}
 	return nil
 }

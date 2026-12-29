@@ -164,7 +164,7 @@ func (p *Proxy) shadowTargets(dec *MatchResult, served string) []*Backend {
 // other eligible backends, without waiting for them. headers and body are the
 // request as dispatched to the serving backend; the copies use a clone of the
 // headers, so the client request may be released while they run.
-func (p *Proxy) mirror(f *RequestFeatures, dec *MatchResult, served *Backend, headers http.Header, body []byte, path string) {
+func (p *Proxy) mirror(ctx context.Context, f *RequestFeatures, dec *MatchResult, served *Backend, headers http.Header, body []byte, path string) {
 	targets := p.shadowTargets(dec, served.Name)
 	if len(targets) == 0 {
 		return
@@ -173,7 +173,7 @@ func (p *Proxy) mirror(f *RequestFeatures, dec *MatchResult, served *Backend, he
 	for _, b := range targets {
 		// A path the router does not name is mirrored only to local-tier
 		// backends, as it is dispatched (reachesBackend).
-		if !reachesBackend(b, path) {
+		if !reachesBackend(b, path) || !mcpBackendAllowed(ctx, b) {
 			continue
 		}
 		if !p.shadows.start(b.Name, func(ctx context.Context) {

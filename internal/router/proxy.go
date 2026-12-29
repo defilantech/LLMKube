@@ -442,7 +442,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 			p.observeRequest(&RequestFeatures{}, &MatchResult{}, nil, "bad_request", 0)
 			return
 		}
-		p.attributeRequest(&features, r)
+		p.prepareRequestFeatures(&features, r)
 
 		// Classification runs before matching, the fail-closed gate,
 		// budgets, and dispatch on every POST /v1 request. A configured
@@ -538,7 +538,7 @@ func (p *Proxy) handleCompletion(upstreamPath string) http.HandlerFunc {
 		// one has answered the client. The copies run on their own and
 		// never delay or change this response.
 		if decision.Strategy == strategyShadow {
-			p.mirror(&features, &decision, chosen, r.Header, body, upstreamPath)
+			p.mirror(ctx, &features, &decision, chosen, r.Header, body, upstreamPath)
 		}
 
 		span.SetAttributes(
@@ -649,6 +649,16 @@ func (p *Proxy) writeDispatchError(
 		p.audit(*features, *decision, nil, statusClientClosedRequest,
 			"client_cancelled", elapsed, budgetAudit{}, "error", err.Error())
 		p.observeRequest(features, decision, last, "client_cancelled", elapsed)
+		return
+	}
+	if errors.Is(err, errMCPBackendDenied) {
+		if marker, ok := w.(interface{ markMCPAllowlistDenied() }); ok {
+			marker.markMCPAllowlistDenied()
+		}
+		writeErrorFor(anthropic, w, http.StatusForbidden, err.Error())
+		p.audit(*features, *decision, last, http.StatusForbidden,
+			"authorization_denied", elapsed, budgetAudit{}, "error", err.Error())
+		p.observeRequest(features, decision, last, "authorization_denied", elapsed)
 		return
 	}
 	// Flow control rejected the request before any backend attempt: 429 when
@@ -764,6 +774,15 @@ func (p *Proxy) writeDispatchError(
 	writeErrorFor(anthropic, w, http.StatusBadGateway, "all backends failed: "+err.Error())
 	p.audit(*features, *decision, nil, http.StatusBadGateway, "all_backends_failed", elapsed, budgetAudit{}, "error", err.Error())
 	p.observeRequest(features, decision, last, "all_backends_failed", elapsed)
+}
+
+// prepareRequestFeatures records audit attribution and, for MCP tool calls,
+// bounds the classification metric label while leaving Classification raw.
+func (p *Proxy) prepareRequestFeatures(f *RequestFeatures, r *http.Request) {
+	if isMCPRequestContext(r.Context()) {
+		f.mcpMetricClassification = p.cfg.classificationMetricLabel(f.Classification)
+	}
+	p.attributeRequest(f, r)
 }
 
 // attributeRequest records who sent r on its features for the audit line,
@@ -1141,6 +1160,13 @@ func (p *Proxy) dispatchWithFallback(
 			allIncumbentBusy = false
 			continue
 		}
+		if !mcpBackendAllowed(ctx, b) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%w: backend %q", errMCPBackendDenied, name)
+			}
+			allIncumbentBusy = false
+			continue
+		}
 		last = b
 		if !p.disp.IsHealthy(name) {
 			p.updateBackendHealthMetrics(name, false)
@@ -1265,6 +1291,12 @@ func (p *Proxy) dispatchWithFallbackAnyLoaded(
 		if !reachesBackend(b, path) {
 			if lastErr == nil {
 				lastErr = fmt.Errorf("%w; backend %q is %s-tier", ErrPathLocalOnly, name, b.Tier)
+			}
+			continue
+		}
+		if !mcpBackendAllowed(ctx, b) {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("%w: backend %q", errMCPBackendDenied, name)
 			}
 			continue
 		}
@@ -1945,8 +1977,12 @@ func (p *Proxy) observeRequest(f *RequestFeatures, dec *MatchResult, chosen *Bac
 	if chosen != nil {
 		backendName = chosen.Name
 	}
+	classification := f.Classification
+	if f.mcpMetricClassification != "" {
+		classification = f.mcpMetricClassification
+	}
 	prommetrics.RouterRequestsTotal.WithLabelValues(
-		p.routerName, ruleName, backendName, f.Classification, outcome,
+		p.routerName, ruleName, backendName, classification, outcome,
 	).Inc()
 	prommetrics.RouterRequestDuration.WithLabelValues(
 		p.routerName, ruleName, backendName,

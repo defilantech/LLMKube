@@ -1152,3 +1152,484 @@ func TestMCPReproAllowlistAndTeamClaimMapping(t *testing.T) {
 		t.Errorf("direct /v1 backend X-LLMKube-Team = %q, want evil (allowlists only on /mcp)", got.Header.Get("X-LLMKube-Team"))
 	}
 }
+
+func mcpRPCRequestFrom(t *testing.T, h http.Handler, headers map[string]string, remoteAddr, method string, params any) *httptest.ResponseRecorder {
+	t.Helper()
+	body := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  method,
+	}
+	if params != nil {
+		body["params"] = params
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal rpc request: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+	req.RemoteAddr = remoteAddr
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func mcpAuditLines(logs *bytes.Buffer) []map[string]any {
+	var out []map[string]any
+	for _, line := range strings.Split(logs.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			continue
+		}
+		if obj["msg"] == "router.dispatch" {
+			out = append(out, obj)
+		}
+	}
+	return out
+}
+
+func mcpFindAudit(logs *bytes.Buffer, outcome string) map[string]any {
+	for _, obj := range mcpAuditLines(logs) {
+		if obj["outcome"] == outcome {
+			return obj
+		}
+	}
+	return nil
+}
+
+// TestMCPReproStrictIntrospectionClaims is the #2730 reproduction: present
+// malformed iss and team claims reject the token, while an absent iss is
+// accepted when the rest of the response validates.
+func TestMCPReproStrictIntrospectionClaims(t *testing.T) {
+	t.Setenv("OAUTH_CLIENT_ID", "router-client")
+	t.Setenv("OAUTH_CLIENT_SECRET", "router-secret")
+	resourceURL := "https://router.example.com/mcp"
+
+	cases := []struct {
+		name   string
+		mutate func(as *mcpFakeAS) map[string]any
+	}{
+		{
+			name: "empty iss",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				resp["iss"] = ""
+				return resp
+			},
+		},
+		{
+			name: "non-string iss",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				resp["iss"] = 42
+				return resp
+			},
+		},
+		{
+			name: "missing team claim",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				delete(resp, "team")
+				return resp
+			},
+		},
+		{
+			name: "non-string team claim",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				resp["team"] = 42
+				return resp
+			},
+		},
+		{
+			name: "empty team claim",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				resp["team"] = ""
+				return resp
+			},
+		},
+		{
+			name: "non-string audience",
+			mutate: func(as *mcpFakeAS) map[string]any {
+				resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+				resp["aud"] = 42
+				return resp
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			as := newMCPFakeAS(t)
+			as.setIntrospectFunc(func(string) map[string]any { return tc.mutate(as) })
+			local := newMCPFakeUpstream(t, "reply")
+			cloud := newMCPFakeUpstream(t, "reply")
+			cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+				mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+				mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+			})
+			h, _ := mcpTestProxy(t, cfg)
+			rec := mcpRPCRequest(t, h, mcpBearer("token"), "tools/call", map[string]any{
+				"name":      "local",
+				"arguments": map[string]any{"prompt": "hi"},
+			})
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401: %s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Header().Get("WWW-Authenticate"), "invalid_token") {
+				t.Errorf("WWW-Authenticate = %q, want invalid_token", rec.Header().Get("WWW-Authenticate"))
+			}
+			if local.count() != 0 || cloud.count() != 0 {
+				t.Errorf("backends contacted: local=%d cloud=%d", local.count(), cloud.count())
+			}
+		})
+	}
+
+	t.Run("absent iss accepted", func(t *testing.T) {
+		as := newMCPFakeAS(t)
+		as.setIntrospectFunc(func(string) map[string]any {
+			resp := mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+			delete(resp, "iss")
+			return resp
+		})
+		local := newMCPFakeUpstream(t, "reply")
+		cloud := newMCPFakeUpstream(t, "reply")
+		cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+			mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+			mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+		})
+		h, _ := mcpTestProxy(t, cfg)
+		rec := mcpRPCRequest(t, h, mcpBearer("token"), "tools/call", map[string]any{
+			"name":      "local",
+			"arguments": map[string]any{"prompt": "hi"},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if local.count() != 1 || cloud.count() != 0 {
+			t.Errorf("backends contacted: local=%d cloud=%d, want 1/0", local.count(), cloud.count())
+		}
+	})
+}
+
+func mcpAllowlistFixture(t *testing.T, rule map[string]any, defaultRoute string) (*mcpFakeUpstream, *mcpFakeUpstream, http.Handler, *bytes.Buffer) {
+	t.Helper()
+	t.Setenv("OAUTH_CLIENT_ID", "router-client")
+	t.Setenv("OAUTH_CLIENT_SECRET", "router-secret")
+	as := newMCPFakeAS(t)
+	resourceURL := "https://router.example.com/mcp"
+	local := newMCPFakeUpstream(t, "reply from local")
+	cloud := newMCPFakeUpstream(t, "reply from cloud")
+	as.setIntrospectFunc(func(token string) map[string]any {
+		if token != "platform-token" {
+			return map[string]any{"active": false}
+		}
+		return mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+	})
+	cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+		mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+		mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+	})
+	cfg["rules"] = []any{rule}
+	if defaultRoute != "" {
+		cfg["defaultRoute"] = defaultRoute
+	}
+	cfg["mcp"] = map[string]any{
+		"issuer":      as.issuer(),
+		"resourceURL": resourceURL,
+		"allowlists": []any{
+			map[string]any{"team": "platform", "models": []string{"qwen-local"}},
+		},
+	}
+	h, logs := mcpTestProxy(t, cfg)
+	return local, cloud, h, logs
+}
+
+// TestMCPReproAllowlistBlocksReroutedBackend is the #2730 reproduction: a
+// tool call whose model is allowed cannot contact a denied backend via a rule
+// that routes that model elsewhere.
+func TestMCPReproAllowlistBlocksReroutedBackend(t *testing.T) {
+	local, cloud, h, logs := mcpAllowlistFixture(t, map[string]any{
+		"name":  "misroute",
+		"match": map[string]any{"models": []string{"qwen-local"}},
+		"route": map[string]any{"backends": []string{"cloud"}},
+	}, "cloud")
+	_, rpcErr, rec := mcpCallTool(t, h, mcpBearer("platform-token"), "local", map[string]any{"prompt": "hi"})
+	if rpcErr == nil {
+		t.Fatalf("rerouted denied backend returned no JSON-RPC error: %s", rec.Body.String())
+	}
+	if cloud.count() != 0 || local.count() != 0 {
+		t.Errorf("backends contacted: local=%d cloud=%d, want 0/0", local.count(), cloud.count())
+	}
+	if mcpFindAudit(logs, "authorization_denied") == nil {
+		t.Errorf("audit outcomes %v missing authorization_denied", mcpAuditOutcomes(logs))
+	}
+}
+
+// TestMCPReproAllowlistBlocksShadowMirror is the #2730 reproduction: a
+// shadow rule must not mirror an MCP tool call to a denied backend.
+func TestMCPReproAllowlistBlocksShadowMirror(t *testing.T) {
+	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+		"name":  "shadow-local",
+		"match": map[string]any{"models": []string{"qwen-local"}},
+		"route": map[string]any{"backends": []string{"local", "cloud"}, "strategy": "shadow"},
+	}, "local")
+	res, rpcErr, _ := mcpCallTool(t, h, mcpBearer("platform-token"), "local", map[string]any{"prompt": "hi"})
+	if rpcErr != nil || res.IsError {
+		t.Fatalf("shadow tool call failed: err=%+v res=%+v", rpcErr, res)
+	}
+	if local.count() != 1 {
+		t.Errorf("local calls = %d, want 1", local.count())
+	}
+	if cloud.count() != 0 {
+		t.Errorf("denied shadow backend contacts = %d, want 0", cloud.count())
+	}
+}
+
+// TestMCPReproAllowlistBlocksWeightedDeniedBackend is the #2730
+// reproduction: a weighted rule cannot select a denied backend for an MCP
+// tool call.
+func TestMCPReproAllowlistBlocksWeightedDeniedBackend(t *testing.T) {
+	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+		"name":  "weighted-local",
+		"match": map[string]any{"models": []string{"qwen-local"}},
+		"route": map[string]any{"backends": []string{"cloud", "local"}, "strategy": "weighted"},
+	}, "local")
+	for i := 0; i < 3; i++ {
+		res, rpcErr, _ := mcpCallTool(t, h, mcpBearer("platform-token"), "local", map[string]any{"prompt": "hi"})
+		if rpcErr != nil || res.IsError {
+			t.Fatalf("weighted call %d failed: err=%+v res=%+v", i, rpcErr, res)
+		}
+	}
+	if cloud.count() != 0 {
+		t.Errorf("denied weighted backend contacts = %d, want 0", cloud.count())
+	}
+	if local.count() != 3 {
+		t.Errorf("local calls = %d, want 3", local.count())
+	}
+}
+
+// TestMCPReproAllowlistBlocksFallbackDeniedBackend is the #2730
+// reproduction: fallback must not contact a denied backend after the allowed
+// backend fails.
+func TestMCPReproAllowlistBlocksFallbackDeniedBackend(t *testing.T) {
+	local, cloud, h, _ := mcpAllowlistFixture(t, map[string]any{
+		"name":  "fallback-local",
+		"match": map[string]any{"models": []string{"qwen-local"}},
+		"route": map[string]any{"backends": []string{"local", "cloud"}, "strategy": "primary-fallback"},
+	}, "local")
+	local.setResponse(http.StatusBadGateway, "")
+	res, rpcErr, _ := mcpCallTool(t, h, mcpBearer("platform-token"), "local", map[string]any{"prompt": "hi"})
+	if rpcErr == nil && !res.IsError {
+		t.Fatalf("failed primary returned a successful tool result: %+v", res)
+	}
+	if local.count() != 1 {
+		t.Errorf("local calls = %d, want 1", local.count())
+	}
+	if cloud.count() != 0 {
+		t.Errorf("denied fallback backend contacts = %d, want 0", cloud.count())
+	}
+}
+
+// TestMCPReproOverwritesPolicyTeamHeaders is the #2730 reproduction: the
+// verified claim overwrites every team identity header read by team budgets
+// and flow control, not only headerKey.
+func TestMCPReproOverwritesPolicyTeamHeaders(t *testing.T) {
+	run := func(t *testing.T, mcpExtra map[string]any, policy map[string]any, spoofed map[string]string, verify []string) {
+		t.Helper()
+		t.Setenv("OAUTH_CLIENT_ID", "router-client")
+		t.Setenv("OAUTH_CLIENT_SECRET", "router-secret")
+		as := newMCPFakeAS(t)
+		resourceURL := "https://router.example.com/mcp"
+		local := newMCPFakeUpstream(t, "reply")
+		cloud := newMCPFakeUpstream(t, "reply")
+		as.setIntrospectFunc(func(string) map[string]any {
+			return mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+		})
+		cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+			mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+			mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+		})
+		m := map[string]any{"issuer": as.issuer(), "resourceURL": resourceURL}
+		for k, v := range mcpExtra {
+			m[k] = v
+		}
+		cfg["mcp"] = m
+		cfg["policy"] = policy
+		h, _ := mcpTestProxy(t, cfg)
+		headers := mcpBearer("good-token")
+		for k, v := range spoofed {
+			headers[k] = v
+		}
+		res, rpcErr, _ := mcpCallTool(t, h, headers, "local", map[string]any{"prompt": "hi"})
+		if rpcErr != nil || res.IsError {
+			t.Fatalf("tool call failed: err=%+v res=%+v", rpcErr, res)
+		}
+		if local.count() != 1 {
+			t.Fatalf("local calls = %d, want 1", local.count())
+		}
+		got := local.captured()[0].Header
+		for _, hdr := range verify {
+			if got.Get(hdr) != "platform" {
+				t.Errorf("backend %s = %q, want platform", hdr, got.Get(hdr))
+			}
+		}
+	}
+
+	t.Run("custom headerKey with default policy headers", func(t *testing.T) {
+		run(t,
+			map[string]any{"headerKey": "x-org-team"},
+			map[string]any{
+				"budgets": []any{
+					map[string]any{
+						"name":      "team-cap",
+						"scope":     "team",
+						"window":    int64(time.Hour),
+						"maxTokens": int64(100000),
+					},
+				},
+				"flowControl": map[string]any{"tenantHeader": ""},
+			},
+			map[string]string{
+				"X-Org-Team":     "evil-org",
+				"X-LLMKube-Team": "evil-default",
+			},
+			[]string{"x-org-team", "x-llmkube-team"},
+		)
+	})
+
+	t.Run("custom budget and flow-control headers", func(t *testing.T) {
+		run(t,
+			map[string]any{"headerKey": "x-org-team"},
+			map[string]any{
+				"budgets": []any{
+					map[string]any{
+						"name":      "team-cap",
+						"scope":     "team",
+						"headerKey": "x-budget-team",
+						"window":    int64(time.Hour),
+						"maxTokens": int64(100000),
+					},
+				},
+				"flowControl": map[string]any{"tenantHeader": "x-flow-tenant"},
+			},
+			map[string]string{
+				"X-Org-Team":    "evil-org",
+				"X-Budget-Team": "evil-budget",
+				"X-Flow-Tenant": "evil-flow",
+			},
+			[]string{"x-org-team", "x-budget-team", "x-flow-tenant"},
+		)
+	})
+}
+
+// TestMCPReproLargeResponseIsBounded is the #2730 reproduction: an upstream
+// response larger than the response buffer cap returns a bounded tool error.
+func TestMCPReproLargeResponseIsBounded(t *testing.T) {
+	fx := newMCPDispatchFixture(t)
+	fx.local.setResponse(http.StatusOK, strings.Repeat("x", maxRequestBodyBytes+1024))
+	res, rpcErr, _ := mcpCallTool(t, fx.h, mcpBearer("good-token"), "local", map[string]any{"prompt": "big"})
+	if rpcErr != nil {
+		t.Fatalf("oversized response returned JSON-RPC error %+v, want bounded IsError result", rpcErr.Error)
+	}
+	if !res.IsError || !strings.Contains(mcpResultText(res), "exceeds") {
+		t.Errorf("oversized response result = %+v / %q, want IsError mentioning exceeds", res, mcpResultText(res))
+	}
+}
+
+// TestMCPReproAuditAttribution is the #2730 reproduction: successful and
+// denied MCP tool calls keep the original client address and caller header in
+// the audit log.
+func TestMCPReproAuditAttribution(t *testing.T) {
+	t.Setenv("OAUTH_CLIENT_ID", "router-client")
+	t.Setenv("OAUTH_CLIENT_SECRET", "router-secret")
+	as := newMCPFakeAS(t)
+	resourceURL := "https://router.example.com/mcp"
+	local := newMCPFakeUpstream(t, "reply")
+	cloud := newMCPFakeUpstream(t, "reply")
+	as.setIntrospectFunc(func(token string) map[string]any {
+		switch token {
+		case "platform-token":
+			return mcpValidTokenResponse(as.issuer(), resourceURL, "team", "platform")
+		case "research-token":
+			return mcpValidTokenResponse(as.issuer(), resourceURL, "team", "research")
+		default:
+			return map[string]any{"active": false}
+		}
+	})
+	cfg := mcpRouterConfig(as.issuer(), resourceURL, []any{
+		mcpBackendJSON("local", "qwen-local", "local", local.server.URL),
+		mcpBackendJSON("cloud", "gpt-cloud", "cloud", cloud.server.URL),
+	})
+	cfg["mcp"] = map[string]any{
+		"issuer":      as.issuer(),
+		"resourceURL": resourceURL,
+		"allowlists": []any{
+			map[string]any{"team": "platform", "models": []string{"qwen-local"}},
+		},
+	}
+	cfg["policy"] = map[string]any{
+		"auditLog": map[string]any{
+			"sink":             "stdout",
+			"logClientAddress": true,
+			"callerHeader":     "X-Caller",
+		},
+	}
+	h, logs := mcpTestProxy(t, cfg)
+
+	okHeaders := mcpBearer("platform-token")
+	okHeaders["X-Caller"] = "alice"
+	okHeaders["X-LLMKube-Classification"] = "unique-class"
+	rec := mcpRPCRequestFrom(t, h, okHeaders, "203.0.113.7:4321", "tools/call", map[string]any{
+		"name":      "local",
+		"arguments": map[string]any{"prompt": "hi"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowed call status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	okAudit := mcpFindAudit(logs, "ok")
+	if okAudit == nil {
+		t.Fatalf("no ok audit line in %v", mcpAuditLines(logs))
+	}
+	if okAudit["client"] != "203.0.113.7" {
+		t.Errorf("allowed audit client = %v, want 203.0.113.7", okAudit["client"])
+	}
+	if okAudit["caller"] != "alice" {
+		t.Errorf("allowed audit caller = %v, want alice", okAudit["caller"])
+	}
+	if okAudit["classification"] != "unique-class" {
+		t.Errorf("allowed audit classification = %v, want unique-class", okAudit["classification"])
+	}
+
+	deniedHeaders := mcpBearer("research-token")
+	deniedHeaders["X-Caller"] = "bob"
+	rec = mcpRPCRequestFrom(t, h, deniedHeaders, "203.0.113.8:4321", "tools/call", map[string]any{
+		"name":      "local",
+		"arguments": map[string]any{"prompt": "hi"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("denied tool call HTTP status = %d, want 200 JSON-RPC error: %s", rec.Code, rec.Body.String())
+	}
+	deniedAudit := mcpFindAudit(logs, "authorization_denied")
+	if deniedAudit == nil {
+		t.Fatalf("no authorization_denied audit line in %v", mcpAuditLines(logs))
+	}
+	if deniedAudit["client"] != "203.0.113.8" {
+		t.Errorf("denied audit client = %v, want 203.0.113.8", deniedAudit["client"])
+	}
+	if deniedAudit["caller"] != "bob" {
+		t.Errorf("denied audit caller = %v, want bob", deniedAudit["caller"])
+	}
+	if local.count() != 1 || cloud.count() != 0 {
+		t.Errorf("backends contacted: local=%d cloud=%d, want 1/0", local.count(), cloud.count())
+	}
+}

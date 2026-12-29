@@ -823,7 +823,7 @@ Enabling it requires:
 
 - `issuer`: the authorization server issuer identifier URL;
 - `resourceURL`: the canonical URI clients use to reach this server, such as
-  `https://router.example.com/mcp`;
+  `https://router.example.com/mcp`; its path must be `/mcp`;
 - `credentialsSecretRef`: a Secret with `OAUTH_CLIENT_ID` and
   `OAUTH_CLIENT_SECRET`, injected into the proxy pod as environment variables.
 
@@ -831,8 +831,10 @@ The proxy discovers authorization server metadata from the issuer, requires an
 `introspection_endpoint`, and validates each bearer token by RFC 7662
 introspection with `client_secret_basic`. A token is accepted only when the
 introspection response says `active: true`, its `iss` matches the configured
-issuer when present, its `aud` authorizes `resourceURL`, and it has an `exp`
-in the future. Invalid tokens get `401` with `WWW-Authenticate: Bearer
+issuer when present (a present `iss` must be a non-empty string), its `aud`
+authorizes `resourceURL`, it has an `exp` in the future, and it carries the
+configured `teamClaim` as a non-empty string. Malformed claims are rejected.
+Invalid tokens get `401` with `WWW-Authenticate: Bearer
 error="invalid_token"`; an unavailable authorization server, introspection
 endpoint, or unset client registration fails closed with `500` and contacts no
 backend.
@@ -841,8 +843,8 @@ The proxy serves protected resource metadata (RFC 9728) at
 `/.well-known/oauth-protected-resource` and
 `/.well-known/oauth-protected-resource/mcp`, and the endpoint at `/mcp` as
 stateless Streamable HTTP: POST only (`GET` and `DELETE` return `405` once
-authenticated), JSON responses, and no `Mcp-Session-Id`. Unsafe cross-origin browser requests are
-rejected with `403`.
+authenticated), JSON responses, and no `Mcp-Session-Id`. Unsafe cross-origin
+browser requests are rejected with `403`.
 
 `tools/list` advertises one tool per non-hidden backend, named after the
 backend. Every tool takes a required `prompt` string and an optional `system`
@@ -857,16 +859,22 @@ synthetic request strips hop-by-hop headers, `Authorization`, `Content-Type`,
 `Content-Length`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`, and
 `Mcp-Name`. It writes the value of the token claim named by `teamClaim`
 (default `team`) to the trusted header named by `headerKey` (default
-`x-llmkube-team`), removing any client-supplied value; when the claim is
-absent, the header is removed. That header is what team budgets, flow control,
-and rule matching read on `/mcp`.
+`x-llmkube-team`) and to every header a team-scoped budget or the flow-control
+tenant selector reads, removing any client-supplied value. That header is what
+team budgets, flow control, and rule matching read on `/mcp`. The synthetic request keeps the
+original client address and caller header for audit attribution.
 
 `policy.auth.allowlists` is enforced on `/mcp` only: no entries allows every
 model; with entries, a team not listed is denied (JSON-RPC error and audit
 outcome `authorization_denied`), an entry with no models allows all models for
 that team, and an entry listing models allows only those published model ids.
-Direct `/v1` requests keep ignoring `spec.policy.auth`. Upstream non-2xx
-responses or empty assistant content return a tool result with `isError: true`.
+The allowlist is checked against the tool's model and against every backend
+the synthetic request can dispatch or mirror to; denied backends are skipped,
+and a call denied by the allowlist returns a JSON-RPC error with audit outcome
+`authorization_denied`. Direct `/v1` requests keep ignoring `spec.policy.auth`.
+Upstream non-2xx responses or empty assistant content return a tool result with
+`isError: true`; response buffering is capped at 32 MiB, and a larger
+response returns `isError: true` without growing proxy memory past the cap.
 
 ## Shape compatibility
 

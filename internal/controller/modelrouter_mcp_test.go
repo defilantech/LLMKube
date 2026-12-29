@@ -375,6 +375,13 @@ func TestValidateMCPServer(t *testing.T) {
 			wantField: "spec.mcpServer.resourceURL",
 		},
 		{
+			name: "resourceURL wrong path",
+			mutate: func(mr *inferencev1alpha1.ModelRouter) {
+				mr.Spec.MCPServer.ResourceURL = "https://router.example.com/tenant/mcp"
+			},
+			wantField: "spec.mcpServer.resourceURL",
+		},
+		{
 			name: "invalid headerKey",
 			mutate: func(mr *inferencev1alpha1.ModelRouter) {
 				mr.Spec.MCPServer.HeaderKey = "x team"

@@ -101,14 +101,14 @@ func (a *mcpAuth) verify(ctx context.Context, token string, _ *http.Request) (*a
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.introspect(ctx, meta.IntrospectionEndpoint, clientID, clientSecret, token)
+	resp, err := a.introspect(ctx, meta.IntrospectionEndpoint, clientID, clientSecret, token, a.cfg.TeamClaimOrDefault())
 	if err != nil {
 		return nil, err
 	}
 	if !resp.Active {
 		return nil, fmt.Errorf("%w: token is not active", auth.ErrInvalidToken)
 	}
-	if resp.Issuer != "" && resp.Issuer != a.cfg.Issuer {
+	if resp.IssuerPresent && resp.Issuer != a.cfg.Issuer {
 		return nil, fmt.Errorf("%w: token issuer does not match", auth.ErrInvalidToken)
 	}
 	if !oauthex.MatchesResource(resp.Audiences, a.cfg.ResourceURL) {
@@ -121,32 +121,25 @@ func (a *mcpAuth) verify(ctx context.Context, token string, _ *http.Request) (*a
 	if !expiry.After(time.Now()) {
 		return nil, fmt.Errorf("%w: token expired", auth.ErrInvalidToken)
 	}
-	team := ""
-	if raw, ok := resp.Claims[a.cfg.TeamClaimOrDefault()]; ok {
-		var s string
-		if err := json.Unmarshal(raw, &s); err == nil {
-			team = s
-		}
-	}
 	return &auth.TokenInfo{
 		Scopes:     strings.Fields(resp.Scope),
 		Expiration: expiry,
-		Extra:      map[string]any{"team": team},
+		Extra:      map[string]any{"team": resp.Team},
 	}, nil
 }
 
-// introspectionResponse is the parsed RFC 7662 response. Claims keeps every
-// top-level member so the configured team claim can be read whatever its name.
+// introspectionResponse is the strictly parsed RFC 7662 response.
 type introspectionResponse struct {
-	Active    bool
-	Issuer    string
-	Audiences []string
-	Exp       *int64
-	Scope     string
-	Claims    map[string]json.RawMessage
+	Active        bool
+	Issuer        string
+	IssuerPresent bool
+	Audiences     []string
+	Exp           *int64
+	Scope         string
+	Team          string
 }
 
-func (a *mcpAuth) introspect(ctx context.Context, endpoint, clientID, clientSecret, token string) (*introspectionResponse, error) {
+func (a *mcpAuth) introspect(ctx context.Context, endpoint, clientID, clientSecret, token, teamClaim string) (*introspectionResponse, error) {
 	form := url.Values{"token": {token}, "token_type_hint": {"access_token"}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -169,47 +162,71 @@ func (a *mcpAuth) introspect(ctx context.Context, endpoint, clientID, clientSecr
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("introspection endpoint returned HTTP %d", resp.StatusCode)
 	}
-	return parseIntrospectionResponse(data)
+	return parseIntrospectionResponse(data, teamClaim)
 }
 
-func parseIntrospectionResponse(data []byte) (*introspectionResponse, error) {
+func parseIntrospectionResponse(data []byte, teamClaim string) (*introspectionResponse, error) {
 	var claims map[string]json.RawMessage
 	if err := json.Unmarshal(data, &claims); err != nil {
 		return nil, fmt.Errorf("introspection response is not a JSON object: %w", err)
 	}
-	out := &introspectionResponse{Claims: claims}
+	if claims == nil {
+		return nil, fmt.Errorf("introspection response is not a JSON object")
+	}
+	out := &introspectionResponse{}
 	if raw, ok := claims["active"]; ok {
-		_ = json.Unmarshal(raw, &out.Active)
+		if err := json.Unmarshal(raw, &out.Active); err != nil {
+			return nil, fmt.Errorf("%w: introspection active is not a boolean", auth.ErrInvalidToken)
+		}
 	}
 	if raw, ok := claims["iss"]; ok {
-		_ = json.Unmarshal(raw, &out.Issuer)
+		var iss string
+		if err := json.Unmarshal(raw, &iss); err != nil || iss == "" {
+			return nil, fmt.Errorf("%w: introspection iss must be a non-empty string", auth.ErrInvalidToken)
+		}
+		out.Issuer = iss
+		out.IssuerPresent = true
 	}
 	if raw, ok := claims["exp"]; ok {
 		var exp int64
-		if err := json.Unmarshal(raw, &exp); err == nil {
-			out.Exp = &exp
+		if err := json.Unmarshal(raw, &exp); err != nil {
+			return nil, fmt.Errorf("%w: introspection exp is not an integer", auth.ErrInvalidToken)
 		}
+		out.Exp = &exp
 	}
 	if raw, ok := claims["scope"]; ok {
-		_ = json.Unmarshal(raw, &out.Scope)
+		if err := json.Unmarshal(raw, &out.Scope); err != nil {
+			return nil, fmt.Errorf("%w: introspection scope is not a string", auth.ErrInvalidToken)
+		}
 	}
 	if raw, ok := claims["aud"]; ok {
-		out.Audiences = parseAudience(raw)
+		aud, err := parseAudience(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: introspection aud %v", auth.ErrInvalidToken, err)
+		}
+		out.Audiences = aud
+	}
+	rawTeam, ok := claims[teamClaim]
+	if !ok {
+		return nil, fmt.Errorf("%w: introspection response has no %q claim", auth.ErrInvalidToken, teamClaim)
+	}
+	if err := json.Unmarshal(rawTeam, &out.Team); err != nil || out.Team == "" {
+		return nil, fmt.Errorf("%w: introspection claim %q must be a non-empty string", auth.ErrInvalidToken, teamClaim)
 	}
 	return out, nil
 }
 
-func parseAudience(raw json.RawMessage) []string {
+func parseAudience(raw json.RawMessage) ([]string, error) {
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
 		if s == "" {
-			return nil
+			return nil, nil
 		}
-		return []string{s}
+		return []string{s}, nil
 	}
 	var list []string
 	if err := json.Unmarshal(raw, &list); err == nil {
-		return list
+		return list, nil
 	}
-	return nil
+	return nil, fmt.Errorf("must be a string or an array of strings")
 }

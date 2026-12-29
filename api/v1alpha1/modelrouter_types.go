@@ -1157,9 +1157,9 @@ type MCPServerSpec struct {
 	Issuer string `json:"issuer,omitempty"`
 
 	// ResourceURL is the canonical URI MCP clients use to reach this server
-	// (for example https://router.example.com/mcp). It is published as the
-	// Protected Resource Metadata resource and must match the access token's
-	// audience. Required when Enabled.
+	// (for example https://router.example.com/mcp). Its path must be /mcp.
+	// It is published as the Protected Resource Metadata resource and must
+	// match the access token's audience. Required when Enabled.
 	// +optional
 	ResourceURL string `json:"resourceURL,omitempty"`
 
@@ -1172,13 +1172,15 @@ type MCPServerSpec struct {
 
 	// TeamClaim names the access token claim whose value is mapped onto
 	// HeaderKey for team budgets, flow control, rule matching and
-	// policy.auth.allowlists. Defaults to "team".
+	// policy.auth.allowlists. The token's introspection response must carry
+	// the claim as a non-empty string. Defaults to "team".
 	// +optional
 	TeamClaim string `json:"teamClaim,omitempty"`
 
 	// HeaderKey is the trusted request header the verified TeamClaim value is
-	// written to for team budgets, flow control and rule matching. Defaults to
-	// "x-llmkube-team".
+	// written to for team budgets, flow control and rule matching. On /mcp the
+	// verified value also overwrites every header a team-scoped budget or the
+	// flow-control tenant selector reads. Defaults to "x-llmkube-team".
 	// +optional
 	HeaderKey string `json:"headerKey,omitempty"`
 }

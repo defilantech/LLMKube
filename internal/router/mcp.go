@@ -22,9 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"time"
@@ -36,6 +34,59 @@ import (
 // mcpCapabilityVision is the backend capability that adds the images input
 // to that backend's tool schema.
 const mcpCapabilityVision = "vision"
+
+// errMCPBackendDenied is returned when every dispatch candidate for an MCP
+// tool call was disallowed by the team allowlist.
+var errMCPBackendDenied = errors.New("mcp allowlist denied backend")
+
+// mcpRequestInfoKey carries the original HTTP request metadata into tool
+// handlers for audit attribution.
+type mcpRequestInfoKey struct{}
+
+type mcpRequestInfo struct {
+	remoteAddr string
+	host       string
+}
+
+func withMCPRequestInfo(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := &mcpRequestInfo{remoteAddr: r.RemoteAddr, host: r.Host}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), mcpRequestInfoKey{}, info)))
+	})
+}
+
+func mcpRequestInfoFromContext(ctx context.Context) *mcpRequestInfo {
+	info, _ := ctx.Value(mcpRequestInfoKey{}).(*mcpRequestInfo)
+	return info
+}
+
+// mcpAllowanceKey carries the verified team and allowlists through the
+// synthetic completion request to dispatch and shadow filtering.
+type mcpAllowanceKey struct{}
+
+type mcpAllowance struct {
+	team       string
+	allowlists []TeamModelAllowlist
+}
+
+func withMCPAllowance(ctx context.Context, allowlists []TeamModelAllowlist, team string) context.Context {
+	return context.WithValue(ctx, mcpAllowanceKey{}, &mcpAllowance{team: team, allowlists: allowlists})
+}
+
+func isMCPRequestContext(ctx context.Context) bool {
+	_, ok := ctx.Value(mcpAllowanceKey{}).(*mcpAllowance)
+	return ok
+}
+
+// mcpBackendAllowed reports whether the request's MCP team may reach b.
+// Non-MCP requests have no allowance and are always allowed.
+func mcpBackendAllowed(ctx context.Context, b *Backend) bool {
+	a, ok := ctx.Value(mcpAllowanceKey{}).(*mcpAllowance)
+	if !ok || a == nil {
+		return true
+	}
+	return allowlistAllows(a.allowlists, a.team, publishedID(b))
+}
 
 // mcpToolArgs is the typed input of a backend tool.
 type mcpToolArgs struct {
@@ -75,8 +126,10 @@ func (p *Proxy) mountMCP(mux *http.ServeMux) {
 		ResourceMetadataURL: verifier.resourceMetadataURL(),
 	})(handler)
 	// Cross-origin protection runs outermost so an unsafe browser request is
-	// rejected before token verification.
-	mux.Handle("/mcp", http.NewCrossOriginProtection().Handler(protected))
+	// rejected before token verification; request info is captured before
+	// auth and the streamable handler so tool handlers can attribute audits.
+	guarded := http.NewCrossOriginProtection().Handler(withMCPRequestInfo(protected))
+	mux.Handle("/mcp", guarded)
 }
 
 // newMCPServer builds the stateless MCP server with one tool per non-hidden
@@ -164,11 +217,12 @@ func (p *Proxy) mcpToolHandler(b *Backend) mcp.ToolHandler {
 			}
 		}
 		modelID := publishedID(b)
+		requestInfo := mcpRequestInfoFromContext(ctx)
 		if !allowlistAllows(p.cfg.MCP.Allowlists, team, modelID) {
-			p.auditMCPDenied(b, headers, "authorization_denied")
+			p.auditMCPDenied(requestInfo, b, headers, "authorization_denied")
 			return nil, fmt.Errorf("authorization denied: team %q may not reach model %q", team, modelID)
 		}
-		return p.runMCPToolCall(ctx, b, args, headers, team)
+		return p.runMCPToolCall(ctx, requestInfo, b, args, headers, team)
 	}
 }
 
@@ -201,13 +255,43 @@ func parseMCPToolArgs(raw json.RawMessage, vision bool) (mcpToolArgs, error) {
 	return args, nil
 }
 
+// mcpTeamHeaderKeys returns every request header that team-scoped policy
+// reads on /mcp: headerKey, every team budget's header, and the flow-control
+// tenant header. All are overwritten with the verified claim.
+func (p *Proxy) mcpTeamHeaderKeys() []string {
+	keys := []string{p.cfg.MCP.HeaderKeyOrDefault()}
+	for _, b := range p.cfg.Policy.Budgets {
+		if b.Scope != BudgetScopeTeam {
+			continue
+		}
+		hk := b.HeaderKey
+		if hk == "" {
+			hk = DefaultTeamHeaderKey
+		}
+		keys = append(keys, hk)
+	}
+	if fc := p.cfg.Policy.FlowControl; fc != nil {
+		keys = append(keys, fc.tenantHeader())
+	}
+	seen := make(map[string]bool, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, hk := range keys {
+		hk = strings.ToLower(strings.TrimSpace(hk))
+		if hk == "" || seen[hk] {
+			continue
+		}
+		seen[hk] = true
+		out = append(out, hk)
+	}
+	return out
+}
+
 // mcpToolHeaders builds the headers of the synthetic chat-completion request:
 // inbound headers are kept for rule matching and classification, the OAuth
 // Authorization header is dropped so the access token never reaches a
-// backend, MCP transport headers are dropped, and the verified team claim
-// overwrites any client-supplied value at teamHeader so team budgets and
-// allowlists cannot be spoofed on /mcp.
-func mcpToolHeaders(in http.Header, teamHeader, team string) http.Header {
+// backend, MCP transport headers are dropped, and every team identity header
+// is overwritten with the verified team claim.
+func mcpToolHeaders(in http.Header, teamHeaders []string, team string) http.Header {
 	drop := map[string]bool{
 		"content-type":         true,
 		"accept":               true,
@@ -223,9 +307,11 @@ func mcpToolHeaders(in http.Header, teamHeader, team string) http.Header {
 		}
 		out[k] = append([]string(nil), vals...)
 	}
-	out.Del(teamHeader)
-	if team != "" {
-		out.Set(teamHeader, team)
+	for _, hk := range teamHeaders {
+		out.Del(hk)
+		if team != "" {
+			out.Set(hk, team)
+		}
 	}
 	out.Set("Content-Type", "application/json")
 	return out
@@ -289,13 +375,22 @@ func allowlistAllows(allowlists []TeamModelAllowlist, team, model string) bool {
 	return false
 }
 
-func (p *Proxy) auditMCPDenied(b *Backend, headers http.Header, outcome string) {
+func (p *Proxy) auditMCPDenied(info *mcpRequestInfo, b *Backend, headers http.Header, outcome string) {
 	f := RequestFeatures{
 		Model:          publishedID(b),
 		Classification: strings.ToLower(headers.Get(p.cfg.ClassificationHeader())),
 		TaskComplexity: strings.ToLower(headers.Get("x-llmkube-task-complexity")),
 		Headers:        headerFeatureMap(headers),
 	}
+	f.mcpMetricClassification = p.cfg.classificationMetricLabel(f.Classification)
+	req := &http.Request{RemoteAddr: "", Header: headers}
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	if info != nil {
+		req.RemoteAddr = info.remoteAddr
+	}
+	p.attributeRequest(&f, req)
 	var dec MatchResult
 	elapsed := time.Duration(0)
 	p.audit(f, dec, b, http.StatusForbidden, outcome, elapsed, budgetAudit{})
@@ -314,31 +409,102 @@ func headerFeatureMap(h http.Header) map[string]string {
 
 // runMCPToolCall executes a tool call through handleCompletion so every
 // policy and observability step is the same as a POST /v1/chat/completions.
-func (p *Proxy) runMCPToolCall(ctx context.Context, b *Backend, args mcpToolArgs, headers http.Header, team string) (*mcp.CallToolResult, error) {
+func (p *Proxy) runMCPToolCall(ctx context.Context, info *mcpRequestInfo, b *Backend, args mcpToolArgs, headers http.Header, team string) (*mcp.CallToolResult, error) {
 	body, err := mcpChatRequest(b, args)
 	if err != nil {
 		return nil, err
 	}
-	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-	req.Header = mcpToolHeaders(headers, p.cfg.MCP.HeaderKeyOrDefault(), team)
-	rec := httptest.NewRecorder()
+	reqCtx := withMCPAllowance(ctx, p.cfg.MCP.Allowlists, team)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://router.internal/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.RequestURI = "/v1/chat/completions"
+	req.Header = mcpToolHeaders(headers, p.mcpTeamHeaderKeys(), team)
+	if info != nil {
+		req.RemoteAddr = info.remoteAddr
+		req.Host = info.host
+	}
+	rec := newMCPCaptureResponse(maxRequestBodyBytes)
 	p.handleCompletion("/v1/chat/completions")(rec, req)
-	return mcpResultFromCompletion(rec.Result())
+	if rec.allowlistDenied {
+		text := strings.TrimSpace(rec.body.String())
+		if text == "" {
+			text = "authorization denied: backend not allowed for this team"
+		}
+		return nil, errors.New(text)
+	}
+	return mcpResultFromCompletion(rec)
 }
 
-func mcpResultFromCompletion(resp *http.Response) (*mcp.CallToolResult, error) {
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRequestBodyBytes))
-	if err != nil {
+// mcpCaptureResponse is a bounded http.ResponseWriter for the synthetic
+// completion request: it caps buffered response bytes at limit so an
+// upstream cannot grow proxy memory without bound.
+type mcpCaptureResponse struct {
+	header          http.Header
+	status          int
+	body            bytes.Buffer
+	limit           int
+	truncated       bool
+	allowlistDenied bool
+}
+
+func (w *mcpCaptureResponse) markMCPAllowlistDenied() { w.allowlistDenied = true }
+
+func newMCPCaptureResponse(limit int) *mcpCaptureResponse {
+	return &mcpCaptureResponse{header: make(http.Header), limit: limit}
+}
+
+func (w *mcpCaptureResponse) Header() http.Header { return w.header }
+
+func (w *mcpCaptureResponse) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+
+func (w *mcpCaptureResponse) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.limit <= 0 {
+		_, _ = w.body.Write(p)
+		return len(p), nil
+	}
+	if w.body.Len() >= w.limit {
+		w.truncated = true
+		return len(p), nil
+	}
+	remaining := w.limit - w.body.Len()
+	if len(p) > remaining {
+		_, _ = w.body.Write(p[:remaining])
+		w.truncated = true
+		return len(p), nil
+	}
+	_, _ = w.body.Write(p)
+	return len(p), nil
+}
+
+func (w *mcpCaptureResponse) StatusCode() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+func mcpResultFromCompletion(rec *mcpCaptureResponse) (*mcp.CallToolResult, error) {
+	if rec.truncated {
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "read completion response: " + err.Error()}},
+			Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("completion response exceeds %d bytes", rec.limit)}},
 			IsError: true,
 		}, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	status := rec.StatusCode()
+	data := rec.body.Bytes()
+	if status < 200 || status >= 300 {
 		text := strings.TrimSpace(string(data))
 		if text == "" {
-			text = fmt.Sprintf("router returned HTTP %d", resp.StatusCode)
+			text = fmt.Sprintf("router returned HTTP %d", status)
 		}
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: text}},

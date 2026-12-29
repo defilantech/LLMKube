@@ -82,7 +82,7 @@ func TestValidateMCPResourceURL(t *testing.T) {
 	valid := []string{
 		"https://router.example.com/mcp",
 		"http://router.example.com/mcp",
-		"https://router.example.com",
+		"http://localhost:8080/mcp",
 	}
 	for _, resource := range valid {
 		if err := ValidateMCPResourceURL(resource); err != nil {
@@ -98,6 +98,11 @@ func TestValidateMCPResourceURL(t *testing.T) {
 		"https://user@router.example.com/mcp",
 		"https://router.example.com/mcp?a=b",
 		"https://router.example.com/mcp#x",
+		"https://router.example.com",
+		"https://router.example.com/",
+		"https://router.example.com/mcp/",
+		"https://router.example.com/tenant/mcp",
+		"https://router.example.com/%6dcp",
 	}
 	for _, resource := range invalid {
 		if err := ValidateMCPResourceURL(resource); err == nil {
@@ -172,6 +177,7 @@ func TestConfigValidateMCP(t *testing.T) {
 		{name: "bad issuer", field: "issuer", value: "http://auth.example.com"},
 		{name: "missing resourceURL", field: "resourceURL", value: ""},
 		{name: "bad resourceURL", field: "resourceURL", value: "/mcp"},
+		{name: "resourceURL wrong path", field: "resourceURL", value: "https://router.example.com/tenant/mcp"},
 		{name: "bad headerKey", field: "headerKey", value: "x team"},
 		{name: "credential headerKey", field: "headerKey", value: "authorization"},
 		{name: "whitespace teamClaim", field: "teamClaim", value: " team"},
