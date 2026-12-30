@@ -445,6 +445,38 @@ build-metal-agent: fmt vet ## Build Metal agent for macOS (requires macOS).
 		-ldflags "-X main.Version=$(METAL_AGENT_VERSION) -X main.GitCommit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) -X main.BuildDate=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)" \
 		-o bin/llmkube-metal-agent ./cmd/metal-agent
 
+# LLMKUBE_VM_PAYLOAD is where the darwin/arm64 agent's llmkube_vm_embed build
+# embeds the VM guest kernel and init from (pkg/vm/payload_embed.go).
+# Generated, never committed.
+LLMKUBE_VM_PAYLOAD ?= pkg/vm/payload
+# LLMKUBE_VM_KERNEL is the guest kernel make vm-payload embeds.
+LLMKUBE_VM_KERNEL ?= bin/llmkube-vm-kernel
+
+.PHONY: build-llmkube-vm-kernel
+build-llmkube-vm-kernel: ## Build the VM guest kernel into $(LLMKUBE_VM_KERNEL) (requires Docker; the build runs in a linux/arm64 container).
+	hack/build-llmkube-vm-guest.sh kernel $(LLMKUBE_VM_KERNEL)
+
+.PHONY: build-llmkube-vm-image
+build-llmkube-vm-image: ## Build the default spec.executor vz llama.cpp image as an OCI layout in bin/llmkube-llama-mtlv-oci (requires Docker buildx).
+	hack/build-llmkube-vm-guest.sh image bin/llmkube-llama-mtlv-oci
+
+.PHONY: vm-payload
+vm-payload: ## Stage the VM guest init and $(LLMKUBE_VM_KERNEL) in $(LLMKUBE_VM_PAYLOAD) for the llmkube_vm_embed build.
+	@test -f $(LLMKUBE_VM_KERNEL) || { echo "$(LLMKUBE_VM_KERNEL) not found: run make build-llmkube-vm-kernel" >&2; exit 1; }
+	mkdir -p bin $(LLMKUBE_VM_PAYLOAD)
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o bin/llmkube-vm-init ./pkg/vm/guestinit
+	gzip -9 -n -c bin/llmkube-vm-init > $(LLMKUBE_VM_PAYLOAD)/llmkube-vm-init.gz
+	gzip -9 -n -c $(LLMKUBE_VM_KERNEL) > $(LLMKUBE_VM_PAYLOAD)/llmkube-vm-kernel.gz
+
+.PHONY: build-metal-agent-vm
+build-metal-agent-vm: vm-payload ## Build the darwin/arm64 Metal agent with the VM guest embedded, ad-hoc signed with the virtualization entitlement (requires macOS).
+	@echo "Building Metal agent with the VM guest ($(METAL_AGENT_VERSION))..."
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+		go build -tags llmkube_vm_embed \
+		-ldflags "-X main.Version=$(METAL_AGENT_VERSION) -X main.GitCommit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) -X main.BuildDate=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)" \
+		-o bin/llmkube-metal-agent ./cmd/metal-agent
+	codesign --force --sign - --options runtime --entitlements pkg/vm/vz.entitlements bin/llmkube-metal-agent
+
 # LLMKUBE_METAL_AGENT_LABEL is the launchd service label for metal-agent.
 LLMKUBE_METAL_AGENT_LABEL ?= com.llmkube.metal-agent
 

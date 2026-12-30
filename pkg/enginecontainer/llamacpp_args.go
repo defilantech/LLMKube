@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package enginecontainer
 
 import (
 	"errors"
@@ -28,20 +28,8 @@ import (
 // Argument builders for the llama.cpp runtime. Each helper takes the current
 // args slice plus the relevant CRD field and returns the appended slice (or
 // the unchanged slice when the field is unset or not applicable). Kept as
-// free functions so they are trivially testable in isolation and can be
-// composed in any order from the deployment builder.
-
-// needsOffloadMemoryWarning returns true when llama.cpp hybrid-offload flags
-// (MoeCPUOffload, NoKvOffload) are set but no host RAM budget has been given
-// via resources.memory / resources.hostMemory. In that case the controller
-// emits a warning event so users are not surprised by pods getting OOM-killed
-// under offloaded weights.
-func needsOffloadMemoryWarning(isvc *inferencev1alpha1.InferenceService) bool {
-	needsRAM := (isvc.Spec.MoeCPUOffload != nil && *isvc.Spec.MoeCPUOffload) ||
-		(isvc.Spec.NoKvOffload != nil && *isvc.Spec.NoKvOffload)
-	memorySet := isvc.Spec.Resources != nil && (isvc.Spec.Resources.Memory != "" || isvc.Spec.Resources.HostMemory != "")
-	return needsRAM && !memorySet
-}
+// free functions so they are testable in isolation and composed in one order
+// by LlamaCppArgs.
 
 func appendContextSizeArgs(args []string, contextSize *int32) []string {
 	if contextSize != nil && *contextSize > 0 {
@@ -50,13 +38,14 @@ func appendContextSizeArgs(args []string, contextSize *int32) []string {
 	return args
 }
 
-func appendRopeScalingArgs(args []string, rope *inferencev1alpha1.RopeScalingSpec, extraArgs []string) ([]string, error) {
+func appendRopeScalingArgs(args []string, rope *inferencev1alpha1.RopeScalingSpec,
+	extraArgs []string) ([]string, error) {
 	if rope == nil || rope.Type == "" {
 		return args, nil
 	}
 	// extraArgs has precedence: if the user already pinned --rope-scaling,
 	// defer the whole block so we never double-set or fight their override.
-	if hasMatchingExtraArg(extraArgs, "rope-scaling") {
+	if HasFlag(extraArgs, "rope-scaling") {
 		return args, errors.New("spec.ropeScaling is set but `--rope-scaling` is already defined in spec.ExtraArgs, skipping")
 	}
 	args = append(args, "--rope-scaling", string(rope.Type))
@@ -72,8 +61,9 @@ func appendRopeScalingArgs(args []string, rope *inferencev1alpha1.RopeScalingSpe
 func appendParallelSlotsArgs(args []string, parallelSlots *int32, extraArgs []string) ([]string, error) {
 	// NOTE(#339): extra args has precedence.
 	if parallelSlots != nil && *parallelSlots >= 1 {
-		if hasMatchingExtraArg(extraArgs, "parallel") {
-			return args, errors.New("spec.parallelSlots is enabled but `--parallel` is already defined in spec.ExtraArgs, skipping")
+		if HasFlag(extraArgs, "parallel") {
+			return args, errors.New(
+				"spec.parallelSlots is enabled but `--parallel` is already defined in spec.ExtraArgs, skipping")
 		}
 		return append(args, "--parallel", fmt.Sprintf("%d", *parallelSlots)), nil
 	}
@@ -104,11 +94,11 @@ func appendCacheTypeArgs(args []string, cacheTypeK string, cacheTypeV string) []
 	return args
 }
 
-// resolveCacheType returns the custom cache type when set, otherwise the
+// ResolveCacheType returns the custom cache type when set, otherwise the
 // enum-validated standard value. Lets users opt into fork-specific cache types
 // (TurboQuant turbo3/turbo4, etc.) without expanding the CRD enum, while
 // keeping the standard fields discoverable for the common case.
-func resolveCacheType(custom, standard string) string {
+func ResolveCacheType(custom, standard string) string {
 	if custom != "" {
 		return custom
 	}
@@ -176,11 +166,12 @@ func appendNoWarmupArgs(args []string, noWarmup *bool) []string {
 // comma (FNAME[,FNAME...]) and on colon (FNAME:SCALE), so paths cannot
 // contain those characters. extraArgs owns the adapter flags when it already
 // carries --lora or --lora-scaled.
-func appendLlamaCppLoraArgs(args []string, adapters []inferencev1alpha1.LlamaCppLoRAAdapter, extraArgs []string) []string {
+func appendLlamaCppLoraArgs(args []string, adapters []inferencev1alpha1.LlamaCppLoRAAdapter,
+	extraArgs []string) []string {
 	if len(adapters) == 0 {
 		return args
 	}
-	if hasMatchingExtraArg(extraArgs, "lora") || hasMatchingExtraArg(extraArgs, "lora-scaled") {
+	if HasFlag(extraArgs, "lora") || HasFlag(extraArgs, "lora-scaled") {
 		return args
 	}
 	for _, adapter := range adapters {
@@ -210,29 +201,29 @@ func appendLlamaCppLoraArgs(args []string, adapters []inferencev1alpha1.LlamaCpp
 // A --pooling in extraArgs still wins.
 func appendModeArgs(args []string, mode string, extraArgs []string, defaultPooling string) []string {
 	switch mode {
-	case servingModeRerank:
-		if !hasMatchingExtraArg(extraArgs, "reranking") {
+	case inferencev1alpha1.ServingModeRerank:
+		if !HasFlag(extraArgs, "reranking") {
 			args = append(args, "--reranking")
 		}
-		if !hasMatchingExtraArg(extraArgs, "embedding") {
+		if !HasFlag(extraArgs, "embedding") {
 			args = append(args, "--embedding")
 		}
-		if !hasMatchingExtraArg(extraArgs, "pooling") {
+		if !HasFlag(extraArgs, "pooling") {
 			args = append(args, "--pooling", "rank")
 		}
-		if !hasMatchingExtraArg(extraArgs, "cache-ram") {
+		if !HasFlag(extraArgs, "cache-ram") {
 			args = append(args, "--cache-ram", "0")
 		}
-	case servingModeEmbedding:
-		if !hasMatchingExtraArg(extraArgs, "embedding") {
+	case inferencev1alpha1.ServingModeEmbedding:
+		if !HasFlag(extraArgs, "embedding") {
 			args = append(args, "--embedding")
 		}
 		// Leave pooling to GGUF metadata, matching the other runtime arg
 		// builder, unless the GGUF has none.
-		if defaultPooling != "" && !hasMatchingExtraArg(extraArgs, "pooling") {
+		if defaultPooling != "" && !HasFlag(extraArgs, "pooling") {
 			args = append(args, "--pooling", defaultPooling)
 		}
-		if !hasMatchingExtraArg(extraArgs, "cache-ram") {
+		if !HasFlag(extraArgs, "cache-ram") {
 			args = append(args, "--cache-ram", "0")
 		}
 	}
@@ -281,10 +272,10 @@ func resolveSpecType(t inferencev1alpha1.SpeculativeDecodingType) string {
 	return string(t)
 }
 
-// specTypeNeedsDraftWeights reports whether a resolved --spec-type value
-// requires -md. Exported-shaped helper so the storage side (deployment
-// builder) and the arg side cannot drift on the answer.
-func specTypeNeedsDraftWeights(t inferencev1alpha1.SpeculativeDecodingType) bool {
+// SpecTypeNeedsDraftWeights reports whether a resolved --spec-type value
+// requires -md. Exported so the storage side (deployment builder) and the arg
+// side cannot drift on the answer.
+func SpecTypeNeedsDraftWeights(t inferencev1alpha1.SpeculativeDecodingType) bool {
 	_, ok := draftWeightSpecTypes[resolveSpecType(t)]
 	return ok
 }
@@ -302,7 +293,7 @@ func appendSpeculativeDecodingArgs(
 		return args
 	}
 	args = append(args, "--spec-type", specType)
-	if specTypeNeedsDraftWeights(spec.Type) && draftPath != "" {
+	if SpecTypeNeedsDraftWeights(spec.Type) && draftPath != "" {
 		args = append(args, "-md", draftPath)
 	}
 	if spec.NDraftMax != nil && *spec.NDraftMax > 0 {
@@ -335,7 +326,7 @@ func appendMmprojArgs(args []string, mmprojPath string, extraArgs []string) []st
 	if mmprojPath == "" {
 		return args
 	}
-	if hasMatchingExtraArg(extraArgs, "mmproj") {
+	if HasFlag(extraArgs, "mmproj") {
 		return args
 	}
 	return append(args, "--mmproj", mmprojPath)

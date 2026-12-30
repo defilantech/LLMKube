@@ -707,6 +707,24 @@ type InferenceServiceSpec struct {
 	// +optional
 	Runtime string `json:"runtime,omitempty"`
 
+	// Executor selects what runs the engine on a metal-agent host.
+	// "native" (default): the engine runs as a process on the host.
+	// "vz": the agent runs the engine's container image in a Linux VM built on
+	// macOS's Virtualization.framework, with the Mac's Metal GPU attached
+	// through a virtio-gpu device, the way a kubelet runs a Pod: the same image,
+	// command, args and env, with the model file's directory shared read-only
+	// and no network interface. The VM packages the engine; it is not a
+	// security boundary. spec.image defaults to LLMKube's llama.cpp build with
+	// the Linux Metal (mtlv) backend. spec.resources.cpu and
+	// spec.resources.memory size the VM. "vz" needs a Model with
+	// hardware.accelerator: metal and macOS 27 on Apple silicon, and serves
+	// runtime llamacpp only. Experimental: the metal-agent runs it only when
+	// started with --enable-experimental-vz.
+	// +kubebuilder:validation:Enum=native;vz
+	// +kubebuilder:default=native
+	// +optional
+	Executor string `json:"executor,omitempty"`
+
 	// Mode selects how the model is served: "chat" (default) for
 	// chat/completion, "embedding" for /v1/embeddings, "rerank" for /v1/rerank.
 	// For the llamacpp runtime it auto-appends the required flags (embedding ->

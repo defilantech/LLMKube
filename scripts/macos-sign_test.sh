@@ -45,7 +45,7 @@ case "$sub" in
       case "$1" in
         --p12-file) cp "$2" "$CAP/p12"; perm_of "$2" >"$CAP/p12.perm"; echo "$2" >"$CAP/p12.path"; shift 2 ;;
         --p12-password-file) cp "$2" "$CAP/password"; perm_of "$2" >"$CAP/password.perm"; shift 2 ;;
-        --binary-identifier|--code-signature-flags) shift 2 ;;
+        --binary-identifier|--code-signature-flags|--entitlements-xml-file) shift 2 ;;
         --for-notarization) shift ;;
         *) printf 'SIGNED' >>"$1"; shift ;;
       esac
@@ -98,7 +98,7 @@ hook() {
   shift
   OUT="$(env -u MACOS_SIGN_P12 -u MACOS_SIGN_PASSWORD -u MACOS_NOTARY_KEY \
     -u MACOS_NOTARY_KEY_ID -u MACOS_NOTARY_ISSUER_ID -u MACOS_SIGNING_REQUIRED \
-    -u MACHOPLIST -u RCODESIGN -u GOOS -u GOARCH \
+    -u MACHOPLIST -u RCODESIGN -u GOOS -u GOARCH -u MACOS_SIGN_ENTITLEMENTS \
     PATH="$STUB:$PATH" CAP="$CAP" MACHOPLIST="$STUB/machoplist" \
     ${envs[@]+"${envs[@]}"} bash "$HOOK" "$@" 2>&1)" && CODE=0 || CODE=$?
 }
@@ -172,6 +172,17 @@ else
   fail "no template: signed with the identifier, no plist embedded" "exit $CODE, machoplist '$(calls machoplist)', rcodesign '$(calls rcodesign)'"
 fi
 
+# --- entitlements (llmkube-vm): signed in, ad hoc -----------------------------
+bin="$(new_bin)"
+ent="$WORK/vz.entitlements"
+printf '<plist/>' >"$ent"
+hook MACOS_SIGN_ENTITLEMENTS="$ent" -- darwin "$bin" 1.2.3 dev.llmkube.vm
+if [[ $CODE == 0 && "$(calls rcodesign)" == "sign --binary-identifier dev.llmkube.vm --code-signature-flags runtime --entitlements-xml-file $ent $bin" ]]; then
+  pass "entitlements: signed into the binary"
+else
+  fail "entitlements: signed into the binary" "exit $CODE, rcodesign '$(calls rcodesign)'"
+fi
+
 # --- MACHOPLIST unset: go run fallback, host GOOS/GOARCH ------------------------
 bin="$(new_bin)"
 hook GOOS=darwin GOARCH=arm64 MACHOPLIST= -- darwin "$bin" 1.2.3 dev.llmkube.metal-agent "$TEMPLATE"
@@ -203,6 +214,7 @@ misconfig() {
   fi
 }
 misconfig "P12 without a password fails" "MACOS_SIGN_PASSWORD" MACOS_SIGN_P12="$P12_B64"
+misconfig "missing entitlements file fails" "entitlements file" MACOS_SIGN_ENTITLEMENTS="$WORK/no-such.entitlements"
 misconfig "password without a P12 fails" "MACOS_SIGN_P12" MACOS_SIGN_PASSWORD="$PASSWORD"
 misconfig "P12 with rcodesign missing fails" "rcodesign" \
   RCODESIGN=rcodesign-not-installed "${SIGN[@]}"

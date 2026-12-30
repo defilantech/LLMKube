@@ -48,6 +48,7 @@ import (
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 	llmkubemetrics "github.com/defilantech/llmkube/internal/metrics"
+	"github.com/defilantech/llmkube/pkg/enginecontainer"
 )
 
 type InferenceServiceReconciler struct {
@@ -560,7 +561,7 @@ func draftWeightsRefFor(isvc *inferencev1alpha1.InferenceService) (string, strin
 		}
 	}
 	sd := isvc.Spec.SpeculativeDecoding
-	if sd != nil && specTypeNeedsDraftWeights(sd.Type) && sd.DraftModelRef != "" {
+	if sd != nil && enginecontainer.SpecTypeNeedsDraftWeights(sd.Type) && sd.DraftModelRef != "" {
 		return sd.DraftModelRef, "spec.speculativeDecoding.draftModelRef"
 	}
 	return "", ""
@@ -1335,6 +1336,11 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 	if err := validateRuntimePlacement(isvc, model); err != nil {
 		log.Info("Rejecting InferenceService with a metal-only runtime off Metal", "reason", err.Error())
 		result, updateErr := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "", fmt.Sprintf("Invalid runtime: %v", err), nil)
+		return nil, replicaCounts{}, nil, &result, updateErr
+	}
+	if err := validateExecutorPlacement(isvc, model); err != nil {
+		log.Info("Rejecting InferenceService with spec.executor vz off Metal", "reason", err.Error())
+		result, updateErr := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "", fmt.Sprintf("Invalid executor: %v", err), nil)
 		return nil, replicaCounts{}, nil, &result, updateErr
 	}
 

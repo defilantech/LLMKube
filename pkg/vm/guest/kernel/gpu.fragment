@@ -1,0 +1,4 @@
+# Metal virtio-gpu device: the stock virtio-gpu DRM driver (CONFIG_DRM is already y in cz's config).
+DRM
+DRM_VIRTIO_GPU
+DRM_VIRTIO_GPU_KMS

@@ -18,10 +18,11 @@ const (
 
 // startAdoption adopts the engines a previous agent process left running and
 // seeds the watcher with their keys, so its first poll stops an adopted engine
-// whose service this agent no longer watches. Start calls it before the
-// watcher runs.
+// whose service this agent no longer watches, and removes guest kernels an
+// earlier agent version extracted. Start calls it before the watcher runs.
 func (a *MetalAgent) startAdoption(ctx context.Context) map[string]bool {
 	adopted := a.adoptEngines(ctx)
+	a.removeStaleVMKernels()
 	if a.watcher != nil {
 		a.watcher.SeedSeen(adopted)
 	}

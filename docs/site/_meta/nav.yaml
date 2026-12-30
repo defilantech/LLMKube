@@ -83,6 +83,9 @@ sections:
       - label: macOS Metal Agent
         slug: guides/macos-metal
         file: guides/macos-metal.md
+      - label: The vz Executor on Metal
+        slug: guides/macos-vz-executor
+        file: guides/macos-vz-executor.md
       - label: Linux Host Agent (experimental)
         slug: guides/linux-host-agent
         file: guides/linux-host-agent/index.md

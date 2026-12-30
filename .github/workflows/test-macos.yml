@@ -16,6 +16,7 @@ on:
       - main
     paths:
       - 'pkg/agent/**'
+      - 'pkg/vm/**'
       - 'cmd/metal-agent/**'
       - 'internal/machoplist/**'
       # The sudoers fragment the darwin power tests render with make and
@@ -30,6 +31,7 @@ on:
   pull_request:
     paths:
       - 'pkg/agent/**'
+      - 'pkg/vm/**'
       - 'cmd/metal-agent/**'
       - 'internal/machoplist/**'
       - 'deployment/macos/**'
@@ -72,7 +74,8 @@ jobs:
         # Once, before any step builds; retried on network errors only (#2380).
         run: hack/go-mod-download.sh
 
-      # The packages with darwin-only tests (pkg/agent, internal/machoplist)
+      # The packages with darwin-only tests (pkg/agent, pkg/vm,
+      # internal/machoplist)
       # and the rest of the metal-agent: pkg/agent's subpackages and the
       # command. -count=1 because setup-go restores the build cache, cached
       # test results included. -race because the agent's
@@ -85,7 +88,7 @@ jobs:
         shell: bash
         run: |
           go test -race -count=1 -json \
-            ./pkg/agent/... ./cmd/metal-agent/... ./internal/machoplist/... 2>&1 \
+            ./pkg/agent/... ./pkg/vm/... ./cmd/metal-agent/... ./internal/machoplist/... 2>&1 \
             | tee test-report-macos.jsonl | hack/go-test-report.sh stream
 
       # Where the time went, as in the Tests workflow. Runs after a failure

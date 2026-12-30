@@ -81,6 +81,10 @@ type MemoryEstimate struct {
 	// KV term was computed, and is included in TotalBytes.
 	RecurrentStateBytes uint64
 
+	// VMGuestBytes is the guest memory of a spec.executor vz service's VM
+	// (withVMGuestMemory), included in TotalBytes; zero for a native engine.
+	VMGuestBytes uint64
+
 	// KVCacheNotCounted, when set, says why TotalBytes holds no KV-cache
 	// term although the service asks for more than the default context:
 	// the attention shape was in neither the Model status nor a GGUF

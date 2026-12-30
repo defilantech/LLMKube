@@ -14,6 +14,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/enginecontainer"
 )
 
 // llamaCppLog is a package-level logger used for construction-time warnings from
@@ -87,108 +88,30 @@ func (b *LlamaCppBackend) NeedsModelInit() bool     { return true }
 func (b *LlamaCppBackend) DefaultHPAMetric() string { return "llamacpp:requests_processing" }
 
 func (b *LlamaCppBackend) BuildArgs(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, modelPath string, draftPath string, port int32) []string {
-	args := []string{
-		"--model", modelPath,
-		"--port", fmt.Sprintf("%d", port),
-	}
-
-	// BindAddress: default "::" (dual-stack wildcard, #972/#973). Skip if
-	// user already set --host in extraArgs (extraArgs wins).
-	if !hasMatchingExtraArg(isvc.Spec.ExtraArgs, "host") {
-		bindAddr := "::"
-		if isvc.Spec.BindAddress != "" {
-			bindAddr = isvc.Spec.BindAddress
-		}
-		args = append(args, "--host", bindAddr)
-	}
-
-	// --alias: report a clean model ID from /v1/models instead of the on-disk
-	// path, matching the SGLang backend's --served-model-name (#1894). Without
-	// it llama.cpp reports the namespaced file path, which Open WebUI and other
-	// OpenAI clients show verbatim, and which changes when a service moves
-	// namespace. Skip if the user already set --alias in extraArgs.
-	if servedName := servedModelName(isvc, model); servedName != "" && !hasMatchingExtraArg(isvc.Spec.ExtraArgs, "alias") {
-		args = append(args, "--alias", servedName)
-	}
-
-	gpuCount := resolveGPUCount(isvc, model)
-
-	if hasGPUPresent(isvc, model) {
-		layers := int32(99)
-		if model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil && model.Spec.Hardware.GPU.Layers > 0 {
-			layers = model.Spec.Hardware.GPU.Layers
-		} else if model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil && model.Spec.Hardware.GPU.Layers == -1 {
-			layers = 99
-		}
-		args = append(args, "--n-gpu-layers", fmt.Sprintf("%d", layers))
-
-		if gpuCount > 1 {
-			var sharding *inferencev1alpha1.GPUShardingSpec
-			if model.Spec.Hardware != nil && model.Spec.Hardware.GPU != nil {
-				sharding = model.Spec.Hardware.GPU.Sharding
-			}
-			splitMode := resolveSplitMode(sharding)
-			args = append(args, "--split-mode", splitMode)
-
-			// --tensor-split ratios only apply to layer/row modes, not none.
-			if splitMode != splitModeNone {
-				tensorSplit := calculateTensorSplit(gpuCount, sharding)
-				args = append(args, "--tensor-split", tensorSplit)
-			}
-		}
-	}
-
-	var err error
-
-	args = appendContextSizeArgs(args, isvc.Spec.ContextSize)
-	args, err = appendRopeScalingArgs(args, isvc.Spec.RopeScaling, isvc.Spec.ExtraArgs)
-	if err != nil {
-		llamaCppLog.Info(
-			err.Error(),
-			"inferenceService", isvc.Name,
-			"namespace", isvc.Namespace,
-		)
-	}
-	args, err = appendParallelSlotsArgs(args, isvc.Spec.ParallelSlots, isvc.Spec.ExtraArgs)
-	if err != nil {
-		llamaCppLog.Info(
-			err.Error(),
-			"inferenceService", isvc.Name,
-			"namespace", isvc.Namespace,
-		)
-	}
-	args = appendFlashAttentionArgs(args, isvc.Spec.FlashAttention, hasGPUPresent(isvc, model))
-	args = appendJinjaArgs(args, isvc.Spec.Jinja)
-	args = appendCacheTypeArgs(args, resolveCacheType(isvc.Spec.CacheTypeCustomK, isvc.Spec.CacheTypeK), resolveCacheType(isvc.Spec.CacheTypeCustomV, isvc.Spec.CacheTypeV))
-	args = appendMoeCPUOffloadArgs(args, isvc.Spec.MoeCPUOffload)
-	args = appendMoeCPULayersArgs(args, isvc.Spec.MoeCPULayers)
-	args = appendNoKvOffloadArgs(args, isvc.Spec.NoKvOffload)
-	args = appendTensorOverrideArgs(args, isvc.Spec.TensorOverrides)
-	args = appendBatchSizeArgs(args, isvc.Spec.BatchSize)
-	args = appendUBatchSizeArgs(args, isvc.Spec.UBatchSize)
-	args = appendNoWarmupArgs(args, isvc.Spec.NoWarmup)
 	draftPath, mmprojPath := resolveStagedCompanions(isvc, model, modelPath, draftPath)
-
-	args = appendSpeculativeDecodingArgs(args, isvc.Spec.SpeculativeDecoding, draftPath)
-	args = appendReasoningBudgetArgs(args, isvc.Spec.ReasoningBudget, isvc.Spec.ReasoningBudgetMessage)
-	args = appendMmprojArgs(args, mmprojPath, isvc.Spec.ExtraArgs)
-	args = appendMetadataOverrideArgs(args, isvc.Spec.MetadataOverrides)
-	args = appendModeArgs(args, isvc.Spec.Mode, isvc.Spec.ExtraArgs, embeddingPoolingDefault(model, isvc.Spec.MetadataOverrides))
-	args = appendLlamaCppLoraArgs(args, isvc.Spec.LoraAdapters, isvc.Spec.ExtraArgs)
-	if len(isvc.Spec.ExtraArgs) > 0 {
-		args = append(args, isvc.Spec.ExtraArgs...)
+	gpu := enginecontainer.GPU{Present: hasGPUPresent(isvc, model), Count: resolveGPUCount(isvc, model)}
+	args, warnings := enginecontainer.LlamaCppArgs(isvc, model, modelPath, draftPath, mmprojPath, gpu,
+		enginecontainer.Listener{Port: port})
+	for _, warning := range warnings {
+		llamaCppLog.Info(
+			warning.Error(),
+			"inferenceService", isvc.Name,
+			"namespace", isvc.Namespace,
+		)
 	}
-
-	// Enable Prometheus metrics endpoint on llama.cpp, unless the user already
-	// asked for it in ExtraArgs. Appending unconditionally emitted
-	// "--metrics --metrics" (#1384); llama.cpp tolerates the repeat, but the
-	// operator should not be delegating its own flag decisions to the
-	// runtime's last-flag-wins semantics.
-	if !hasMatchingExtraArg(isvc.Spec.ExtraArgs, "metrics") {
-		args = append(args, "--metrics")
-	}
-
 	return args
+}
+
+// needsOffloadMemoryWarning returns true when llama.cpp hybrid-offload flags
+// (MoeCPUOffload, NoKvOffload) are set but no host RAM budget has been given
+// via resources.memory / resources.hostMemory. In that case the controller
+// emits a warning event so users are not surprised by pods getting OOM-killed
+// under offloaded weights.
+func needsOffloadMemoryWarning(isvc *inferencev1alpha1.InferenceService) bool {
+	needsRAM := (isvc.Spec.MoeCPUOffload != nil && *isvc.Spec.MoeCPUOffload) ||
+		(isvc.Spec.NoKvOffload != nil && *isvc.Spec.NoKvOffload)
+	memorySet := isvc.Spec.Resources != nil && (isvc.Spec.Resources.Memory != "" || isvc.Spec.Resources.HostMemory != "")
+	return needsRAM && !memorySet
 }
 
 // resolveStagedCompanions resolves the absolute in-container paths of the two

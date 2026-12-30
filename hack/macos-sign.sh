@@ -19,6 +19,8 @@
 #                           binary is ad-hoc signed (it runs, but Gatekeeper
 #                           treats it as unidentified).
 #   MACOS_SIGN_PASSWORD     password for the .p12; required with it.
+#   MACOS_SIGN_ENTITLEMENTS entitlements plist signed into the binary (llmkube-vm's
+#                           com.apple.security.virtualization); unset signs none.
 #   MACHOPLIST              prebuilt machoplist binary (the release builds it
 #                           once in a before hook); unset: go run ./cmd/machoplist.
 #   RCODESIGN               rcodesign to use (default: rcodesign on PATH).
@@ -53,6 +55,10 @@ os="$1" bin="$2" version="${3#v}" identifier="$4" template="${5:-}"
 [[ -f "$bin" ]] || die "binary $bin not found"
 [[ "$identifier" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "identifier '$identifier' is not a reverse-DNS bundle identifier"
 [[ -z "$template" || -f "$template" ]] || die "Info.plist template $template not found"
+entitlements="${MACOS_SIGN_ENTITLEMENTS:-}"
+[[ -z "$entitlements" || -f "$entitlements" ]] || die "entitlements file $entitlements not found"
+entitlement_args=()
+[[ -z "$entitlements" ]] || entitlement_args=(--entitlements-xml-file "$entitlements")
 # CFBundleVersion and CFBundleShortVersionString take at most three
 # dot-separated integers, so a pre-release or snapshot version (0.11.0-rc.1,
 # 0.10.11-SNAPSHOT-6b120c8) is embedded as its release part. The check also
@@ -121,7 +127,8 @@ if [[ -n "$template" ]]; then
 fi
 
 if [[ -z "$p12" ]]; then
-  rc sign --binary-identifier "$identifier" --code-signature-flags runtime "$bin"
+  rc sign --binary-identifier "$identifier" --code-signature-flags runtime \
+    ${entitlement_args[@]+"${entitlement_args[@]}"} "$bin"
   log "MACOS_SIGN_P12 not set: ad-hoc signed $bin as $identifier (not notarized)"
   exit 0
 fi
@@ -131,6 +138,7 @@ decode_secret MACOS_SIGN_P12 "$work/cert.p12"
 rc_hint="rcodesign 0.29.0 reports an AES-encrypted .p12 (the OpenSSL 3 default) as an incorrect password; \
 re-encode it with openssl pkcs12 -legacy, see \"rcodesign rejects the .p12\" in docs/contributing/macos-signing.md"
 rc sign --p12-file "$work/cert.p12" --p12-password-file "$work/p12.password" \
-  --binary-identifier "$identifier" --code-signature-flags runtime --for-notarization "$bin"
+  --binary-identifier "$identifier" --code-signature-flags runtime --for-notarization \
+  ${entitlement_args[@]+"${entitlement_args[@]}"} "$bin"
 rm -f "$work/cert.p12" "$work/p12.password"
 log "signed $bin as $identifier with the Developer ID certificate (hack/macos-notarize.sh notarizes it after the release)"

@@ -1,0 +1,8 @@
+pkg/vm contains a Go port of the Metal virtio-gpu device and executor from
+metal-virtio, and its guest library and llama.cpp patch under pkg/vm/guest.
+
+metal-virtio
+Copyright 2026 Christopher Maher
+
+This product includes software developed by Christopher Maher
+(https://github.com/Defilan/metal-virtio).

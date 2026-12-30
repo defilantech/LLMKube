@@ -200,6 +200,10 @@ type ExecutorConfig struct {
 	// llamacpp and other runtimes.
 	HotCacheMaxSize string
 
+	// VMEngine is the engine container of a spec.executor vz service, which
+	// VMExecutor runs; nil for a native engine.
+	VMEngine *VMEngineSpec
+
 	// PagedSSDCacheMaxSize maps to oMLX --paged-ssd-cache-max-size. A string
 	// value like "200GB" or "500GB". Only meaningful for the omlx runtime;
 	// ignored by llamacpp and other runtimes.

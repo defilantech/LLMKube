@@ -31,6 +31,7 @@ import (
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 	"github.com/defilantech/llmkube/pkg/apiutil"
+	"github.com/defilantech/llmkube/pkg/enginecontainer"
 )
 
 // Deployment construction. Turns an InferenceService + Model pair into the
@@ -628,38 +629,24 @@ func stagedModelEnv(modelPath string, sc modelStorageConfig) []corev1.EnvVar {
 	}
 }
 
-// setCommandAndArgs resolves the container's entrypoint and argv. A custom
-// entrypoint owns its args, but only where the runtime would otherwise have
-// injected its own CLI: a bring-your-own launcher (e.g. a tuned vLLM image
-// whose entrypoint dispatches serving modes) must not be handed
-// `vllm serve <model> --host …`, so honor spec.args verbatim — then still
-// append spec.extraArgs, the documented escape hatch — and let a custom-image
-// server run under a native runtime purely to inherit its idle probe and
-// metrics scraping without adopting its CLI.
-//
-// Runtimes that build no command (llamacpp, generic) serve via the image
-// ENTRYPOINT plus generated args, so for them spec.command overrides the
-// entrypoint only and the generated args still apply. Keying the verbatim path
-// on spec.command alone started llama-server with no `--model` at all (#1842).
+// setCommandAndArgs sets the container's entrypoint and argv
+// (enginecontainer.CommandAndArgs).
 func setCommandAndArgs(
 	container *corev1.Container,
 	isvc *inferencev1alpha1.InferenceService,
 	backend RuntimeBackend,
 	args []string,
 ) {
-	cb, injectsCLI := backend.(CommandBuilder)
-	if len(isvc.Spec.Command) > 0 && injectsCLI {
-		container.Command = isvc.Spec.Command
-		container.Args = append(append([]string{}, isvc.Spec.Args...), isvc.Spec.ExtraArgs...)
-		return
+	var builtCommand []string
+	if cb, ok := backend.(CommandBuilder); ok {
+		builtCommand = cb.BuildCommand()
 	}
-	if len(isvc.Spec.Command) > 0 {
-		container.Command = isvc.Spec.Command
-	} else if injectsCLI {
-		container.Command = cb.BuildCommand()
+	command, containerArgs := enginecontainer.CommandAndArgs(isvc, builtCommand, args)
+	if command != nil {
+		container.Command = command
 	}
-	if args != nil {
-		container.Args = args
+	if containerArgs != nil {
+		container.Args = containerArgs
 	}
 }
 

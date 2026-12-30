@@ -52,6 +52,7 @@ import (
 	"github.com/defilantech/llmkube/pkg/datadir"
 	"github.com/defilantech/llmkube/pkg/metaljoin"
 	"github.com/defilantech/llmkube/pkg/metalnode"
+	"github.com/defilantech/llmkube/pkg/vm"
 )
 
 var (
@@ -104,6 +105,7 @@ type AgentConfig struct {
 	ModelStoreCleanup         string
 	ModelStoreCleanupGrace    time.Duration
 	AllowUnsafeExtraArgs      bool
+	EnableExperimentalVZ      bool
 	EngineEnvPassthrough      string
 	IngressPort               int
 	StateDir                  string
@@ -713,9 +715,24 @@ func resolveOptionalRuntimeBins(cfg *AgentConfig, logger *zap.SugaredLogger) {
 	}
 }
 
+// runSubcommand runs the subcommand args names, if any, and returns its exit
+// status.
+func runSubcommand(args []string) (status int, ran bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	switch args[0] {
+	case metaljoin.StopEnginesCommand:
+		return runStopEnginesCommand(args[1:]), true
+	case vm.Command:
+		return vm.Main(args[1:]), true
+	}
+	return 0, false
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == metaljoin.StopEnginesCommand {
-		os.Exit(runStopEnginesCommand(os.Args[2:]))
+	if status, ran := runSubcommand(os.Args[1:]); ran {
+		os.Exit(status)
 	}
 	cfg := &AgentConfig{}
 
@@ -858,6 +875,9 @@ func main() {
 	flag.DurationVar(&cfg.ModelStoreCleanupGrace, "model-store-cleanup-grace", agent.DefaultModelStoreCleanupGrace,
 		"How long a download must stay unreferenced before --model-store-cleanup acts on it. An agent restart "+
 			"starts the period again.")
+	flag.BoolVar(&cfg.EnableExperimentalVZ, "enable-experimental-vz", false,
+		"Run InferenceServices with spec.executor vz in a Linux VM with the Mac's Metal GPU (experimental; "+
+			"Apple silicon, macOS 27 or later). Off, they are refused.")
 	flag.BoolVar(&cfg.AllowUnsafeExtraArgs, "allow-unsafe-extra-args", false,
 		"Relax the extraArgs policy (unknown flags, stray tokens, refused non-listener flags, path checks, "+
 			"vllm-swift code-loading) for hosts whose InferenceService authors are fully trusted; flags that "+
@@ -1087,6 +1107,7 @@ func main() {
 		ModelStoreCleanup:         cfg.ModelStoreCleanup,
 		ModelStoreCleanupGrace:    cfg.ModelStoreCleanupGrace,
 		AllowUnsafeExtraArgs:      cfg.AllowUnsafeExtraArgs,
+		EnableExperimentalVZ:      cfg.EnableExperimentalVZ,
 		EngineEnvPassthrough:      engineEnvPassthrough,
 		IngressPort:               cfg.IngressPort,
 		StateDir:                  cfg.StateDir,

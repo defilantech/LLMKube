@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/enginecontainer"
 )
 
 // ReasonHubOfflineRuntimeDownload is the Warning event reason for a service
@@ -29,18 +30,10 @@ import (
 // why.
 const ReasonHubOfflineRuntimeDownload = "HubOfflineRuntimeDownload"
 
-// hubOfflineEnv is the serving container's env for spec.hubOffline. Both
-// variables are set because huggingface_hub reads HF_HUB_OFFLINE with
-// TRANSFORMERS_OFFLINE as its fallback, and transformers 4.41 and older read
-// only the latter.
+// hubOfflineEnv is the serving container's env for spec.hubOffline
+// (enginecontainer.HubOfflineEnv).
 func hubOfflineEnv(isvc *inferencev1alpha1.InferenceService) []corev1.EnvVar {
-	if isvc == nil || !ptr.Deref(isvc.Spec.HubOffline, false) {
-		return nil
-	}
-	return []corev1.EnvVar{
-		{Name: "HF_HUB_OFFLINE", Value: "1"},
-		{Name: "TRANSFORMERS_OFFLINE", Value: "1"},
-	}
+	return enginecontainer.HubOfflineEnv(isvc)
 }
 
 // hubOfflineRuntimeDownload reports whether spec.hubOffline leaves the runtime

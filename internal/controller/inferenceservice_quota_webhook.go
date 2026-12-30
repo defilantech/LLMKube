@@ -168,6 +168,9 @@ func (v *InferenceServiceQuotaValidator) validate(ctx context.Context, isvc *inf
 	if err := validateRuntimePlacement(isvc, model); err != nil {
 		return fmt.Errorf("invalid runtime: %w", err)
 	}
+	if err := validateExecutorPlacement(isvc, model); err != nil {
+		return fmt.Errorf("invalid executor: %w", err)
+	}
 
 	// The operator renders spec.radianceConfig.config into the pod's config
 	// file; reject what it would refuse to render here rather than park the

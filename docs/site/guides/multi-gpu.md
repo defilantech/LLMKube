@@ -443,8 +443,8 @@ kubectl logs $POD | grep -i "out of memory"
 
 ## Reference
 
-- **Implementation**: `internal/controller/gpu_sharding.go` (split mode and
-  tensor-split calculation), `internal/controller/runtime_llamacpp.go` (arg
+- **Implementation**: `pkg/enginecontainer/gpu_sharding.go` (split mode and
+  tensor-split calculation), `pkg/enginecontainer/llamacpp.go` (arg
   construction)
 - **Test plan**: `test/e2e/multi-gpu-test-plan.md`
 - **Examples**: `config/samples/multi-gpu-llama-13b-model.yaml`,

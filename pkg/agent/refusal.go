@@ -50,6 +50,7 @@ const (
 	EventReasonRuntimeNotAvailable      = inferencev1alpha1.ReasonRuntimeNotAvailable
 	EventReasonRuntimeCannotServeSource = inferencev1alpha1.ReasonRuntimeCannotServeSource
 	EventReasonDeviceInUse              = inferencev1alpha1.ReasonDeviceInUse
+	EventReasonExecutorNotAvailable     = inferencev1alpha1.ReasonExecutorNotAvailable
 )
 
 // runtimeNotAvailableMessage is the refusal message for an InferenceService

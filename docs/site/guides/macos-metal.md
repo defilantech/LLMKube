@@ -19,6 +19,10 @@ sees it as a `MetalNode` object and as the Services the agent registers.
 The agent also starts on Linux, experimentally; see
 [Linux Host Agent](/docs/guides/linux-host-agent).
 
+To run an engine's container image in a Linux VM with the Mac's GPU attached
+instead of as a native process, see
+[The vz Executor on Metal](/docs/guides/macos-vz-executor).
+
 The path, in order:
 
 1. Check the [prerequisites](#prerequisites), especially the

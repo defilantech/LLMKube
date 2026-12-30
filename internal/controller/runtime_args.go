@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/enginecontainer"
 )
 
 // Serving modes accepted in spec.mode and reported in status.mode.
@@ -39,18 +40,7 @@ func hasMatchingExtraArg(extraArgs []string, argName string) bool {
 // (--speculative-config / -sc): matching only the long spelling would let a
 // user set the same option twice.
 func hasMatchingExtraArgAny(extraArgs []string, names ...string) bool {
-	for _, name := range names {
-		flag := name
-		if !strings.HasPrefix(flag, "-") {
-			flag = "--" + flag
-		}
-		for _, v := range extraArgs {
-			if v == flag || strings.HasPrefix(v, flag+"=") {
-				return true
-			}
-		}
-	}
-	return false
+	return enginecontainer.HasFlag(extraArgs, names...)
 }
 
 // extraArgValues returns the values args give the named flag, in the
@@ -86,13 +76,7 @@ func extraArgValues(args []string, name string) ([]string, bool) {
 // pkg/agent/agent.go, and a ModelRouter rewrites requests to it
 // (servedModelNames), so they must agree (#1988).
 func servedModelName(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) string {
-	if isvc.Spec.ModelRef != "" {
-		return isvc.Spec.ModelRef
-	}
-	if model != nil {
-		return model.Name
-	}
-	return ""
+	return enginecontainer.ServedModelName(isvc, model)
 }
 
 // servedModelNames returns the model ids a vLLM or SGLang container answers

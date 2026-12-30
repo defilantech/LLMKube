@@ -48,6 +48,7 @@ import (
 	"github.com/defilantech/llmkube/internal/safehttp"
 	"github.com/defilantech/llmkube/pkg/agent/ingress"
 	"github.com/defilantech/llmkube/pkg/agent/policy"
+	"github.com/defilantech/llmkube/pkg/vm"
 )
 
 // Inference runtime identifiers used by MetalAgentConfig.Runtime and
@@ -133,6 +134,10 @@ type MetalAgentConfig struct {
 	// registered when this is set or Runtime is "tensorfold"; empty then
 	// means "tensorfold" from $PATH.
 	TensorFoldBin string
+	// EnableExperimentalVZ lets a service with spec.executor vz run its
+	// engine container in a VM (--enable-experimental-vz). Off, such a service
+	// is refused.
+	EnableExperimentalVZ bool
 	// LlamaServerPort is a fixed port for the llama-server runtime. Only used
 	// when Runtime is "llama-server"; zero allocates an ephemeral port per
 	// process (the historical behavior).
@@ -357,12 +362,26 @@ type MetalAgent struct {
 	ingressListening atomic.Bool
 	watcher          *InferenceServiceWatcher
 	executors        map[string]ProcessExecutor // runtime name -> executor
-	registry         *ServiceRegistry
-	processes        map[string]*ManagedProcess // namespacedName -> process
-	logger           *zap.SugaredLogger
-	mu               sync.RWMutex
-	memoryProvider   MemoryProvider
-	memoryFraction   float64
+	// vmExecutor runs every spec.executor vz service, whatever its runtime;
+	// nil when the vz executor is unavailable, and vmUnavailable then says why.
+	vmExecutor    ProcessExecutor
+	vmUnavailable string
+	// guestKernel returns the VM guest kernel this agent carries
+	// (vm.GuestKernel); a seam so tests carry a fake one.
+	guestKernel func() (*vm.EmbeddedFile, error)
+	// vmCommand returns the executable VMExecutor runs as `vm`: this agent's
+	// own (agentExecutable); a seam so tests run a fake.
+	vmCommand func() (string, error)
+	// vmKernelDir and vmKernel are where VMExecutor extracts the guest kernel
+	// and the kernel it extracts; removeStaleVMKernels keeps that one.
+	vmKernelDir    string
+	vmKernel       *vm.EmbeddedFile
+	registry       *ServiceRegistry
+	processes      map[string]*ManagedProcess // namespacedName -> process
+	logger         *zap.SugaredLogger
+	mu             sync.RWMutex
+	memoryProvider MemoryProvider
+	memoryFraction float64
 	// downloadRecords notes which Model each download in the store is for;
 	// the executor writes it and the model store cleanup reads it.
 	downloadRecords *downloadRecords
@@ -511,6 +530,9 @@ type ManagedProcess struct {
 	Port      int
 	ModelPath string
 	ModelID   string // oMLX/Ollama model identifier used for unload; empty for llama-server
+	// Executor is the service's spec.executor at spawn time; VMExecutor
+	// stops an engine it records as inferencev1alpha1.ExecutorVZ.
+	Executor  string
 	StartedAt time.Time
 	Healthy   bool
 
@@ -739,6 +761,8 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 		relayRegisteredAt:   make(map[string]time.Time),
 		relayNotAdoptedSent: make(map[string]bool),
 		digestMismatches:    newDigestMismatchMemo(),
+		guestKernel:         vm.GuestKernel,
+		vmCommand:           agentExecutable,
 	}
 }
 
@@ -749,12 +773,7 @@ func (a *MetalAgent) buildLlamaCPPExecutor() {
 		a.config.LlamaServerBin,
 		a.config.ModelStorePath,
 		a.logger.With("subsystem", "executor"),
-		WithKubeClient(a.config.K8sClient, nil),
-		WithAllowUnlabeledSourceSecrets(a.config.AllowUnlabeledSourceSecrets),
-		WithAllowedDownloadHosts(a.config.AllowedDownloadHosts),
-		WithMaxDownloadBytes(a.config.MaxDownloadBytes),
-		WithDownloadFreeSpaceHeadroom(a.config.DownloadFreeSpaceHeadroom),
-		WithDownloadRecords(a.downloadRecords),
+		a.modelDownloadOptions()...,
 	)
 	if a.config.LlamaServerStartupTimeout > 0 {
 		metalExec.SetStartupTimeout(a.config.LlamaServerStartupTimeout)
@@ -763,6 +782,30 @@ func (a *MetalAgent) buildLlamaCPPExecutor() {
 	metalExec.SetEngineEnvPassthrough(a.config.EngineEnvPassthrough)
 	a.executors[runtimeLlamaServer] = metalExec
 	a.executors[runtimeLlamaCPP] = metalExec
+}
+
+// modelDownloadOptions are the download settings of every MetalExecutor the
+// agent builds.
+func (a *MetalAgent) modelDownloadOptions() []Option {
+	return []Option{
+		WithKubeClient(a.config.K8sClient, nil),
+		WithAllowUnlabeledSourceSecrets(a.config.AllowUnlabeledSourceSecrets),
+		WithAllowedDownloadHosts(a.config.AllowedDownloadHosts),
+		WithMaxDownloadBytes(a.config.MaxDownloadBytes),
+		WithDownloadFreeSpaceHeadroom(a.config.DownloadFreeSpaceHeadroom),
+		WithDownloadRecords(a.downloadRecords),
+	}
+}
+
+// newModelFetcher returns the executor that downloads a VM service's model
+// into the model store: the llama.cpp executor when it is registered, so one
+// executor owns every download, otherwise one built with the same settings.
+func (a *MetalAgent) newModelFetcher() *MetalExecutor {
+	if exec, ok := a.executors[runtimeLlamaServer].(*MetalExecutor); ok {
+		return exec
+	}
+	return NewMetalExecutor("", a.config.ModelStorePath, a.logger.With("subsystem", "executor"),
+		a.modelDownloadOptions()...)
 }
 
 // buildExecutors populates a.executors with one ProcessExecutor per runtime
@@ -850,6 +893,7 @@ func (a *MetalAgent) buildExecutors() {
 		tensorFoldExec.SetEngineEnvPassthrough(a.config.EngineEnvPassthrough)
 		a.executors[runtimeTensorFold] = tensorFoldExec
 	}
+	a.buildVMExecutor()
 }
 
 func (a *MetalAgent) Start(ctx context.Context) error {
@@ -1194,6 +1238,42 @@ func (a *MetalAgent) resolveRuntime(isvc *inferencev1alpha1.InferenceService) st
 	return runtimeLlamaServer
 }
 
+// executorFor is the executor that runs the service's engine: the VM
+// executor for spec.executor vz, whatever the runtime, and otherwise the
+// runtime's own. Without one it refuses the start.
+func (a *MetalAgent) executorFor(ctx context.Context, isvc *inferencev1alpha1.InferenceService,
+	runtime string) (ProcessExecutor, error) {
+	if isVZExecutor(isvc) {
+		if refusal := a.vzExecutorRefusal(runtime); refusal != "" {
+			return nil, a.refuseStart(ctx, isvc, EventReasonExecutorNotAvailable, refusal)
+		}
+		return a.vmExecutor, nil
+	}
+	if exec, ok := a.executors[runtime]; ok {
+		return exec, nil
+	}
+	return nil, a.refuseStart(ctx, isvc, EventReasonRuntimeNotAvailable,
+		runtimeNotAvailableMessage(goruntime.GOOS, runtime))
+}
+
+// validatedVMEngine checks the model's format against the runtime, and
+// returns the engine container of a spec.executor vz service (nil for a
+// native engine), refusing the start when its spec cannot be rendered.
+func (a *MetalAgent) validatedVMEngine(ctx context.Context, isvc *inferencev1alpha1.InferenceService,
+	model *inferencev1alpha1.Model, runtime string) (*VMEngineSpec, error) {
+	if err := a.validateRuntimeFormat(model, runtime); err != nil {
+		return nil, err
+	}
+	if !isVZExecutor(isvc) {
+		return nil, nil
+	}
+	vmEngine, err := buildVMEngineSpec(isvc, model)
+	if err != nil {
+		return nil, a.refuseStart(ctx, isvc, EventReasonExecutorNotAvailable, err.Error())
+	}
+	return vmEngine, nil
+}
+
 // validateRuntimeFormat returns an error if the model's format is incompatible
 // with the given runtime. Empty format defaults to "gguf".
 func (a *MetalAgent) validateRuntimeFormat(model *inferencev1alpha1.Model, runtime string) error {
@@ -1535,9 +1615,9 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 
 	// Refuse a runtime with no executor before fetchModelThenStopStale, which
 	// stops the running engine of a changed spec.
-	exec, ok := a.executors[runtime]
-	if !ok {
-		return a.refuseStart(ctx, isvc, EventReasonRuntimeNotAvailable, runtimeNotAvailableMessage(goruntime.GOOS, runtime))
+	exec, err := a.executorFor(ctx, isvc, runtime)
+	if err != nil {
+		return err
 	}
 
 	// From here the start either stores a process or leaves none, so a Hailo
@@ -1604,7 +1684,8 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	if err := a.checkHailoSource(ctx, isvc, key, model, runtime); err != nil {
 		return err
 	}
-	if err := a.validateRuntimeFormat(model, runtime); err != nil {
+	vmEngine, err := a.validatedVMEngine(ctx, isvc, model, runtime)
+	if err != nil {
 		return err
 	}
 
@@ -1662,6 +1743,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		UBatchSize:     uBatchSize,
 	})
 	cfg.BindHost = a.engineBindHost()
+	cfg.VMEngine = vmEngine
 	ns, name := isvc.Namespace, isvc.Name
 	cfg.OnSpawned = a.recordOnSpawn(ns, name, runtime)
 	// A start that fails after the provisional record was written leaves no
@@ -1689,6 +1771,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// Capture the runtime so deleteProcess and Shutdown can pick the
 	// correct executor even when the agent hosts multiple runtimes (#525).
 	process.Runtime = runtime
+	process.Executor = isvc.Spec.Executor
 	// The served model name lets the client proxy route a request that names
 	// it when several engines run (#2412).
 	process.ServedModel = engineServedName(runtime, cfg)
@@ -1917,8 +2000,11 @@ func (a *MetalAgent) removeEngineRecord(process *ManagedProcess) {
 // does not reload a model nothing wants. The health restart passes false: its
 // model must survive in the set so the replacement reloads it.
 func (a *MetalAgent) stopManagedProcess(ctx context.Context, process *ManagedProcess, forgetServed bool) error {
-	// Pick the executor that matches the process's runtime.
+	// Pick the executor that matches the process's executor and runtime.
 	exec := a.executors[process.Runtime]
+	if process.Executor == inferencev1alpha1.ExecutorVZ && a.vmExecutor != nil {
+		exec = a.vmExecutor
+	}
 	if exec == nil {
 		// Fallback to the default executor if the runtime is unknown
 		// (e.g. a process spawned before the multi-runtime refactor).
@@ -2541,6 +2627,7 @@ func (a *MetalAgent) checkMemoryAdmission(
 	if err != nil {
 		return MemoryEstimate{}, contextSize, a.failModelEstimate(ctx, isvc, model, err)
 	}
+	estimate = withVMGuestMemory(estimate, isvc)
 	a.sizeProbes.forget(types.NamespacedName{Namespace: isvc.Namespace, Name: isvc.Name}.String())
 	memoryEstimatedBytes.WithLabelValues(isvc.Name, isvc.Namespace).Set(float64(estimate.TotalBytes))
 
@@ -3110,6 +3197,36 @@ func computeSpecHash(isvc *inferencev1alpha1.InferenceService) string {
 	return specHashWithReplicas(isvc, hashedReplicas(isvc.Spec.Replicas))
 }
 
+// vmSpecHashFields are the spec fields only a spec.executor vz engine's
+// container reads (buildVMEngineSpec). They are hashed only for a VM service,
+// so a native engine's hash keeps the encoding every adopted record holds.
+type vmSpecHashFields struct {
+	Executor            string
+	Image               string                                           `json:",omitempty"`
+	Command             []string                                         `json:",omitempty"`
+	Args                []string                                         `json:",omitempty"`
+	Env                 []corev1.EnvVar                                  `json:",omitempty"`
+	Resources           *inferencev1alpha1.InferenceResourceRequirements `json:",omitempty"`
+	SpeculativeDecoding *inferencev1alpha1.SpeculativeDecodingSpec       `json:",omitempty"`
+	HubOffline          *bool                                            `json:",omitempty"`
+}
+
+func vmSpecHash(isvc *inferencev1alpha1.InferenceService) *vmSpecHashFields {
+	if !isVZExecutor(isvc) {
+		return nil
+	}
+	return &vmSpecHashFields{
+		Executor:            isvc.Spec.Executor,
+		Image:               isvc.Spec.Image,
+		Command:             isvc.Spec.Command,
+		Args:                isvc.Spec.Args,
+		Env:                 isvc.Spec.Env,
+		Resources:           isvc.Spec.Resources,
+		SpeculativeDecoding: isvc.Spec.SpeculativeDecoding,
+		HubOffline:          isvc.Spec.HubOffline,
+	}
+}
+
 // specHashWithReplicas is computeSpecHash with replicas as the count hashed.
 // sameEngineSpec also hashes the raw count, which records written before
 // #2410 hold for a service running with replicas above 1.
@@ -3159,6 +3276,7 @@ func specHashWithReplicas(isvc *inferencev1alpha1.InferenceService, replicas *in
 		HotCacheMaxSize        *string
 		PagedSSDCacheMaxSize   *string
 		RopeScaling            *inferencev1alpha1.RopeScalingSpec `json:",omitempty"`
+		VM                     *vmSpecHashFields                  `json:",omitempty"`
 	}{
 		ModelRef:               isvc.Spec.ModelRef,
 		ContextSize:            isvc.Spec.ContextSize,
@@ -3190,6 +3308,7 @@ func specHashWithReplicas(isvc *inferencev1alpha1.InferenceService, replicas *in
 		HotCacheMaxSize:        isvc.Spec.HotCacheMaxSize,
 		PagedSSDCacheMaxSize:   isvc.Spec.PagedSSDCacheMaxSize,
 		RopeScaling:            isvc.Spec.RopeScaling,
+		VM:                     vmSpecHash(isvc),
 	}
 	b, err := json.Marshal(relevant)
 	if err != nil {

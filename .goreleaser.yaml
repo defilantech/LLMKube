@@ -95,12 +95,24 @@ builds:
     env:
       - CGO_ENABLED=0
 
+    # The arm64 agent embeds the VM guest kernel and init for spec.executor
+    # vm (pkg/vm/payload_embed.go), which the release workflow stages in
+    # pkg/vm/payload with make vm-payload before GoReleaser runs. The amd64
+    # agent builds the stub: VMs with the Metal GPU need Apple silicon.
+    overrides:
+      - goos: darwin
+        goarch: arm64
+        tags:
+          - llmkube_vm_embed
+
     # Embed the Info.plist and sign (see the llmkube-cli hook above).
     hooks:
       post:
         - cmd: ./hack/macos-sign.sh {{ .Os }} {{ .Path }} {{ .Version }} dev.llmkube.metal-agent deployment/macos/metal-agent.Info.plist.tmpl
           env:
             - MACHOPLIST=./bin/machoplist
+            # The agent's vm subcommand runs Virtualization.framework VMs.
+            - MACOS_SIGN_ENTITLEMENTS=pkg/vm/vz.entitlements
           output: true
 
   # Linux host agent (experimental). Separate from llmkube-metal-agent, whose

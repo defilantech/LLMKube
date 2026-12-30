@@ -104,7 +104,7 @@ func appendGPUMemoryUtilization(args []string, gpuMemoryUtilization *float64, gp
 // users opt into vLLM image-specific cache formats (the turboquant_* types
 // from v0.20+, future variants) without expanding the CRD enum on every release,
 // while keeping the standard field discoverable for the common case. Mirrors
-// resolveCacheType on the llama.cpp side.
+// enginecontainer.ResolveCacheType on the llama.cpp side.
 func resolveKVCacheDtype(custom string, standard *string) string {
 	if custom != "" {
 		return custom
