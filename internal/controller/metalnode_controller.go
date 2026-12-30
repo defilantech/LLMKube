@@ -430,6 +430,7 @@ func copyReportFacts(st *inferencev1alpha1.MetalNodeStatus, report metalnode.Rep
 	st.AgentVersion = report.Version
 	st.IngressPort = report.IngressPort
 	st.IngressSPKI = report.IngressSPKI
+	st.ServableMetalRuntimes = report.ServableMetalRuntimes
 	capacity := &inferencev1alpha1.MetalNodeCapacity{
 		MemoryBytes:  report.MemoryBytes,
 		Chip:         report.Chip,

@@ -26,6 +26,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -93,6 +94,16 @@ func TestValidateRuntimePlacement(t *testing.T) {
 		{name: "ollama on a hailo source", runtime: "ollama", model: hailoModel("m")},
 		{name: "empty runtime on a hailo source", runtime: "", model: hailoModel("m")},
 		{name: "llamacpp on a hailo source", runtime: "llamacpp", model: hailoModel("m"), wantErrPart: "hailo://"},
+		{name: "generic on metal", runtime: "generic", model: placementModel("m", "metal")},
+		{name: "generic on cuda", runtime: "generic", model: placementModel("m", "cuda")},
+		{name: "MetalRuntime on metal", runtime: "strata", model: placementModel("m", "metal")},
+		{name: "MetalRuntime on cuda", runtime: "strata", model: placementModel("m", "cuda"),
+			wantErrPart: `spec.runtime "strata" is not a built-in runtime, so it names a MetalRuntime`},
+		{name: "MetalRuntime with no hardware block", runtime: "strata", model: placementModel("m", ""),
+			wantErrPart: "accelerator unset"},
+		{name: "llama-server on metal", runtime: "llama-server", model: placementModel("m", "metal")},
+		{name: "llama-server on cuda", runtime: "llama-server", model: placementModel("m", "cuda"),
+			wantErrPart: "set spec.runtime to llamacpp"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,5 +275,112 @@ func TestReconcileTensorFoldOnCUDAModelRendersDeployment(t *testing.T) {
 	}
 	if len(ct.Args) == 0 || ct.Args[0] != "serve" {
 		t.Errorf("args = %q, want them to start with serve", ct.Args)
+	}
+}
+
+// TestReconcileMetalRuntimeOnMetalModelRendersNoDeployment: a runtime that
+// names a MetalRuntime on a Metal Model goes to the agent, with no
+// spec.image, so no Deployment and no pod may be rendered for it.
+func TestReconcileMetalRuntimeOnMetalModelRendersNoDeployment(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("mac-model", "metal")
+	isvc := placementISvc("strata-on-mac", "mac-model", "strata")
+	isvc.Spec.Image = ""
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	if err := validateRuntimePlacement(isvc, model); err != nil {
+		t.Fatalf("validateRuntimePlacement() = %v, want a MetalRuntime valid on a Metal Model", err)
+	}
+	cache := resolveEffectiveModelCache(isvc, model)
+	dep, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, isMetalModel(model),
+		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	if err != nil {
+		t.Fatalf("reconcileDeployment() error = %v", err)
+	}
+	if dep != nil {
+		t.Fatalf("reconcileDeployment() returned a Deployment for a MetalRuntime on a Metal Model")
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no Deployment may be created for a MetalRuntime on a Metal Model, Get err = %v", err)
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods); err != nil || len(pods.Items) != 0 {
+		t.Fatalf("pods = %d (%v), want none for a MetalRuntime on a Metal Model", len(pods.Items), err)
+	}
+}
+
+// TestReconcileGenericOffMetalStillRendersItsImage: off Metal, runtime
+// generic keeps running spec.image as a Deployment.
+func TestReconcileGenericOffMetalStillRendersItsImage(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("gpu-model", "cuda")
+	isvc := placementISvc("generic-on-gpu", "gpu-model", "generic")
+	isvc.Spec.Image = "example.com/engine:1"
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	cache := resolveEffectiveModelCache(isvc, model)
+	if _, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, false,
+		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc))); err != nil {
+		t.Fatalf("reconcileDeployment() error = %v", err)
+	}
+	dep := &appsv1.Deployment{}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, dep); err != nil {
+		t.Fatalf("get Deployment: %v", err)
+	}
+	if ct := dep.Spec.Template.Spec.Containers[0]; ct.Image != "example.com/engine:1" {
+		t.Errorf("container image = %q, want spec.image", ct.Image)
+	}
+}
+
+// TestLocalBackendServedModel_MetalRuntime: the router writes what the
+// metal-agent tells a MetalRuntime to serve as {servedModel}: the modelRef
+// for a binary MetalRuntime, and the daemon's id for the Model, from the one
+// shared function, for a daemon MetalRuntime. A generic container names its
+// model itself, so the router keeps the InferenceService name.
+func TestLocalBackendServedModel_MetalRuntime(t *testing.T) {
+	resident := resource.MustParse("1Gi")
+	model := placementModel("glimmer", "metal")
+	model.Spec.Source = "hf://bartowski/Glimmer-GGUF/Glimmer-Q4_K_M.gguf"
+	binary := &inferencev1alpha1.MetalRuntime{
+		ObjectMeta: metav1.ObjectMeta{Name: "strata", Namespace: testBuilderNs},
+		Spec: inferencev1alpha1.MetalRuntimeSpec{Binary: "strata",
+			Memory: inferencev1alpha1.MetalRuntimeMemory{ResidentBytes: &resident}},
+	}
+	daemon := &inferencev1alpha1.MetalRuntime{
+		ObjectMeta: metav1.ObjectMeta{Name: "magnitude", Namespace: testBuilderNs},
+		Spec: inferencev1alpha1.MetalRuntimeSpec{Daemon: &inferencev1alpha1.MetalRuntimeDaemon{Port: 10100},
+			Memory: inferencev1alpha1.MetalRuntimeMemory{ResidentBytes: &resident}},
+	}
+	c := fake.NewClientBuilder().WithScheme(builderTestScheme(t)).WithObjects(model, binary, daemon).Build()
+	r := &ModelRouterReconciler{Client: c}
+	ctx := context.Background()
+
+	if got := r.localBackendServedModel(ctx, testBuilderNs, placementISvc("generic-svc", "glimmer", "generic")); got != "" {
+		t.Errorf("generic container served model = %q, want \"\" (the InferenceService name)", got)
+	}
+	if got := r.localBackendServedModel(ctx, testBuilderNs, placementISvc("strata-svc", "glimmer", "strata")); got != "glimmer" {
+		t.Errorf("binary MetalRuntime served model = %q, want the modelRef glimmer", got)
+	}
+	want := inferencev1alpha1.MetalRuntimeDaemonModelID(model)
+	if want == "glimmer" {
+		t.Fatalf("the fixture's daemon id %q is the modelRef; it would not tell the two apart", want)
+	}
+	if got := r.localBackendServedModel(ctx, testBuilderNs, placementISvc("daemon-svc", "glimmer", "magnitude")); got != want {
+		t.Errorf("daemon MetalRuntime served model = %q, want the daemon's id %q", got, want)
+	}
+	if got := r.localBackendServedModel(ctx, testBuilderNs, placementISvc("gone-svc", "glimmer", "deleted")); got != "glimmer" {
+		t.Errorf("served model of a missing MetalRuntime = %q, want the modelRef", got)
 	}
 }

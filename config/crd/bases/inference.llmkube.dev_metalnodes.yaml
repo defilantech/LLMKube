@@ -313,6 +313,17 @@ spec:
                   reflects.
                 format: int64
                 type: integer
+              servableMetalRuntimes:
+                description: |-
+                  ServableMetalRuntimes are the MetalRuntimes of this namespace the agent
+                  reports it can run: each valid, with every program it runs resolving
+                  on the host under the agent's binary rules. At most 32, sorted.
+                items:
+                  maxLength: 63
+                  type: string
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: atomic
               verification:
                 description: Verification is the dial-back bookkeeping.
                 properties:

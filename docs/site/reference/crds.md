@@ -15,6 +15,7 @@ Field tables go 3 levels below `spec` and `status` (`spec.a.b.c` is the deepest 
 | [InferenceService](#inferenceservice) | `inference.llmkube.dev` | Namespaced | `isvc` |
 | [LoRAAdapter](#loraadapter) | `inference.llmkube.dev` | Namespaced | `lora` |
 | [MetalNode](#metalnode) | `inference.llmkube.dev` | Namespaced | `mn` |
+| [MetalRuntime](#metalruntime) | `inference.llmkube.dev` | Namespaced | `mrt` |
 | [Model](#model) | `inference.llmkube.dev` | Namespaced | `mdl` |
 | [ModelPool](#modelpool) | `inference.llmkube.dev` | Namespaced | `mpool` |
 | [ModelRouter](#modelrouter) | `inference.llmkube.dev` | Namespaced | `mr` |
@@ -433,7 +434,7 @@ spec defines the desired state of InferenceService
 | `spec.podSecurityContext.windowsOptions.runAsUserName` | string |  |  |  | The UserName in Windows to run the entrypoint of the container process. Defaults to the user specified in image metadata if unspecified. May also be set in PodSecurityContext. If set in both SecurityContext and PodSecurityContext, the value specified in SecurityContext takes precedence. |
 | `spec.priority` | string |  | `"normal"` | one of `"critical"`, `"high"`, `"normal"`, `"low"`, `"batch"` | Priority determines scheduling priority for GPU allocation. Higher priority services can preempt lower priority ones when GPUs are scarce. |
 | `spec.priorityClassName` | string |  |  |  | PriorityClassName allows specifying a custom Kubernetes PriorityClass. Takes precedence over the Priority field if set. |
-| `spec.probeOverrides` | object |  |  |  | ProbeOverrides allows replacing the auto-generated health probes. Useful for runtimes with non-HTTP health endpoints (e.g., TCP, WebSocket). |
+| `spec.probeOverrides` | object |  |  |  | ProbeOverrides allows replacing the auto-generated health probes. Useful for runtimes with non-HTTP health endpoints (e.g., TCP, WebSocket). On Metal, a MetalRuntime service takes each probe set here in place of the MetalRuntime's: httpGet and tcpSocket on the engine's own port, and exec probes whose command the agent's binary rules allow. |
 | `spec.probeOverrides.liveness` | object |  |  |  | Liveness overrides the liveness probe. |
 | `spec.probeOverrides.liveness.exec` | object |  |  |  | Exec specifies a command to execute in the container. Has 1 nested fields; see the YAML. |
 | `spec.probeOverrides.liveness.failureThreshold` | integer (int32) |  |  |  | Minimum consecutive failures for the probe to be considered failed after having succeeded. Defaults to 3. Minimum value is 1. |
@@ -487,7 +488,7 @@ spec defines the desired state of InferenceService
 | `spec.resources.gpuSharing.mode` | string |  | `"exclusive"` | one of `"exclusive"`, `"shared"`, `"partitioned"` | Mode selects the sharing tier. Defaults to exclusive. |
 | `spec.resources.gpuSharing.profile` | string |  |  |  | Profile names the hardware partition to request. Required when mode is partitioned, forbidden otherwise. The string is vendor-specific; for NVIDIA MIG it is the profile name as exposed by the device plugin, e.g. "1g.24gb" or "3g.90gb", and resolves to the extended resource nvidia.com/mig-&lt;profile&gt;. |
 | `spec.resources.hostMemory` | string |  |  | pattern `^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$` | HostMemory specifies the system RAM required for hybrid GPU/CPU offloading (e.g., "64Gi"). Used when MoE expert weights or KV cache are offloaded to CPU via moeCPUOffload or noKvOffload. Translated to pod resources.requests.memory, taking precedence over Memory when set. Sets limits.memory too unless MemoryLimit is given. Without this, the K8s scheduler has no visibility into the pod's actual RAM consumption, which can lead to OOM kills after model load. |
-| `spec.resources.memory` | string |  |  | pattern `^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$` | Memory is the pod's memory RESERVATION (e.g., "4Gi"), translated to requests.memory. It also sets limits.memory unless MemoryLimit is given, so by default request and limit are the same quantity and the container is Guaranteed for memory. |
+| `spec.resources.memory` | string |  |  | pattern `^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$` | Memory is the pod's memory RESERVATION (e.g., "4Gi"), translated to requests.memory. It also sets limits.memory unless MemoryLimit is given, so by default request and limit are the same quantity and the container is Guaranteed for memory. On Metal, for a MetalRuntime service, it is the charge memory admission takes in place of the MetalRuntime's spec.memory; the agent ignores it for every other Metal runtime. |
 | `spec.resources.memoryLimit` | string |  |  | pattern `^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$` | MemoryLimit is the pod's memory CEILING (e.g., "64Gi"), translated to limits.memory. Set it to let a workload burst above its reservation. |
 | `spec.revisionHistoryLimit` | integer (int32) |  |  | min 0 | RevisionHistoryLimit caps how many old ReplicaSets the inference Deployment keeps for rollback. Unset keeps 3 old ReplicaSets; 0 keeps none. |
 | `spec.rolloutPolicy` | object |  |  |  | RolloutPolicy controls how deployment updates are applied. When waitForIdle is true, the controller will check backend slot idleness before updating the Deployment pod-template. Idle detection support by runtime: - llama.cpp: native /slots endpoint (default) - vLLM: Prometheus metrics scrape (vllm:num_requests_running) - TGI: Prometheus metrics scrape (tgi_batch_current_size) - SGLang: Prometheus metrics scrape (sglang:num_running_reqs) - radiance: Prometheus metrics scrape (vllm:num_requests_running) - dluth: native /idle endpoint (200 idle, 503 busy) - generic: optional AnnotationIdleEndpoint annotation for custom probe |
@@ -499,7 +500,7 @@ spec defines the desired state of InferenceService
 | `spec.ropeScaling.factor` | string |  |  | pattern `^[0-9]+(\.[0-9]+)?$` | Factor is the scale multiplier (`--rope-scale`), e.g. "2.0" to double the native context. A string to avoid CRD float pitfalls; the runtime parses it as a float. Optional. |
 | `spec.ropeScaling.originalContext` | integer (int32) |  |  | min 128 | OriginalContext is the model's native training context length (`--yarn-orig-ctx`), e.g. 131072 for a 128K model. Recommended with yarn. |
 | `spec.ropeScaling.type` | string | yes |  | one of `"linear"`, `"yarn"`, `"longrope"` | Type is the scaling method (`--rope-scaling`). "yarn" is the usual choice for extending context (e.g. 128K to 256K). |
-| `spec.runtime` | string |  |  | one of `"llamacpp"`, `"llamacpp-router"`, `"personaplex"`, `"vllm"`, `"tgi"`, `"sglang"`, `"radiance"`, `"generic"`, `"mlx-server"`, `"omlx"`, `"vllm-swift"`, `"ollama"`, `"tensorfold"`, `"dluth"` | Runtime selects the inference server backend. Unset: in-cluster, the same as "llamacpp"; on the metal-agent, the agent's `--runtime` flag (llama-server unless configured otherwise). "llamacpp": llama.cpp server with auto-generated args and /health probes. "llamacpp-router": llama.cpp server in router mode for multi-model dynamic loading. "generic": user-provided container with custom command, args, env, and probes. "personaplex": NVIDIA PersonaPlex (Moshi) speech-to-speech server. "vllm": vLLM OpenAI-compatible server with PagedAttention. "tgi": HuggingFace Text Generation Inference server. "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching. "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig. "dluth": Dlúth AOT-kernel CUDA engine (github.com/defilantech/dluth), OpenAI-compatible; single-node or multi-node on NVIDIA GB10, configured through spec.dluthConfig. Metal-agent only (the Model must set hardware.accelerator: metal): "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold, exact speculative decoding on MLX; serves an MLX model directory). The agent must have the matching binary configured. No schema default: an unset value must reach the metal-agent as empty so its `--runtime` flag applies (#525). |
+| `spec.runtime` | string |  |  | pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`; max length 63 | Runtime selects the inference server backend. Unset: in-cluster, the same as "llamacpp"; on the metal-agent, the agent's `--runtime` flag (llama-server unless configured otherwise). "llamacpp": llama.cpp server with auto-generated args and /health probes. "llamacpp-router": llama.cpp server in router mode for multi-model dynamic loading. "generic": user-provided container with custom command, args, env, and probes. "personaplex": NVIDIA PersonaPlex (Moshi) speech-to-speech server. "vllm": vLLM OpenAI-compatible server with PagedAttention. "tgi": HuggingFace Text Generation Inference server. "sglang": SGLang OpenAI-compatible server with RadixAttention prefix caching. "radiance": Radiance AMD GPU server (ROCm/HIP) serving .rad files; needs spec.image, configured through spec.radianceConfig. "dluth": Dlúth AOT-kernel CUDA engine (github.com/defilantech/dluth), OpenAI-compatible; single-node or multi-node on NVIDIA GB10, configured through spec.dluthConfig. Metal-agent only (the Model must set hardware.accelerator: metal): "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold, exact speculative decoding on MLX; serves an MLX model directory). The agent must have the matching binary configured. Any other name, on a Metal Model, selects the MetalRuntime of that name in the InferenceService's namespace; it is refused on any other Model. No schema default: an unset value must reach the metal-agent as empty so its `--runtime` flag applies (#525). |
 | `spec.runtimeClassName` | string |  |  |  | RuntimeClassName selects a Kubernetes RuntimeClass for the inference Pod. Most commonly set to "nvidia" on clusters where the NVIDIA Container Runtime is not configured as the cluster default. Without it, GPU pods schedule onto the GPU node but never get the device files bind-mounted, and the container fails at runtime with "no CUDA-capable device is detected". Maps directly to PodSpec.RuntimeClassName. |
 | `spec.schedulerName` | string |  |  | pattern `^$\|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`; max length 253 | SchedulerName names the scheduler that places the inference Pods, in the same form as a Pod's spec.schedulerName (for example "kai-scheduler"); unset leaves the default scheduler in charge. A non-empty value must be a DNS-1123 subdomain, which is stricter than the API server's own rule for a Pod: it accepts any string there and leaves a Pod whose scheduler does not exist Pending, so the check fails on the InferenceService instead. |
 | `spec.securityContext` | object |  |  |  | SecurityContext defines container-level security attributes for the inference container. |
@@ -584,7 +585,7 @@ spec defines the desired state of InferenceService
 | `spec.speculativeDecoding.pMin` | number |  |  | min 0; max 1 | PMin is the minimum probability a drafted token needs for the draft to continue (`--spec-draft-p-min`). Only emitted when set. |
 | `spec.speculativeDecoding.type` | string | yes |  | one of `"none"`, `"disabled"`, `"mtp"`, `"draft"`, `"draft-simple"`, `"draft-eagle3"`, `"draft-mtp"`, `"draft-dflash"`, `"draft-dspark"`, `"ngram-simple"`, `"ngram-map-k"`, `"ngram-map-k4v"`, `"ngram-mod"`, `"ngram-cache"` | Type is the speculative decoding method (`--spec-type`). The aliases map as: "mtp" to draft-mtp, "draft" to draft-simple, and "disabled" to no speculative decoding (as does omitting the whole block, or "none"). |
 | `spec.stageModel` | boolean |  |  |  | StageModel opts a runtime that does not stage models by default (generic) into Model-managed staging: the operator downloads the referenced Model into the model cache with the same init containers and read-only /models mount the built-in runtimes use, and sets LLMKUBE_MODEL_PATH (the primary file) and LLMKUBE_MODEL_DIR (the staged directory; for a single file, its directory) in the serving container's env. Kubernetes expands $(VAR) in args, so args can name $(LLMKUBE_MODEL_PATH). Runtimes that stage by default ignore it. Cannot be combined with skipModelInit. |
-| `spec.startupTimeout` | string |  |  |  | StartupTimeout gives the runtime's startup probe a longer budget without restating the probe. The operator keeps the backend's own startup probe (handler, period, timeout) and sets failureThreshold to ceil(startupTimeout / periodSeconds), minimum 1, so a large checkpoint on slow storage is not killed mid-load: 90m on a 10s period is a failureThreshold of 540. Omitted, each runtime's own 30m budget applies. The kubelet's window is failureThreshold \* periodSeconds, so the budget is quantized up to the next probe period. probeOverrides.startup replaces the startup probe outright and then this field does not apply. Changing it changes the pod template, so it rolls the pods. It sets the in-cluster kubelet probe only: on Metal the startup budget is the metal-agent's `--llama-server-startup-timeout` (and its per-engine peers). |
+| `spec.startupTimeout` | string |  |  |  | StartupTimeout gives the runtime's startup probe a longer budget without restating the probe. The operator keeps the backend's own startup probe (handler, period, timeout) and sets failureThreshold to ceil(startupTimeout / periodSeconds), minimum 1, so a large checkpoint on slow storage is not killed mid-load: 90m on a 10s period is a failureThreshold of 540. Omitted, each runtime's own 30m budget applies. The kubelet's window is failureThreshold \* periodSeconds, so the budget is quantized up to the next probe period. probeOverrides.startup replaces the startup probe outright and then this field does not apply. Changing it changes the pod template, so it rolls the pods. On Metal it sets the startup probe of a MetalRuntime service the same way; for every other Metal runtime the startup budget is the metal-agent's `--llama-server-startup-timeout` (and its per-engine peers). |
 | `spec.suspend` | boolean |  | `false` |  | Suspend stops the inference workload without losing the desired replica count: the serving Deployment (or metal process) is scaled to zero while spec.replicas is preserved, and the service reports phase Suspended. Intended for external admission controllers (for example the Kueue integration, which holds a queue-labeled service suspended until its ClusterQueue admits it). Defaults to false. |
 | `spec.tensorFoldConfig` | object |  |  |  | TensorFoldConfig holds configuration for the TensorFold runtime on GPU nodes. Only used when Runtime is "tensorfold" and the Model is not a Metal Model (those are served by the metal-agent). |
 | `spec.tensorFoldConfig.dropPageCacheBeforeBoot` | boolean |  |  |  | DropPageCacheBeforeBoot syncs and drops the node's page cache after the pod has staged its weights and right before the engine starts. On a GPU that shares host memory, staged weights stay in the page cache, which CUDA's free memory does not count, so the engine can refuse a start on a node with plenty available but little free. It adds one privileged init container (the namespace's Pod Security level must allow privileged pods), and the drop is node-wide, as with spec.multiNode.memory.dropPageCacheBeforeBoot. |
@@ -829,12 +830,125 @@ MetalNodeStatus is written only by the controller.
 | `status.ingressSPKI` | string |  |  |  | IngressSPKI is the base64 SHA-256 digest of the agent ingress certificate's public key, as the agent reports it. The dial-back and the relay complete TLS only against this key; the dial-back also requires the certificate the agent reports, which must name this MetalNode's UID. |
 | `status.lastHeartbeatTime` | string (date-time) |  |  |  | LastHeartbeatTime is the Lease's renewTime, accurate to about a minute: it advances when AgentConnected changes or when it is more than 60 seconds behind. The Lease holds the exact time. |
 | `status.observedGeneration` | integer (int64) |  |  |  | ObservedGeneration is the spec generation this status reflects. |
+| `status.servableMetalRuntimes` | array of string |  |  | max items 32 | ServableMetalRuntimes are the MetalRuntimes of this namespace the agent reports it can run: each valid, with every program it runs resolving on the host under the agent's binary rules. At most 32, sorted. |
 | `status.verification` | object |  |  |  | Verification is the dial-back bookkeeping. |
 | `status.verification.consecutiveFailures` | integer (int32) |  |  |  | ConsecutiveFailures counts checks in a row that verified no address; it sets the retry backoff. |
 | `status.verification.inputHash` | string |  |  |  | InputHash identifies the pin, ingress certificate, port, candidate list and verifier placement the last completed check ran against. A change starts a new check. |
 | `status.verification.lastCheckTime` | string (date-time) |  |  |  | LastCheckTime is when the last completed check finished. |
 | `status.verification.lastStartTime` | string (date-time) |  |  |  | LastStartTime is when the controller last started a verifier pod. Starts are at least 30 seconds apart, whatever the Mac reports. |
 | `status.verification.podUID` | string |  |  |  | PodUID is the UID of the verifier pod the controller last created. Only that pod's results are read. |
+
+### MetalRuntime
+
+| Property | Value |
+| --- | --- |
+| Kind | `MetalRuntime` |
+| API versions | `inference.llmkube.dev/v1alpha1` |
+| Scope | Namespaced |
+| Plural | `metalruntimes` |
+| Short names | `mrt` |
+| Schema | [`config/crd/bases/inference.llmkube.dev_metalruntimes.yaml`](https://github.com/defilantech/LLMKube/blob/main/config/crd/bases/inference.llmkube.dev_metalruntimes.yaml) |
+
+#### MetalRuntime printer columns
+
+Priority 0 columns show in `kubectl get`; the others only with `-o wide`.
+
+| Name | Type | JSONPath | Priority | Description |
+| --- | --- | --- | --- | --- |
+| Binary | `string` | `.spec.binary` | 0 |  |
+| Daemon Port | `integer` | `.spec.daemon.port` | 0 |  |
+| Age | `date` | `.metadata.creationTimestamp` | 0 |  |
+
+#### MetalRuntime spec
+
+spec defines how hosts run the engine
+
+| Field | Type | Required | Default | Validation | Description |
+| --- | --- | --- | --- | --- | --- |
+| `spec.args` | array of string |  |  | max items 256 | Args is the argument template binary is started with. The InferenceService's spec.extraArgs is refused for a MetalRuntime: these are the only arguments the engine gets. |
+| `spec.binary` | string |  |  | pattern `^[A-Za-z0-9_][A-Za-z0-9._+-]*$`; min length 1; max length 255 | Binary is the engine's program: a bare name, looked up on the agent's $PATH with symlinks followed. A binary that resolves into a system directory (/bin, /sbin, /usr/bin, /usr/sbin, and on macOS /System and /Library/Apple) is refused unless the agent's `--allowed-binary-roots` names that directory. |
+| `spec.daemon` | object |  |  |  | Daemon is a server the operator runs, which serves every model loaded into it. The agent starts no process for it: lifecycle.postStart loads each InferenceService's model and lifecycle.preStop unloads it. For a daemon, `{servedModel}` is the daemon's id for the Model: hf:&lt;owner&gt;/&lt;repo&gt;/&lt;path&gt; for an hf://&lt;owner&gt;/&lt;repo&gt;/&lt;path&gt; source (or an hf://&lt;owner&gt;/&lt;repo&gt; source with spec.files), as Magnitude names Hugging Face files, and the Model's name for any other source. The agent does not download a daemon's model. |
+| `spec.daemon.apiPrefix` | string |  | `"/v1"` | pattern `^(/[A-Za-z0-9._~-]+)+$`; min length 2; max length 128 | APIPrefix is the path the daemon serves its OpenAI-compatible routes under. The agent's ingress forwards each allowed /v1/&lt;route&gt; to &lt;apiPrefix&gt;/&lt;route&gt;, so clients and the router keep using /v1. |
+| `spec.daemon.port` | integer (int32) | yes |  | min 1; max 65535 | Port is the daemon's port on 127.0.0.1. |
+| `spec.env` | map of string |  |  | max properties 64 | Env is added to the environment the engine, exec lifecycle handlers and exec probes run with. Values are literal. |
+| `spec.lifecycle` | object |  |  |  | Lifecycle holds the hooks the agent runs, as the kubelet runs a container's. With binary, postStart runs once the engine process has started, alongside the startup probe, and a failure stops the engine and fails the start; preStop runs before SIGTERM. With daemon, both are required: postStart loads the InferenceService's model into the daemon and preStop unloads it. Handlers are exec, httpGet (GET on 127.0.0.1; no port means the engine's or the daemon's) and sleep. |
+| `spec.lifecycle.postStart` | object |  |  |  | PostStart runs once a binary has started, or loads a model into a daemon. |
+| `spec.lifecycle.postStart.exec` | object |  |  |  | Exec runs a command on the host, which must exit 0. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1, which must answer 200-399. Has 7 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.sleep` | object |  |  |  | Sleep waits. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.tcpSocket` | object |  |  |  | TCPSocket is not supported: Kubernetes deprecated it for lifecycle hooks. Has 2 nested fields; see the YAML. |
+| `spec.lifecycle.preStop` | object |  |  |  | PreStop runs before a binary is stopped, or unloads a model from a daemon. |
+| `spec.lifecycle.preStop.exec` | object |  |  |  | Exec runs a command on the host, which must exit 0. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1, which must answer 200-399. Has 7 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.sleep` | object |  |  |  | Sleep waits. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.tcpSocket` | object |  |  |  | TCPSocket is not supported: Kubernetes deprecated it for lifecycle hooks. Has 2 nested fields; see the YAML. |
+| `spec.livenessProbe` | object |  |  |  | LivenessProbe restarts the engine, on the agent's restart backoff, when it fails failureThreshold times in a row; for a daemon, it runs preStop and then postStart. |
+| `spec.livenessProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.livenessProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.livenessProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.livenessProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.livenessProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.livenessProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.livenessProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.livenessProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.livenessProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.livenessProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.livenessProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.livenessProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.livenessProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.livenessProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.livenessProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.livenessProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.livenessProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.livenessProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.livenessProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.livenessProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.memory` | object | yes |  |  | Memory is what memory admission charges each InferenceService. An InferenceService's spec.resources.memory, when set, replaces it. |
+| `spec.memory.modelFileFraction` | string |  |  | pattern `^([0-9]+(\.[0-9]*)?\|\.[0-9]+)$`; max length 32 | ModelFileFraction charges this fraction of the model file's size, plus the agent's fixed 512 MiB engine overhead, for example "0.25". |
+| `spec.memory.residentBytes` | int or string |  |  | pattern `^(\+\|-)?(([0-9]+(\.[0-9]*)?)\|(\.[0-9]+))(([KMGTPE]i)\|[numkMGTPE]\|([eE](\+\|-)?(([0-9]+(\.[0-9]*)?)\|(\.[0-9]+))))?$` | ResidentBytes is a fixed charge, for example 14Gi. |
+| `spec.readinessProbe` | object |  |  |  | ReadinessProbe withdraws the host's endpoint while it fails, without a restart or a load, and restores it when it passes again. |
+| `spec.readinessProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.readinessProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.readinessProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.readinessProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.readinessProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.readinessProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.readinessProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.readinessProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.readinessProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.readinessProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.readinessProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.readinessProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.readinessProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.readinessProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.readinessProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.readinessProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.readinessProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.readinessProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.readinessProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.readinessProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.startupProbe` | object |  |  |  | StartupProbe holds back the other probes until it passes, as the kubelet does; failureThreshold x periodSeconds is the startup budget. With no probe set the agent probes GET /health: a startup probe every 2s for up to 10 minutes, and a readiness probe with the kubelet's defaults. A probe with no port probes the engine's port, or the daemon's. |
+| `spec.startupProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.startupProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.startupProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.startupProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.startupProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.startupProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.startupProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.startupProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.startupProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.startupProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.startupProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.startupProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.startupProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.startupProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.startupProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.startupProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.startupProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.startupProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.startupProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.startupProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.terminationGracePeriodSeconds` | integer (int64) |  | `10` | min 1; max 3600 | TerminationGracePeriodSeconds bounds a stop, as on a Pod: preStop and then, for binary, the wait between SIGTERM and SIGKILL share it. |
 
 ### Model
 

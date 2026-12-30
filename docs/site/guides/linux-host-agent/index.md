@@ -364,6 +364,10 @@ tensorfold` on a Model whose accelerator is not `metal` runs as a pod (see
   untested on Linux. Without llama-server the agent starts only when
   `--runtime` selects another engine, and refuses a service that selects
   llama.cpp with `RuntimeNotAvailable`.
+- **MetalRuntimes** (`spec.runtime` naming a MetalRuntime): any engine a
+  MetalRuntime describes, a binary or a daemon, as on a Mac (see
+  [Run another engine](/docs/guides/macos-metal#run-another-engine-metalruntime)).
+  The `metalruntime` e2e suite runs both shapes on Linux.
 
 ## Memory
 
@@ -414,7 +418,9 @@ suite in `hack/e2e-host-agent/`, picked with `E2E_SUITE`, supplies the engine,
 the model and checks of its own; the harness's header describes what a suite
 defines. Each suite's engine page lists what it checks: the Hailo-10H suite
 (`hailo`, the default) is on the
-[Hailo-10H page](/docs/guides/linux-host-agent/hailo#testing-without-a-hailo-10h).
+[Hailo-10H page](/docs/guides/linux-host-agent/hailo#testing-without-a-hailo-10h);
+the MetalRuntime suite (`metalruntime`) is described in its header,
+`hack/e2e-host-agent/metalruntime.sh`.
 `KEEP=true` leaves the cluster, containers and namespaces up, and the next run
 removes the containers and namespaces first. CI runs every suite in the `test-e2e-host-agent.yml` workflow, on pull
 requests and pushes to `main` that touch what the agent, the CLI, the operator

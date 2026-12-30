@@ -142,6 +142,7 @@ func TestResolveDefaultLlamaServerBin(t *testing.T) {
 		{name: "ollama starts without llama-server", runtime: "ollama", stat: missing},
 		{name: "omlx starts without llama-server", runtime: "omlx", stat: missing},
 		{name: "mlx-server starts without llama-server", runtime: "mlx-server", stat: missing},
+		{name: "a MetalRuntime starts without llama-server", runtime: "strata", stat: missing},
 		{name: "llama-server found", runtime: "llama-server", stat: installed, wantBin: defaultLlamaServerPaths[0]},
 		{name: "ollama still records a found llama-server", runtime: "ollama", stat: installed,
 			wantBin: defaultLlamaServerPaths[0]},

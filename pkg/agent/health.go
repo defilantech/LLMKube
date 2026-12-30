@@ -133,6 +133,10 @@ func (m *HealthMonitor) checkAll(ctx context.Context) {
 	m.agent.mu.RLock()
 	snapshots := make([]processSnapshot, 0, len(m.agent.processes))
 	for key, p := range m.agent.processes {
+		if p.MetalRuntime != nil {
+			// Probed by runMetalRuntimeProbes.
+			continue
+		}
 		snapshots = append(snapshots, processSnapshot{
 			Key:       key,
 			Name:      p.Name,

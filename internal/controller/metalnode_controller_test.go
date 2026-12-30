@@ -88,6 +88,8 @@ func testReport(candidates ...metalnode.Candidate) metalnode.Report {
 		IngressPort:  9443,
 		IngressSPKI:  testIngressPin,
 		Candidates:   candidates,
+
+		ServableMetalRuntimes: []string{"magnitude", "strata"},
 	}
 }
 
@@ -343,6 +345,9 @@ func assertReportCopied(t *testing.T, mn *inferencev1alpha1.MetalNode, renewed t
 	}
 	if st.Capacity == nil || *st.Capacity != wantCapacity {
 		t.Errorf("status capacity = %+v, want %+v", st.Capacity, wantCapacity)
+	}
+	if !slices.Equal(st.ServableMetalRuntimes, []string{"magnitude", "strata"}) {
+		t.Errorf("status servableMetalRuntimes = %v, want the report's", st.ServableMetalRuntimes)
 	}
 	if st.LastHeartbeatTime == nil || !st.LastHeartbeatTime.Time.Equal(renewed) {
 		t.Errorf("lastHeartbeatTime = %v, want the Lease renewTime %v", st.LastHeartbeatTime, renewed)

@@ -2,7 +2,8 @@ name: E2E Linux host agent (kind)
 
 # Runs hack/e2e-host-agent.sh: the operator in kind and two Linux host agents
 # in containers, serving models through the relay, once per engine suite in
-# hack/e2e-host-agent/ (hailo: a hailo-ollama simulator of a Hailo-10H).
+# hack/e2e-host-agent/ (hailo: a hailo-ollama simulator of a Hailo-10H;
+# metalruntime: binary and daemon MetalRuntimes with a fake engine).
 #
 # Path-filtered like test-macos.yml and test-e2e-rbac.yml: it is not a
 # required check and has no merge_group trigger, since GitHub ignores paths
@@ -21,6 +22,7 @@ on:
       - 'config/**'
       - 'Dockerfile*'
       - 'test/hailosim/**'
+      - 'test/hostenginesim/**'
       - 'hack/e2e-host-agent.sh'
       - 'hack/e2e-host-agent/**'
       - 'hack/go-mod-download.sh'
@@ -39,6 +41,7 @@ on:
       - 'config/**'
       - 'Dockerfile*'
       - 'test/hailosim/**'
+      - 'test/hostenginesim/**'
       - 'hack/e2e-host-agent.sh'
       - 'hack/e2e-host-agent/**'
       - 'hack/go-mod-download.sh'
@@ -66,7 +69,7 @@ jobs:
       fail-fast: false
       matrix:
         # One entry per suite in hack/e2e-host-agent/.
-        suite: [hailo]
+        suite: [hailo, metalruntime]
     steps:
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

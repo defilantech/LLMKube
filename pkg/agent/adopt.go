@@ -93,9 +93,14 @@ func (a *MetalAgent) adoptOne(ctx context.Context, rec engineRecord, hailoProbes
 	case rec.Runtime == runtimeOMLX:
 		// The oMLX daemon is not adopted; its services reload.
 		return adoptionDiscarded, false
+	case rec.PID <= 0 && rec.MetalRuntime != nil && rec.MetalRuntime.Daemon &&
+		a.metalRuntimeGoneAtAdoption(ctx, rec):
+		// Its MetalRuntime was deleted: nothing defines the daemon any more.
+		return a.stopAdoptedDaemonModel(rec, "MetalRuntime deleted")
 	case rec.PID <= 0:
-		// Only an external daemon (Ollama) has no PID: re-attach while it serves.
-		if rec.Runtime != runtimeOllama {
+		// Only a model in an external daemon (Ollama, a daemon MetalRuntime)
+		// has no PID: re-attach while it serves.
+		if rec.Runtime != runtimeOllama && (rec.MetalRuntime == nil || !rec.MetalRuntime.Daemon) {
 			return adoptionDiscarded, false
 		}
 		if !a.serving(ctx, rec) {
@@ -118,6 +123,9 @@ func (a *MetalAgent) adoptOne(ctx context.Context, rec engineRecord, hailoProbes
 		// engine, an interpreter flag): keeping it serving is not safe,
 		// forgetting it would orphan it.
 		return a.stopUnwanted(rec, "executable changed")
+	case rec.MetalRuntime != nil && a.metalRuntimeGoneAtAdoption(ctx, rec):
+		// Its MetalRuntime was deleted: nothing defines what it runs any more.
+		return a.stopUnwanted(rec, "MetalRuntime deleted")
 	case rec.BindHost != resolveBindHost(a.engineBindHost()):
 		// Ours but bound for another agent mode: a legacy engine listens on
 		// every interface without the relay's authentication, and a loopback
@@ -224,8 +232,11 @@ func (a *MetalAgent) runsRecordedExecutable(rec engineRecord) bool {
 }
 
 // serving probes the runtime's health endpoint on the recorded port, as the
-// health monitor does.
+// health monitor does, or runs a MetalRuntime service's recorded probe.
 func (a *MetalAgent) serving(ctx context.Context, rec engineRecord) bool {
+	if rec.MetalRuntime != nil {
+		return a.metalRuntimeServing(ctx, rec)
+	}
 	ok, err := a.healthChecker.Check(ctx, rec.Port, healthProbePath(rec.Runtime))
 	return err == nil && ok
 }
@@ -240,7 +251,8 @@ func (a *MetalAgent) storeAdopted(rec engineRecord, healthy, hailo bool) {
 		Name: rec.Name, Namespace: rec.Namespace, PID: rec.PID, PGID: rec.PGID, StartToken: rec.StartToken,
 		Port: rec.Port, ModelPath: rec.ModelPath, ModelID: rec.ModelID, StartedAt: rec.StartedAt, Healthy: healthy,
 		SpecHash: rec.SpecHash, Priority: rec.Priority, EvictionProtection: rec.EvictionProtection,
-		Runtime: rec.Runtime, AdmittedBytes: rec.AdmittedBytes, Adopted: true, logPath: rec.LogPath, Hailo: hailo,
+		Runtime: rec.Runtime, MetalRuntime: rec.MetalRuntime, AdmittedBytes: rec.AdmittedBytes, Adopted: true,
+		logPath: rec.LogPath, Hailo: hailo,
 	}
 	if hailo && a.hailoOwner == "" {
 		a.hailoOwner = key

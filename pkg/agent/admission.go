@@ -49,8 +49,7 @@ func (a *MetalAgent) admissionEstimate(
 ) (MemoryEstimate, int, error) {
 	contextSize := admissionContextSize(isvc)
 	cacheTypeK, cacheTypeV := resolveCacheTypes(isvc)
-	estimate, err := a.estimateModelMemory(ctx, model, contextSize, cacheTypeK, cacheTypeV,
-		derefInt32(isvc.Spec.ParallelSlots))
+	estimate, err := a.estimateServiceMemory(ctx, isvc, model, contextSize, cacheTypeK, cacheTypeV)
 	if err != nil {
 		return MemoryEstimate{}, contextSize, err
 	}
@@ -352,7 +351,7 @@ func (a *MetalAgent) reestimatePendingAdoptedCharges(ctx context.Context) {
 		}
 		// The reconcile that replaces this engine stops and respawns it;
 		// until then the recorded charge is what the engine holds.
-		if computeSpecHash(isvc) != c.specHash {
+		if a.desiredSpecHash(isvc) != c.specHash {
 			continue
 		}
 		a.reestimateAdoptedCharge(ctx, isvc, namespaced.String(), p)
@@ -713,7 +712,7 @@ func (a *MetalAgent) refitServingBudgets(ctx context.Context) {
 		if !current {
 			continue // replaced or stopped mid-pass; the next pass snapshots fresh
 		}
-		if !sameEngineSpec(specHash, isvc) {
+		if !a.runsDesiredSpec(specHash, isvc) {
 			continue // the spec moved; the reconcile stops and respawns the engine
 		}
 		// Mirror reconcileProcess's matching-spec branch: charge an adopted

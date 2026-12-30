@@ -73,7 +73,7 @@ func (a *MetalAgent) failStart(
 	if st.delay == 0 {
 		st.delay = healthRestartInitialBackoff
 	}
-	st.specHash = computeSpecHash(isvc)
+	st.specHash = a.desiredSpecHash(isvc)
 	retryAt := a.scheduleRestartLocked(key, st.releaseAt)
 	retryIn := max(retryAt.Sub(a.now()), 0)
 	a.mu.Unlock()

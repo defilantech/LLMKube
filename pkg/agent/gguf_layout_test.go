@@ -147,7 +147,7 @@ func TestKVLayout_Qwen35HybridChargesOnlyFullAttentionLayers(t *testing.T) {
 		t.Errorf("RecurrentStateBytes = %d, want %d (48 recurrent layers * 4 sequences)",
 			est.RecurrentStateBytes, wantRecurrent)
 	}
-	if want := size + wantKV + wantRecurrent + overheadBytes; est.TotalBytes != want {
+	if want := size + wantKV + wantRecurrent + engineOverheadBytes; est.TotalBytes != want {
 		t.Errorf("TotalBytes = %d, want %d (weights + KV + recurrent state + overhead)", est.TotalBytes, want)
 	}
 }
@@ -339,7 +339,7 @@ func TestEstimateModelMemoryWithOptions_KVHeadLayers(t *testing.T) {
 	est = EstimateModelMemoryWithOptions(file, 6, 8192, 1024, EstimateOptions{
 		KVHeadLayers: 32, KeyLength: 128, ValueLength: 128, RecurrentStateBytes: 1 << 20,
 	})
-	if want := file + uint64(32*1024*256*2) + 1<<20 + overheadBytes; est.TotalBytes != want {
+	if want := file + uint64(32*1024*256*2) + 1<<20 + engineOverheadBytes; est.TotalBytes != want {
 		t.Errorf("TotalBytes = %d, want %d (recurrent state included)", est.TotalBytes, want)
 	}
 

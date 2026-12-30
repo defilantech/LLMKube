@@ -42,31 +42,37 @@ type SpawnedProcess struct {
 	// BindHost is the address the engine listens on: loopback in relay
 	// mode, all interfaces in legacy mode.
 	BindHost string
+	// MetalRuntime is the engine of a MetalRuntime child; nil for every
+	// built-in runtime.
+	MetalRuntime *metalRuntimeEngine
 }
 
 // engineRecord is the on-disk record of one engine the agent started, read by
 // a restarted agent to adopt the engine instead of reloading it (#2079).
 type engineRecord struct {
-	Version            int       `json:"version"`
-	AgentVersion       string    `json:"agentVersion,omitempty"`
-	Namespace          string    `json:"namespace"`
-	Name               string    `json:"name"`
-	State              string    `json:"state"`
-	PID                int       `json:"pid"`
-	PGID               int       `json:"pgid"`
-	StartToken         string    `json:"startToken,omitempty"`
-	Executable         string    `json:"executable,omitempty"`
-	LaunchPath         string    `json:"launchPath,omitempty"`
-	BindHost           string    `json:"bindHost,omitempty"`
-	Port               int       `json:"port"`
-	Runtime            string    `json:"runtime"`
-	ModelPath          string    `json:"modelPath,omitempty"`
-	ModelID            string    `json:"modelID,omitempty"`
-	LogPath            string    `json:"logPath,omitempty"`
-	SpecHash           string    `json:"specHash,omitempty"`
-	Priority           string    `json:"priority,omitempty"`
-	EvictionProtection bool      `json:"evictionProtection,omitempty"`
-	StartedAt          time.Time `json:"startedAt,omitzero"`
+	Version      int    `json:"version"`
+	AgentVersion string `json:"agentVersion,omitempty"`
+	Namespace    string `json:"namespace"`
+	Name         string `json:"name"`
+	State        string `json:"state"`
+	PID          int    `json:"pid"`
+	PGID         int    `json:"pgid"`
+	StartToken   string `json:"startToken,omitempty"`
+	Executable   string `json:"executable,omitempty"`
+	LaunchPath   string `json:"launchPath,omitempty"`
+	BindHost     string `json:"bindHost,omitempty"`
+	Port         int    `json:"port"`
+	Runtime      string `json:"runtime"`
+	// MetalRuntime is the engine of a MetalRuntime service, so an agent that
+	// adopts it probes and stops it the same way.
+	MetalRuntime       *metalRuntimeEngine `json:"metalRuntime,omitempty"`
+	ModelPath          string              `json:"modelPath,omitempty"`
+	ModelID            string              `json:"modelID,omitempty"`
+	LogPath            string              `json:"logPath,omitempty"`
+	SpecHash           string              `json:"specHash,omitempty"`
+	Priority           string              `json:"priority,omitempty"`
+	EvictionProtection bool                `json:"evictionProtection,omitempty"`
+	StartedAt          time.Time           `json:"startedAt,omitzero"`
 	// AdmittedBytes is the memory estimate the engine was admitted with, so an
 	// agent that adopts it counts that memory as committed (#2080).
 	AdmittedBytes uint64 `json:"admittedBytes,omitempty"`
@@ -114,7 +120,7 @@ func (s *engineRecordStore) WriteProvisional(namespace, name, runtime string, sp
 	return s.write(engineRecord{
 		Namespace: namespace, Name: name, State: engineRecordProvisional, PID: sp.PID, PGID: sp.PGID,
 		StartToken: tok, Executable: sp.Executable, LaunchPath: sp.LaunchPath, Port: sp.Port, Runtime: runtime,
-		ModelPath: sp.ModelPath, LogPath: sp.LogPath, BindHost: sp.BindHost,
+		ModelPath: sp.ModelPath, LogPath: sp.LogPath, BindHost: sp.BindHost, MetalRuntime: sp.MetalRuntime,
 	})
 }
 
@@ -131,7 +137,8 @@ func (s *engineRecordStore) WriteRunning(p *ManagedProcess) error {
 	hailo := p.Hailo
 	rec := engineRecord{
 		Namespace: p.Namespace, Name: p.Name, State: engineRecordRunning, PID: p.PID, StartToken: tok,
-		Port: p.Port, Runtime: p.Runtime, ModelPath: p.ModelPath, ModelID: p.ModelID, SpecHash: p.SpecHash,
+		Port: p.Port, Runtime: p.Runtime, MetalRuntime: p.MetalRuntime, ModelPath: p.ModelPath, ModelID: p.ModelID,
+		SpecHash: p.SpecHash,
 		Priority: p.Priority, EvictionProtection: p.EvictionProtection, StartedAt: p.StartedAt,
 		AdmittedBytes: p.AdmittedBytes, Hailo: &hailo,
 	}

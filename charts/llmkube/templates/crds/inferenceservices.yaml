@@ -5118,6 +5118,9 @@ spec:
                 description: |-
                   ProbeOverrides allows replacing the auto-generated health probes.
                   Useful for runtimes with non-HTTP health endpoints (e.g., TCP, WebSocket).
+                  On Metal, a MetalRuntime service takes each probe set here in place of
+                  the MetalRuntime's: httpGet and tcpSocket on the engine's own port, and
+                  exec probes whose command the agent's binary rules allow.
                 properties:
                   liveness:
                     description: Liveness overrides the liveness probe.
@@ -5821,7 +5824,9 @@ spec:
                       Memory is the pod's memory RESERVATION (e.g., "4Gi"), translated to
                       requests.memory. It also sets limits.memory unless MemoryLimit is given,
                       so by default request and limit are the same quantity and the container
-                      is Guaranteed for memory.
+                      is Guaranteed for memory. On Metal, for a MetalRuntime service, it is
+                      the charge memory admission takes in place of the MetalRuntime's
+                      spec.memory; the agent ignores it for every other Metal runtime.
                     pattern: ^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$
                     type: string
                   memoryLimit:
@@ -5970,23 +5975,12 @@ spec:
                   "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
                   exact speculative decoding on MLX; serves an MLX model directory). The
                   agent must have the matching binary configured.
+                  Any other name, on a Metal Model, selects the MetalRuntime of that name in
+                  the InferenceService's namespace; it is refused on any other Model.
                   No schema default: an unset value must reach the metal-agent as empty so
                   its --runtime flag applies (#525).
-                enum:
-                - llamacpp
-                - llamacpp-router
-                - personaplex
-                - vllm
-                - tgi
-                - sglang
-                - radiance
-                - generic
-                - mlx-server
-                - omlx
-                - vllm-swift
-                - ollama
-                - tensorfold
-                - dluth
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               runtimeClassName:
                 description: |-
@@ -6793,8 +6787,9 @@ spec:
                   The kubelet's window is failureThreshold * periodSeconds, so the budget
                   is quantized up to the next probe period. probeOverrides.startup replaces
                   the startup probe outright and then this field does not apply. Changing
-                  it changes the pod template, so it rolls the pods. It sets the in-cluster
-                  kubelet probe only: on Metal the startup budget is the metal-agent's
+                  it changes the pod template, so it rolls the pods. On Metal it sets the
+                  startup probe of a MetalRuntime service the same way; for every other
+                  Metal runtime the startup budget is the metal-agent's
                   --llama-server-startup-timeout (and its per-engine peers).
                 type: string
                 x-kubernetes-validations:

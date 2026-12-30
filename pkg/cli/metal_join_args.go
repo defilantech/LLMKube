@@ -51,6 +51,7 @@ var metalAgentFlags = map[string]agentFlagKind{
 	"allow-model-memory-budget-override": agentFlagBool,
 	"allow-unlabeled-source-secrets":     agentFlagBool,
 	"allow-unsafe-extra-args":            agentFlagBool,
+	"allowed-binary-roots":               agentFlagString,
 	"allowed-download-hosts":             agentFlagString,
 	"allowed-model-roots":                agentFlagString,
 	"apple-power-enabled":                agentFlagBool,

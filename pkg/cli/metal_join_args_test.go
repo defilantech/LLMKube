@@ -17,7 +17,9 @@ limitations under the License.
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"go/ast"
 	"go/parser"
@@ -461,5 +463,30 @@ func TestPlanMetalAgentArgs(t *testing.T) {
 					tc.logLevel, tc.extras, plan.notes)
 			}
 		})
+	}
+}
+
+// TestRequireLlamaServer: join needs llama-server only for an agent whose
+// --runtime is llama.cpp; a metal-only runtime or a MetalRuntime's name runs
+// without it.
+func TestRequireLlamaServer(t *testing.T) {
+	missing := errors.New("llama-server not found")
+	for _, tc := range []struct {
+		runtime string
+		want    error
+	}{
+		{"", missing},
+		{"llama-server", missing},
+		{"omlx", nil},
+		{"strata", nil},
+	} {
+		var plan metalJoinArgPlan
+		if tc.runtime != "" {
+			plan.extras = []agentArg{{name: "runtime", value: tc.runtime, hasValue: true}}
+		}
+		var log bytes.Buffer
+		if err := requireLlamaServer(plan, missing, &log); !errors.Is(err, tc.want) {
+			t.Errorf("--runtime %q: requireLlamaServer = %v, want %v", tc.runtime, err, tc.want)
+		}
 	}
 }

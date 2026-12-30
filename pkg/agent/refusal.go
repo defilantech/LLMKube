@@ -50,6 +50,7 @@ const (
 	EventReasonRuntimeNotAvailable      = inferencev1alpha1.ReasonRuntimeNotAvailable
 	EventReasonRuntimeCannotServeSource = inferencev1alpha1.ReasonRuntimeCannotServeSource
 	EventReasonDeviceInUse              = inferencev1alpha1.ReasonDeviceInUse
+	EventReasonProbeOverrideRejected    = inferencev1alpha1.ReasonProbeOverrideRejected
 )
 
 // runtimeNotAvailableMessage is the refusal message for an InferenceService
@@ -203,10 +204,16 @@ func (a *MetalAgent) checkModelPreflight(
 func (a *MetalAgent) checkModelCacheSlot(
 	ctx context.Context, isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, runtime string,
 ) error {
-	if runtime != runtimeLlamaServer && runtime != runtimeLlamaCPP {
-		return nil
-	}
-	if isLocalModelSource(model.Spec.Source) {
+	switch {
+	case runtime == runtimeLlamaServer, runtime == runtimeLlamaCPP:
+		if isLocalModelSource(model.Spec.Source) {
+			return nil
+		}
+	case inferencev1alpha1.IsMetalRuntimeName(runtime):
+		if !isDownloadedModelSource(model.Spec.Source) {
+			return nil
+		}
+	default:
 		return nil
 	}
 	slot := modelCacheSlot(a.config.ModelStorePath, model.Name, model.Spec.Source)

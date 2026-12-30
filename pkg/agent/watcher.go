@@ -140,6 +140,9 @@ type InferenceServiceWatcher struct {
 	// resetConnections and onReachable are the API hooks; see SetAPIHooks.
 	resetConnections func()
 	onReachable      func()
+	// refreshMetalRuntimes runs after each successful list; see
+	// SetMetalRuntimeRefresh.
+	refreshMetalRuntimes func(ctx context.Context)
 	// modelGone maps the key of each served InferenceService whose Model is
 	// NotFound to the time the poll first found it missing. The service is
 	// kept, with no events, until defaultModelGoneGrace has passed, so a
@@ -217,6 +220,14 @@ func (w *InferenceServiceWatcher) SetPollInterval(d time.Duration) {
 func (w *InferenceServiceWatcher) SetAPIHooks(reset, reachable func()) {
 	w.resetConnections = reset
 	w.onReachable = reachable
+}
+
+// SetMetalRuntimeRefresh sets what the watcher runs after each successful
+// InferenceService list and before it sends that list's events: the agent
+// lists MetalRuntimes there and requeues the services whose MetalRuntime
+// changed, which this poll then delivers. Call it before Watch.
+func (w *InferenceServiceWatcher) SetMetalRuntimeRefresh(refresh func(ctx context.Context)) {
+	w.refreshMetalRuntimes = refresh
 }
 
 // SetAPIServer names the API server the watcher lists from, as the
@@ -322,6 +333,9 @@ func (w *InferenceServiceWatcher) list(ctx context.Context) (*inferencev1alpha1.
 		return nil, err
 	}
 	w.noteListSucceeded()
+	if w.refreshMetalRuntimes != nil {
+		w.refreshMetalRuntimes(ctx)
+	}
 	return list, nil
 }
 

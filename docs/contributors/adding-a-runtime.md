@@ -59,13 +59,14 @@ case "yourengine":
     return &YourEngineBackend{}
 ```
 
-### 5. Add the enum value
+### 5. Reserve the name
 
-In `api/v1alpha1/inferenceservice_types.go`, update the runtime validation:
-
-```go
-// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;radiance;generic;yourengine;mlx-server;omlx;vllm-swift;ollama;tensorfold
-```
+`spec.runtime` is a DNS-label pattern, not an enum: a name that is not built
+in selects a MetalRuntime. Add the new name to `BuiltInRuntimes` in
+`api/v1alpha1/constants.go`, and to the reserved-name rule on the
+`MetalRuntime` type in `api/v1alpha1/metalruntime_types.go`, so no
+MetalRuntime can take it; `TestMetalRuntimeCRDReservesTheBuiltInRuntimeNames`
+fails until the two agree.
 
 Do not add a `+kubebuilder:default` to this field. An unset runtime must stay
 empty: the controller treats it as `llamacpp`, and the metal-agent treats it as
@@ -162,5 +163,17 @@ A new metal-agent runtime has no `RuntimeBackend`. Instead it needs a
 `ProcessExecutor` in `pkg/agent/` (`executor_tensorfold.go` is a compact
 template: per-process log, reaper-tracked child, health wait that ends when the
 child exits), a registration in `MetalAgent.buildExecutors`, a case in
-`validateRuntimeFormat`, a binary flag in `cmd/metal-agent/main.go`, and its
-name in the runtime list of `TestCRDRuntimeContract`.
+`validateRuntimeFormat`, a binary flag in `cmd/metal-agent/main.go`, its
+name in `BuiltInRuntimes` and the MetalRuntime reserved-name rule (step 5),
+and its name in the runtime list of `TestCRDRuntimeContract`.
+
+A host engine that serves OpenAI-compatible `/v1` routes, one process per
+model or a daemon that loads models on command, such as a tiered-memory
+engine, may need no code at all: describe it in a `MetalRuntime` (its binary
+and argument template, or its daemon port and lifecycle hooks, with
+Kubernetes probes and a memory charge) and name it in `spec.runtime`
+(`pkg/agent/executor_metal_runtime.go`; see "Run another engine
+(MetalRuntime)" in `docs/site/guides/macos-metal.md`). A new built-in runtime
+name must also go into `inferencev1alpha1.BuiltInRuntimes` and the
+MetalRuntime CRD's reserved-name rule, which
+`TestMetalRuntimeCRDReservesTheBuiltInRuntimeNames` keeps in step.

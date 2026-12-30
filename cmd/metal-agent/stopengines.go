@@ -21,7 +21,10 @@ type stopEnginesOptions struct {
 	Namespace   string
 	KubeContext string
 	OllamaPort  int
-	LogLevel    string
+	// AllowedBinaryRoots is the agent's --allowed-binary-roots, for the
+	// lifecycle.preStop of a MetalRuntime engine.
+	AllowedBinaryRoots string
+	LogLevel           string
 }
 
 // stopEnginesUsage is the subcommand's usage on goos, with the command that
@@ -53,6 +56,8 @@ func parseStopEnginesArgs(args []string) (stopEnginesOptions, error) {
 		"Namespace the agent watched, for log lines only: every recorded engine is stopped")
 	fs.StringVar(&opts.KubeContext, "kube-context", "", "kubeconfig context to withdraw endpoints with")
 	fs.IntVar(&opts.OllamaPort, "ollama-port", agent.DefaultOllamaPort, "Port of the Ollama daemon")
+	fs.StringVar(&opts.AllowedBinaryRoots, "allowed-binary-roots", "",
+		"The agent's --allowed-binary-roots, which the lifecycle.preStop of a MetalRuntime engine runs under")
 	fs.StringVar(&opts.LogLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	if kc := flag.Lookup("kubeconfig"); kc != nil {
 		fs.Var(kc.Value, "kubeconfig", kc.Usage)
@@ -85,16 +90,22 @@ func runStopEnginesCommand(args []string) int {
 	defer func() { _ = baseLogger.Sync() }()
 	logger := baseLogger.Sugar()
 
+	allowedBinaryRoots, err := agent.ParseAllowedBinaryRoots(splitCSV(opts.AllowedBinaryRoots), hostGOOS)
+	if err != nil {
+		logger.Errorw("invalid --allowed-binary-roots", "error", err)
+		return 2
+	}
 	k8sClient := buildStopEnginesClient(opts.KubeContext)
 	if k8sClient == nil {
 		logger.Warnw("no Kubernetes client: endpoints are not withdrawn, engines are still stopped")
 	}
 	err = agent.RunStopEngines(context.Background(), agent.StopEnginesConfig{
-		StateDir:   opts.StateDir,
-		Namespace:  opts.Namespace,
-		K8sClient:  k8sClient,
-		OllamaPort: opts.OllamaPort,
-		Logger:     logger,
+		StateDir:           opts.StateDir,
+		Namespace:          opts.Namespace,
+		K8sClient:          k8sClient,
+		OllamaPort:         opts.OllamaPort,
+		AllowedBinaryRoots: allowedBinaryRoots,
+		Logger:             logger,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "stop-engines: some engines were not stopped:\n%v\n", err)

@@ -55,6 +55,9 @@ type Route struct {
 	Port int
 	// Ready is true when the engine is serving.
 	Ready bool
+	// APIPrefix, when set, replaces the /v1 of an allowed /v1/<route> on
+	// the way to the engine: a daemon MetalRuntime's spec.daemon.apiPrefix.
+	APIPrefix string
 }
 
 // Router resolves relay targets to engine routes.
@@ -157,7 +160,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the stream is cut after the chunks already sent. HTTP/2 is always full
 	// duplex; a writer that cannot enable it (a test recorder) is left as is.
 	_ = http.NewResponseController(sw).EnableFullDuplex()
-	s.proxy(route.Port).ServeHTTP(sw, r)
+	s.proxy(route.Port, route.APIPrefix).ServeHTTP(sw, r)
 }
 
 func (s *Server) serveReady(w http.ResponseWriter, route Route) {
@@ -246,12 +249,14 @@ func answerMissingMetrics(resp *http.Response) {
 // they are headers that arrive after the checks ran.
 //
 // An engine's 404 for GET /metrics becomes an empty 200 scrape (see
-// answerMissingMetrics).
-func (s *Server) proxy(port int) *httputil.ReverseProxy {
+// answerMissingMetrics). A non-empty apiPrefix replaces the /v1 of a /v1/
+// path (WithAPIPrefix).
+func (s *Server) proxy(port int, apiPrefix string) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			WithAPIPrefix(pr.Out.URL, apiPrefix)
 			pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 			pr.Out.Header["X-Forwarded-Proto"] = pr.In.Header["X-Forwarded-Proto"]
 			pr.Out.Header.Del("Upgrade")
@@ -273,6 +278,23 @@ func (s *Server) proxy(port int) *httputil.ReverseProxy {
 			s.logger.Warnw("ingress upstream error", "target", target.Host, "err", err.Error())
 			writeJSONError(rw, http.StatusBadGateway, "upstream inference process unreachable")
 		},
+	}
+}
+
+// openAIPathPrefix is the path prefix of the OpenAI-compatible routes.
+const openAIPathPrefix = "/v1"
+
+// WithAPIPrefix replaces the /v1 of u's path, when the path is /v1 or starts
+// with /v1/, with apiPrefix, so an engine that serves those routes elsewhere
+// gets them where it serves them. An empty apiPrefix, or any other path,
+// leaves u as it is. It is exported for pkg/agent's host-side client proxy.
+func WithAPIPrefix(u *url.URL, apiPrefix string) {
+	if apiPrefix == "" || (u.Path != openAIPathPrefix && !strings.HasPrefix(u.Path, openAIPathPrefix+"/")) {
+		return
+	}
+	u.Path = apiPrefix + strings.TrimPrefix(u.Path, openAIPathPrefix)
+	if u.RawPath != "" {
+		u.RawPath = apiPrefix + strings.TrimPrefix(u.RawPath, openAIPathPrefix)
 	}
 }
 

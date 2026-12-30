@@ -116,6 +116,11 @@ func TestDecodeRejectsInvalidReports(t *testing.T) {
 		{"certificate not base64", `{"ingressCert":"-----BEGIN CERTIFICATE-----"}`, "ingressCert"},
 		{"certificate URL-safe base64", `{"ingressCert":"MIIB_2Vy-A=="}`, "ingressCert"},
 		{"oversized certificate", `{"ingressCert":"` + strings.Repeat("A", MaxIngressCertLength+4) + `"}`, "ingressCert"},
+		{"too many MetalRuntimes", `{"servableMetalRuntimes":["` +
+			strings.TrimSuffix(strings.Repeat(`a","`, MaxServableMetalRuntimes+1), `","`) + `"]}`, "servableMetalRuntimes"},
+		{"a MetalRuntime name that is not a DNS label", `{"servableMetalRuntimes":["Strata"]}`, "servableMetalRuntimes[0]"},
+		{"an overlong MetalRuntime name", `{"servableMetalRuntimes":["` + strings.Repeat("a", 64) + `"]}`,
+			"servableMetalRuntimes[0]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,6 +187,9 @@ func TestMaxAnnotationHoldsFullReport(t *testing.T) {
 	for i := range MaxCandidates {
 		r.Candidates = append(r.Candidates, Candidate{
 			Address: fmt.Sprintf("fd7a:115c:a1e0:ab12:4843:cd96:6258:%04x", i), Source: strings.Repeat("s", maxSource)})
+	}
+	for i := range MaxServableMetalRuntimes {
+		r.ServableMetalRuntimes = append(r.ServableMetalRuntimes, fmt.Sprintf("%s%02d", strings.Repeat("r", 61), i))
 	}
 	raw, err := Encode(r)
 	if err != nil {

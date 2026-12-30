@@ -166,6 +166,24 @@ type ExecutorConfig struct {
 	// override any earlier flag llama-server emitted (last-wins).
 	ExtraArgs []string
 
+	// MetalRuntime is the MetalRuntime the service runs, resolved on this
+	// host; nil for every built-in runtime.
+	MetalRuntime *resolvedMetalRuntime
+
+	// MetalRuntimeProbes are the probes of a MetalRuntime service: the
+	// MetalRuntime's, with the InferenceService's spec.probeOverrides
+	// applied. Nil means the MetalRuntime's own.
+	MetalRuntimeProbes *metalRuntimeProbes
+
+	// AdmittedMemoryBytes is the charge memory admission took for this
+	// start; a MetalRuntime receives it as {memoryMiB}. Zero when admission
+	// did not size the start.
+	AdmittedMemoryBytes uint64
+
+	// metalRuntimeEngine is what the MetalRuntime executor records about the
+	// engine it is starting, for the provisional record.
+	metalRuntimeEngine *metalRuntimeEngine
+
 	// BindHost overrides the address an inference engine binds to. Empty
 	// means engineBindHost (loopback). The agent's deprecated
 	// --legacy-direct-endpoints mode sets this to "0.0.0.0" to restore the

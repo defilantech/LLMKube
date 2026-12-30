@@ -132,7 +132,7 @@ func TestComputeSpecHash_UnchangedForExistingSpecs(t *testing.T) {
 	if got := legacyHash(two); got != replicasTwoBefore2410 {
 		t.Errorf("pre-#2410 hash with replicas 2 = %s, want %s", got, replicasTwoBefore2410)
 	}
-	if !sameEngineSpec(replicasTwoBefore2410, two) {
+	if !sameEngineSpec(replicasTwoBefore2410, two, "") {
 		t.Error("sameEngineSpec rejects the pre-#2410 record of a replicas 2 service: the upgrade would restart it")
 	}
 }
@@ -263,7 +263,7 @@ func TestSameEngineSpec(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := sameEngineSpec(tc.stored, tc.isvc); got != tc.want {
+			if got := sameEngineSpec(tc.stored, tc.isvc, ""); got != tc.want {
 				t.Errorf("sameEngineSpec = %v, want %v", got, tc.want)
 			}
 		})

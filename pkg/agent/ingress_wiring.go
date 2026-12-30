@@ -218,7 +218,11 @@ func (a *MetalAgent) Route(namespace, name string) (ingress.Route, bool) {
 	if !ok || p == nil {
 		return ingress.Route{}, false
 	}
-	return ingress.Route{Runtime: p.Runtime, Port: p.Port, Ready: p.Healthy}, true
+	route := ingress.Route{Runtime: p.Runtime, Port: p.Port, Ready: p.Healthy}
+	if p.MetalRuntime != nil {
+		route.APIPrefix = p.MetalRuntime.APIPrefix
+	}
+	return route, true
 }
 
 // ServesNamespace implements ingress.Router: whether any process this agent

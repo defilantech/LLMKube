@@ -87,6 +87,12 @@ var getpgidFn = syscall.Getpgid
 // the record of an engine that may still run. A record with no group of its
 // own (pgid <= 0 or pgid != pid) is refused without a signal.
 func stopEngineGroup(pid, pgid int, token string, inspect processInspector) error {
+	return stopEngineGroupWithin(pid, pgid, token, inspect, stopGracePeriod)
+}
+
+// stopEngineGroupWithin is stopEngineGroup with grace between SIGTERM and
+// SIGKILL.
+func stopEngineGroupWithin(pid, pgid int, token string, inspect processInspector, grace time.Duration) error {
 	if pid <= 0 {
 		return fmt.Errorf("refusing to stop invalid PID %d", pid)
 	}
@@ -108,7 +114,7 @@ func stopEngineGroup(pid, pgid int, token string, inspect processInspector) erro
 		}
 		return fmt.Errorf("failed to send SIGTERM to process group %d: %w", pgid, err)
 	}
-	deadline := time.Now().Add(stopGracePeriod)
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		err := killFn(pid, 0)
 		if errors.Is(err, syscall.EPERM) {
@@ -397,7 +403,7 @@ func (t *childTracker) afterSpawn(
 	}
 	sp := SpawnedProcess{
 		PID: cmd.Process.Pid, Port: port, Executable: executable, LaunchPath: cmd.Path, ModelPath: modelPath,
-		LogPath: logPath, BindHost: bindHost(cfg),
+		LogPath: logPath, BindHost: bindHost(cfg), MetalRuntime: cfg.metalRuntimeEngine,
 	}
 	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
 		sp.PGID = sp.PID
@@ -437,12 +443,17 @@ func (t *childTracker) untrackChild(pid int) {
 // child is stopped through its reaper; an untracked PID is signalled and
 // polled until it is gone.
 func (t *childTracker) stopChild(pid int) error {
+	return t.stopChildWithin(pid, stopGracePeriod)
+}
+
+// stopChildWithin is stopChild with grace between SIGTERM and SIGKILL.
+func (t *childTracker) stopChildWithin(pid int, grace time.Duration) error {
 	if pid <= 0 {
 		// kill(2) treats 0 and negative values as process groups, never a single engine.
 		return fmt.Errorf("refusing to stop invalid PID %d", pid)
 	}
 	if exit := t.trackedChild(pid); exit != nil {
-		return t.stopTrackedChild(pid, exit)
+		return t.stopTrackedChild(pid, exit, grace)
 	}
 
 	// Untracked: a PID this process did not spawn (an engine adopted across an
@@ -454,7 +465,7 @@ func (t *childTracker) stopChild(pid int) error {
 		}
 		return fmt.Errorf("failed to send SIGTERM to process %d: %w", pid, err)
 	}
-	deadline := time.Now().Add(stopGracePeriod)
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return nil
@@ -471,7 +482,7 @@ func (t *childTracker) stopChild(pid int) error {
 // leader exits, the rest of the group gets what is left of the grace period
 // before it is SIGKILLed, since a member that ignores SIGTERM would otherwise
 // outlive the agent unrecorded.
-func (t *childTracker) stopTrackedChild(pid int, exit *childExit) error {
+func (t *childTracker) stopTrackedChild(pid int, exit *childExit, grace time.Duration) error {
 	defer t.untrackChild(pid)
 
 	select {
@@ -492,9 +503,9 @@ func (t *childTracker) stopTrackedChild(pid int, exit *childExit) error {
 		return fmt.Errorf("failed to send SIGTERM to process %d: %w", pid, err)
 	}
 
-	deadline := time.Now().Add(stopGracePeriod)
+	deadline := time.Now().Add(grace)
 	select {
-	case <-time.After(stopGracePeriod):
+	case <-time.After(grace):
 		_ = syscall.Kill(target, syscall.SIGKILL)
 		return &KilledAfterGraceError{PID: pid}
 	case <-exit.done:

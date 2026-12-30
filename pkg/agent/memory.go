@@ -104,7 +104,9 @@ type MemoryBudget struct {
 	HeadroomBytes uint64
 }
 
-const overheadBytes = 512 * 1024 * 1024 // 512 MiB constant overhead
+// engineOverheadBytes is the fixed 512 MiB an estimate adds for an engine's
+// runtime buffers beyond its weights and KV cache.
+const engineOverheadBytes = 512 * 1024 * 1024
 
 // EstimateOptions tweaks EstimateModelMemoryWithOptions's KV-cache calculation.
 // Empty values reproduce the historical defaults (f16 K and V) and the
@@ -335,7 +337,7 @@ func EstimateModelMemoryWithOptions(
 		if opts.RecurrentStateBytes > math.MaxUint64/4 {
 			return fallbackEstimate(fileSizeBytes)
 		}
-		total := fileSizeBytes + kvCache + opts.RecurrentStateBytes + uint64(overheadBytes)
+		total := fileSizeBytes + kvCache + opts.RecurrentStateBytes + uint64(engineOverheadBytes)
 		if total < fileSizeBytes { // addition overflow
 			return fallbackEstimate(fileSizeBytes)
 		}
@@ -343,7 +345,7 @@ func EstimateModelMemoryWithOptions(
 			WeightsBytes:        fileSizeBytes,
 			KVCacheBytes:        kvCache,
 			RecurrentStateBytes: opts.RecurrentStateBytes,
-			OverheadBytes:       uint64(overheadBytes),
+			OverheadBytes:       uint64(engineOverheadBytes),
 			TotalBytes:          total,
 		}
 	}
@@ -372,14 +374,14 @@ func EstimateModelMemoryWithOptions(
 	}
 	kvCache := uint64(math.Ceil(float64(product) * bytesPerKV))
 
-	total := fileSizeBytes + kvCache + uint64(overheadBytes)
+	total := fileSizeBytes + kvCache + uint64(engineOverheadBytes)
 	if total < fileSizeBytes { // addition overflow
 		return fallbackEstimate(fileSizeBytes)
 	}
 	return MemoryEstimate{
 		WeightsBytes:  fileSizeBytes,
 		KVCacheBytes:  kvCache,
-		OverheadBytes: uint64(overheadBytes),
+		OverheadBytes: uint64(engineOverheadBytes),
 		TotalBytes:    total,
 	}
 }
@@ -388,11 +390,11 @@ func EstimateModelMemoryWithOptions(
 // metadata is unavailable or the KV cache calculation would overflow.
 func fallbackEstimate(fileSizeBytes uint64) MemoryEstimate {
 	scaled := uint64(math.Ceil(float64(fileSizeBytes) * 1.2))
-	total := scaled + uint64(overheadBytes)
+	total := scaled + uint64(engineOverheadBytes)
 	return MemoryEstimate{
 		WeightsBytes:  fileSizeBytes,
 		KVCacheBytes:  0,
-		OverheadBytes: scaled - fileSizeBytes + uint64(overheadBytes),
+		OverheadBytes: scaled - fileSizeBytes + uint64(engineOverheadBytes),
 		TotalBytes:    total,
 	}
 }

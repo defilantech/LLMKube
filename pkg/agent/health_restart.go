@@ -431,7 +431,7 @@ func (a *MetalAgent) runRestart(ctx context.Context, key string) {
 		}
 		return
 	default:
-		specHash = computeSpecHash(isvc)
+		specHash = a.desiredSpecHash(isvc)
 		processRestarts.WithLabelValues(name, namespace).Inc()
 		a.logger.Infow("restarting inference service",
 			"namespace", namespace, "name", name)

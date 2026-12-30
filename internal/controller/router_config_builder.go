@@ -437,7 +437,8 @@ func (r *ModelRouterReconciler) resolveInferenceServiceAddress(
 // (DluthBackend.BuildArgs emits --name from the user's flag or the modelRef).
 // Radiance serves the primary model under
 // spec.modelRef, the models: key LLMKube writes (radianceServedID); a backend
-// for an additional model sets backendModelID to that model's name. llama.cpp
+// for an additional model sets backendModelID to that model's name. A
+// MetalRuntime serves what metalRuntimeServedModel returns. llama.cpp
 // ignores the field. A missing InferenceService or Model, or an empty
 // ModelRef, degrades to "" (the InferenceService name fallback) rather than
 // failing the compile; the address path already reports the backend unhealthy.
@@ -472,6 +473,9 @@ func (r *ModelRouterReconciler) localBackendServedModel(
 		return radianceServedID(isvc)
 	case inferencev1alpha1.RuntimeOMLX, inferencev1alpha1.RuntimeOllama:
 	default:
+		if inferencev1alpha1.IsMetalRuntimeName(runtimeName) {
+			return r.metalRuntimeServedModel(ctx, namespace, isvc, runtimeName)
+		}
 		return ""
 	}
 	if isvc.Spec.ModelRef == "" {
@@ -915,6 +919,26 @@ func (r *ModelRouterReconciler) compileConcurrencyLimit(
 	}
 	n := servedConcurrencyLimit(isvc, servedByMetalAgent(isvc, model))
 	return int32(n), nil //nolint:gosec // G115: every source is an int32 field, a flag parsed at 32 bits, or a product capped at MaxInt32
+}
+
+// metalRuntimeServedModel is the model a MetalRuntime serves for isvc, as
+// the metal-agent tells it {servedModel}: for a daemon MetalRuntime the
+// daemon's id for the Model (inferencev1alpha1.MetalRuntimeDaemonModelID),
+// otherwise the modelRef. A MetalRuntime or Model that cannot be read
+// degrades to the modelRef.
+func (r *ModelRouterReconciler) metalRuntimeServedModel(
+	ctx context.Context, namespace string, isvc *inferencev1alpha1.InferenceService, runtimeName string,
+) string {
+	mr := &inferencev1alpha1.MetalRuntime{}
+	if err := r.Get(ctx, types.NamespacedName{Name: runtimeName, Namespace: namespace}, mr); err != nil ||
+		mr.Spec.Daemon == nil || isvc.Spec.ModelRef == "" {
+		return servedModelName(isvc, nil)
+	}
+	model := &inferencev1alpha1.Model{}
+	if err := r.Get(ctx, types.NamespacedName{Name: isvc.Spec.ModelRef, Namespace: namespace}, model); err != nil {
+		return servedModelName(isvc, nil)
+	}
+	return inferencev1alpha1.MetalRuntimeDaemonModelID(model)
 }
 
 // runtimeSetByMetalAgent reports whether an unset runtime is left to the

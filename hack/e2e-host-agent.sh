@@ -43,6 +43,8 @@
 #   suite_checks              run the suite's own checks, after the
 #                             harness's.
 # and may define:
+#   suite_agent_volumes HOST  print the extra volumes HOST's agent container
+#                             mounts, one SOURCE:TARGET[:ro] per line.
 #   suite_cleanup             remove what the suite made beyond its labeled
 #                             containers, which the harness removes. Every
 #                             cleanup calls it.
@@ -267,8 +269,13 @@ EOF
 	[ "$(docker inspect -f '{{index .Config.Labels "llmkube-e2e-cluster"}}' "$h-engine")" = "$CLUSTER" ] ||
 		fail "suite $SUITE started $h-engine without the labels in E2E_LABELS"
 	while IFS= read -r arg; do args+=("$arg"); done < <(suite_agent_args "$h")
+	local volume volumes=()
+	if declare -F suite_agent_volumes >/dev/null; then
+		while IFS= read -r volume; do volumes+=(-v "$volume"); done < <(suite_agent_volumes "$h")
+	fi
 	docker run -d --name "$h-agent" "${E2E_LABELS[@]}" --network "container:$h-engine" \
 		-v "$dir:/host" -v "$WORK/llmkube-metal-agent:/usr/local/bin/llmkube-metal-agent:ro" \
+		${volumes[@]+"${volumes[@]}"} \
 		"$AGENT_BASE_IMG" llmkube-metal-agent \
 		--kubeconfig /host/kubeconfig --namespace "$h" --metal-node "$h" \
 		--renew-service-account-token ${args[@]+"${args[@]}"} >/dev/null

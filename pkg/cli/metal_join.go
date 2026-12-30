@@ -618,7 +618,7 @@ func requireLlamaServer(plan metalJoinArgPlan, missing error, log io.Writer) err
 		return nil
 	}
 	rt := planRuntime(plan)
-	if !inferencev1alpha1.IsMetalOnlyRuntime(rt) {
+	if !inferencev1alpha1.IsMetalOnlyRuntime(rt) && !inferencev1alpha1.IsMetalRuntimeName(rt) {
 		return missing
 	}
 	_, _ = fmt.Fprintf(log, "llama-server not found: the agent runs --runtime %s without llama.cpp, "+

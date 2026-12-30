@@ -277,11 +277,13 @@ every namespace, in a Role per watched namespace otherwise.
   - update
   - watch
 # MetalNodes are created by the admin (llmkube metal token create); the
-# controller only reads them and writes their status.
+# controller only reads them and writes their status. It reads MetalRuntimes
+# for the model a daemon serves, and never writes them.
 - apiGroups:
   - inference.llmkube.dev
   resources:
   - metalnodes
+  - metalruntimes
   verbs:
   - get
   - list

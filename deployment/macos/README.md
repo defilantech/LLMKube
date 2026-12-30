@@ -525,6 +525,16 @@ A few behavior notes:
 - The dial timeout is 10 seconds; there is no overall download timeout, so a slow but healthy transfer of a large model is not cut short. What bounds a download is its size: see "`--max-download-size` flag (download cap)" below.
 - A DNS64 address is judged by its embedded IPv4 address, so a public IPv4-only host stays reachable on a DNS64 network while the loopback and private ranges stay blocked.
 
+### `--allowed-binary-roots` flag (MetalRuntime programs)
+
+A `MetalRuntime`'s `binary`, and the `command[0]` of each of its `exec` probes and lifecycle handlers, is a bare program name the agent looks up on its own `$PATH`, with symlinks followed. A program that resolves into a system directory (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, and on macOS `/System` and `/Library/Apple`) is refused with `RuntimeNotAvailable`, naming the program and the path it resolved to. To allow one of those directories anyway, for example `/usr/bin` for an engine installed by the system package manager:
+
+```bash
+llmkube-metal-agent --allowed-binary-roots=/usr/bin
+```
+
+Each entry must be an absolute, existing directory inside the system directories; the agent refuses to start with any other. The agent's own `llmkube-metal-agent probe ...` is always allowed. See "Run another engine (MetalRuntime)" in `docs/site/guides/macos-metal.md`.
+
 ### `spec.sha256` digest verification
 
 When a `Model`'s `spec.sha256` is set, the agent verifies a downloaded source against it before the file is used. A mismatch deletes the file and refuses to start the InferenceService with reason `ModelDigestMismatch` (a Warning Event, plus `status.schedulingStatus`/`status.schedulingMessage`). A verified file gets a `<file>.sha256` stamp beside it, so a later restart does not re-hash a potentially huge model unless the stamp is missing or stale. The stamp is the same `digest size mtime` triple the cluster-side download init container writes, so a cache populated by either one is legible to the other; a bare-digest stamp from an older agent release is not trusted, and is hashed once and rewritten.
@@ -1738,7 +1748,7 @@ On a Metal InferenceService (`kubectl describe inferenceservice <name>`):
 - From the agent: `RelayNotAdopted`, `ExtraArgsRejected`,
   `EndpointNameConflict`, `ModelSourceNotAllowed`, `ServiceNameTooLong`,
   `ModelDigestMismatch`, `ModelDownloadTooLarge`, `ModelDownloadNoSpace`, `SourceSecretNotAllowed`,
-  `RuntimeNotAvailable`, `RuntimeCannotServeSource`, `DeviceInUse`, `SourceSecretUnlabeled`, `StartFailed`,
+  `RuntimeNotAvailable`, `RuntimeCannotServeSource`, `DeviceInUse`, `ProbeOverrideRejected`, `SourceSecretUnlabeled`, `StartFailed`,
   `EngineExited`
   (Warning).
 

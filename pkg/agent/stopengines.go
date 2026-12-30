@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"syscall"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/agent/policy"
 )
 
 // DefaultOllamaPort is the port the agent expects Ollama on when none is set.
@@ -35,7 +37,10 @@ type StopEnginesConfig struct {
 	K8sClient client.Client
 	// OllamaPort is the Ollama daemon's port; 0 means DefaultOllamaPort.
 	OllamaPort int
-	Logger     *zap.SugaredLogger
+	// AllowedBinaryRoots is the agent's --allowed-binary-roots, for the
+	// lifecycle.preStop of a MetalRuntime record.
+	AllowedBinaryRoots policy.Roots
+	Logger             *zap.SugaredLogger
 }
 
 // RunStopEngines stops every engine recorded under <stateDir>/engines without
@@ -111,6 +116,9 @@ func stopRecordedEngine(ctx context.Context, cfg StopEnginesConfig, rec engineRe
 	case rec.Runtime == runtimeOMLX:
 		// The oMLX daemon is not adopted, so it is not signalled either.
 		return nil
+	case rec.MetalRuntime != nil && rec.MetalRuntime.Daemon:
+		// Unload the model; the daemon is the operator's.
+		return runRecordedPreStop(cfg, rec)
 	case rec.PID <= 0:
 		if rec.Runtime != runtimeOllama {
 			return nil
@@ -119,14 +127,34 @@ func stopRecordedEngine(ctx context.Context, cfg StopEnginesConfig, rec engineRe
 	case rec.PGID != rec.PID:
 		return fmt.Errorf("record has pgid %d for pid %d: not a group leader, left alone", rec.PGID, rec.PID)
 	}
+	grace := stopGracePeriod
+	if rec.MetalRuntime != nil {
+		deadline := time.Now().Add(rec.MetalRuntime.gracePeriod())
+		if err := runRecordedPreStop(cfg, rec); err != nil {
+			cfg.Logger.Warnw("MetalRuntime engine failed its lifecycle.preStop; stopping it anyway",
+				"key", rec.Namespace+"/"+rec.Name, "error", err)
+		}
+		grace = max(time.Until(deadline), minimumGraceAfterPreStop)
+	}
 	// stopEngineGroup signals only after the start token proves the PID is
 	// the process the agent forked: a dead PID or one another program now
 	// holds is already gone (record removed), while an engine whose
 	// executable changed since it was recorded is still ours and is stopped.
-	if err := stopEngineGroup(rec.PID, rec.PGID, rec.StartToken, inspect); !engineStopped(err) {
+	if err := stopEngineGroupWithin(rec.PID, rec.PGID, rec.StartToken, inspect, grace); !engineStopped(err) {
 		return err
 	}
 	return nil
+}
+
+// runRecordedPreStop runs the recorded lifecycle.preStop of a MetalRuntime
+// record within its grace period.
+func runRecordedPreStop(cfg StopEnginesConfig, rec engineRecord) error {
+	target := metalRuntimeProbeTarget{
+		Port:     rec.Port,
+		Env:      buildEngineEnv(os.Environ(), nil, rec.MetalRuntime.Env...),
+		Programs: newBinaryRules(goruntime.GOOS, cfg.AllowedBinaryRoots),
+	}
+	return runPreStop(rec.MetalRuntime, target)
 }
 
 // unloadOllamaModel unloads a re-attached Ollama service's model. A daemon

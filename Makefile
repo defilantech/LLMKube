@@ -613,7 +613,7 @@ docker-build-hailo-sim: ## Build the Hailo-10H simulator image for agent e2e (HA
 	$(CONTAINER_TOOL) build --platform $(HAILO_SIM_PLATFORM) -t ${HAILO_SIM_IMG} test/hailosim
 
 # E2E_SUITE picks the engine suite in hack/e2e-host-agent/ (hailo: the Hailo-10H
-# simulator).
+# simulator; metalruntime: binary and daemon MetalRuntimes with a fake engine).
 E2E_SUITE ?= hailo
 .PHONY: test-e2e-host-agent
 test-e2e-host-agent: kustomize ## Run the Linux host agent e2e in kind with the engine suite E2E_SUITE (hack/e2e-host-agent.sh).

@@ -36,6 +36,8 @@ func TestStopEnginesArgs(t *testing.T) {
 			[]string{StopEnginesCommand, "--kubeconfig", "/kc", "--state-dir", "/s", "--ollama-port", "11500"}},
 		{"one dash", []string{"-namespace=team", "-state-dir", "/s"},
 			[]string{StopEnginesCommand, "--kubeconfig", "/default", "--namespace", "team", "--state-dir", "/s"}},
+		{"allowed binary roots", []string{"--allowed-binary-roots=/usr/bin"},
+			[]string{StopEnginesCommand, "--kubeconfig", "/default", "--allowed-binary-roots", "/usr/bin"}},
 		{"the last one wins, as in the agent", []string{"--state-dir", "/first", "--state-dir=/last"},
 			[]string{StopEnginesCommand, "--kubeconfig", "/default", "--state-dir", "/last"}},
 	} {

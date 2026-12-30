@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -57,6 +58,8 @@ type recordingExecutor struct {
 	stopErr error
 	// onStop runs inside StopProcess, while the engine is stopping.
 	onStop func()
+	// stopGrace is the grace period of the last stopChildWithin.
+	stopGrace time.Duration
 }
 
 func (e *recordingExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) (*ManagedProcess, error) {
@@ -69,6 +72,13 @@ func (e *recordingExecutor) StartProcess(_ context.Context, cfg ExecutorConfig) 
 		return nil, e.startErr
 	}
 	return &ManagedProcess{Name: cfg.Name, Namespace: cfg.Namespace, PID: 4242, Port: 18080, Healthy: true}, nil
+}
+
+// stopChildWithin records grace and stops pid as StopProcess does, standing in
+// for the MetalRuntime executor's stop.
+func (e *recordingExecutor) stopChildWithin(pid int, grace time.Duration) error {
+	e.stopGrace = grace
+	return e.StopProcess(pid)
 }
 
 func (e *recordingExecutor) StopProcess(pid int) error {

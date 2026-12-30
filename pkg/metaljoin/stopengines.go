@@ -27,10 +27,11 @@ const StopEnginesCommand = "stop-engines"
 // StopEnginesArgs is the command line, after the binary, that stops the
 // engines of an agent started with agentArgs (its LaunchAgent arguments after
 // the binary): the agent's kubeconfig, or defaultKubeconfig when it names
-// none, and its namespace, state directory and Ollama port when it sets them.
+// none, and its namespace, state directory, Ollama port and allowed binary
+// roots when it sets them.
 func StopEnginesArgs(agentArgs []string, defaultKubeconfig string) []string {
 	args := []string{StopEnginesCommand, "--kubeconfig", FlagValue(agentArgs, "kubeconfig", defaultKubeconfig)}
-	for _, name := range []string{"namespace", "state-dir", "ollama-port"} {
+	for _, name := range []string{"namespace", "state-dir", "ollama-port", "allowed-binary-roots"} {
 		if v := FlagValue(agentArgs, name, ""); v != "" {
 			args = append(args, "--"+name, v)
 		}

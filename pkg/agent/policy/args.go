@@ -36,6 +36,14 @@ const (
 	RuntimeVLLMSwift   = inferencev1alpha1.RuntimeVLLMSwift
 )
 
+// unsupportedRuntimeWhy is the reason CheckExtraArgs gives for any extraArgs
+// of a built-in runtime with no flag table, and metalRuntimeWhy for one that
+// names a MetalRuntime.
+const (
+	unsupportedRuntimeWhy = "extraArgs are not supported for this runtime"
+	metalRuntimeWhy       = "a MetalRuntime engine takes its arguments only from the MetalRuntime's spec.args"
+)
+
 // Arg is one parsed extraArgs token group: a flag and the value tokens it
 // consumed, or (Flag == "") one stray token no flag consumed.
 type Arg struct {
@@ -629,11 +637,15 @@ func CheckExtraArgs(in ArgsInput) error {
 	table, known := refusedByRuntime[in.Runtime]
 	if !known {
 		if len(in.Args) > 0 {
+			why := unsupportedRuntimeWhy
+			if inferencev1alpha1.IsMetalRuntimeName(in.Runtime) {
+				why = metalRuntimeWhy
+			}
 			return &RejectedError{
 				Runtime: in.Runtime,
 				Flag:    in.Args[0],
 				Rule:    "unsupported-runtime",
-				Why:     "extraArgs are not supported for this runtime",
+				Why:     why,
 			}
 		}
 		return nil

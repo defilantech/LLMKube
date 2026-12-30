@@ -30,6 +30,8 @@ import (
 	"net/netip"
 	"unicode"
 	"unicode/utf8"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // ReportAnnotation is the Lease annotation that carries the agent's Report.
@@ -51,6 +53,10 @@ const (
 	// MaxCandidates bounds the addresses one report may carry, which also
 	// bounds the verifier pod's run time (one short probe per address).
 	MaxCandidates = 16
+
+	// MaxServableMetalRuntimes bounds the MetalRuntime names one report may
+	// carry, about 2 KiB at the longest names.
+	MaxServableMetalRuntimes = 32
 
 	// MinIngressPort is the lowest ingress port a report may carry. The
 	// controller dials the reported port from inside the cluster, so a
@@ -96,6 +102,9 @@ type Report struct {
 	// IngressHostname of the MetalNode the agent reports to. Agents before
 	// this field reported only the pin.
 	IngressCert string `json:"ingressCert,omitempty"`
+	// ServableMetalRuntimes are the MetalRuntimes of the agent's namespace
+	// whose programs resolve on this host under its binary rules, sorted.
+	ServableMetalRuntimes []string `json:"servableMetalRuntimes,omitempty"`
 }
 
 // Candidate is one address the agent believes the cluster can reach it at,
@@ -161,6 +170,15 @@ func (r *Report) validate() error {
 	}
 	if _, err := base64.StdEncoding.Strict().DecodeString(r.IngressCert); err != nil {
 		return fmt.Errorf("ingressCert is not standard base64")
+	}
+	if len(r.ServableMetalRuntimes) > MaxServableMetalRuntimes {
+		return fmt.Errorf("servableMetalRuntimes has %d entries, over the %d allowed",
+			len(r.ServableMetalRuntimes), MaxServableMetalRuntimes)
+	}
+	for i, name := range r.ServableMetalRuntimes {
+		if len(validation.IsDNS1123Label(name)) > 0 {
+			return fmt.Errorf("servableMetalRuntimes[%d] is not a DNS label", i)
+		}
 	}
 	if len(r.Candidates) > MaxCandidates {
 		return fmt.Errorf("candidates has %d entries, over the %d allowed", len(r.Candidates), MaxCandidates)

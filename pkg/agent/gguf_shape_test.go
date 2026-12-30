@@ -129,7 +129,7 @@ func TestEstimateModelMemory_LocalGGUFChargesKVFromFileHeader(t *testing.T) {
 				t.Errorf("KVCacheBytes = %d, want %d (the file header's attention shape at ctx 131072)",
 					est.KVCacheBytes, qwen3_32BKVAt131072)
 			}
-			if want := size + qwen3_32BKVAt131072 + overheadBytes; est.TotalBytes != want {
+			if want := size + qwen3_32BKVAt131072 + engineOverheadBytes; est.TotalBytes != want {
 				t.Errorf("TotalBytes = %d, want %d (weights + KV + overhead)", est.TotalBytes, want)
 			}
 		})

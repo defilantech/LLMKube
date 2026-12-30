@@ -98,6 +98,7 @@ type AgentConfig struct {
 	ApplePowerInterval        time.Duration
 	PowermetricsBin           string
 	AllowedModelRoots         string
+	AllowedBinaryRoots        string
 	AllowedDownloadHosts      string
 	MaxDownloadSize           string
 	DownloadFreeSpaceHeadroom string
@@ -544,16 +545,16 @@ func resolveOMLXBin(override string) (string, error) {
 }
 
 // resolveDefaultLlamaServerBin sets cfg.LlamaServerBin. A missing binary is
-// an error only when --runtime selects llama.cpp; with another runtime the
-// agent starts without the llama.cpp executor and only services that select
-// llama.cpp are refused.
+// an error only when --runtime selects llama.cpp; with another runtime, a
+// MetalRuntime's name included, the agent starts without the llama.cpp
+// executor and only services that select llama.cpp are refused.
 func resolveDefaultLlamaServerBin(cfg *AgentConfig, override string, logger *zap.SugaredLogger) error {
 	resolvedBin, err := resolveLlamaServerBin(override)
 	switch {
 	case err == nil:
 		cfg.LlamaServerBin = resolvedBin
 		return nil
-	case inferencev1alpha1.IsMetalOnlyRuntime(cfg.Runtime):
+	case inferencev1alpha1.IsMetalOnlyRuntime(cfg.Runtime), inferencev1alpha1.IsMetalRuntimeName(cfg.Runtime):
 		logger.Warnw("llama-server binary not found; services that select llama.cpp will be refused",
 			"runtime", cfg.Runtime, "error", err)
 		return nil
@@ -713,9 +714,35 @@ func resolveOptionalRuntimeBins(cfg *AgentConfig, logger *zap.SugaredLogger) {
 	}
 }
 
+// runSubcommand runs the subcommand args (os.Args) name, if any, and returns
+// its exit code and whether one ran.
+func runSubcommand(args []string) (int, bool) {
+	if len(args) < 2 {
+		return 0, false
+	}
+	switch args[1] {
+	case metaljoin.StopEnginesCommand:
+		return runStopEnginesCommand(args[2:]), true
+	case agent.ProbeCommand:
+		return runProbeCommand(args[2:], os.Stderr), true
+	}
+	return 0, false
+}
+
+// mustParseAllowedBinaryRoots is agent.ParseAllowedBinaryRoots of
+// --allowed-binary-roots, exiting on an invalid entry.
+func mustParseAllowedBinaryRoots(cfg *AgentConfig, logger *zap.SugaredLogger) policy.Roots {
+	roots, err := agent.ParseAllowedBinaryRoots(splitCSV(cfg.AllowedBinaryRoots), hostGOOS)
+	if err != nil {
+		logger.Errorw("invalid --allowed-binary-roots", "error", err)
+		os.Exit(1)
+	}
+	return roots
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == metaljoin.StopEnginesCommand {
-		os.Exit(runStopEnginesCommand(os.Args[2:]))
+	if code, ran := runSubcommand(os.Args); ran {
+		os.Exit(code)
 	}
 	cfg := &AgentConfig{}
 
@@ -736,7 +763,8 @@ func main() {
 			"ephemeral port per process; set a fixed port for stable native "+
 			"clients (e.g. an OpenAI-compatible tool pointed at localhost).")
 	flag.StringVar(&cfg.Runtime, "runtime", "llama-server",
-		"Inference runtime: llama-server, omlx, ollama, vllm-swift, mlx-server, or tensorfold")
+		"Inference runtime of an InferenceService that sets no spec.runtime: llama-server, omlx, ollama, "+
+			"vllm-swift, mlx-server, tensorfold, or the name of a MetalRuntime in the agent's namespace")
 	flag.StringVar(&cfg.OMLXBin, "omlx-bin", "", "Path to omlx binary (auto-detected if not set)")
 	flag.IntVar(&cfg.OMLXPort, "omlx-port", 8000, "Port for oMLX server")
 	flag.IntVar(&cfg.OllamaPort, "ollama-port", 11434, "Port for Ollama server")
@@ -840,6 +868,10 @@ func main() {
 		"Comma-separated absolute directories that local model sources, the oMLX pagedSSDCacheDir "+
 			"and path-valued extraArgs must resolve into (symlinks followed), in addition to the model "+
 			"store. Default: the model store only.")
+	flag.StringVar(&cfg.AllowedBinaryRoots, "allowed-binary-roots", "",
+		"Comma-separated absolute directories inside the default-refused system directories that MetalRuntime "+
+			"binaries and exec probe binaries may also resolve into (symlinks followed), e.g. /usr/bin for an "+
+			"engine installed by the system package manager. Default: none.")
 	flag.StringVar(&cfg.AllowedDownloadHosts, "allowed-download-hosts", "",
 		"Comma-separated hostnames or CIDRs the agent may download models from even though they "+
 			"resolve to a private, loopback or link-local address, e.g. a LAN MinIO. Default: none.")
@@ -922,6 +954,7 @@ func main() {
 		logger.Errorw("invalid allowed model roots (model store plus --allowed-model-roots)", "error", err)
 		os.Exit(1)
 	}
+	allowedBinaryRoots := mustParseAllowedBinaryRoots(cfg, logger)
 
 	engineEnvPassthrough, err := parseEngineEnvPassthrough(cfg.EngineEnvPassthrough)
 	if err != nil {
@@ -1081,6 +1114,7 @@ func main() {
 		PowermetricsBin:           cfg.PowermetricsBin,
 		EvictionEnabled:           cfg.EvictionEnabled,
 		AllowedModelRoots:         allowedModelRoots,
+		AllowedBinaryRoots:        allowedBinaryRoots,
 		AllowedDownloadHosts:      splitCSV(cfg.AllowedDownloadHosts),
 		MaxDownloadBytes:          maxDownloadBytes,
 		DownloadFreeSpaceHeadroom: downloadFreeSpaceHeadroom,

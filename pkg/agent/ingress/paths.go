@@ -79,8 +79,9 @@ var llamaCPPAllowed = routes(
 	http.MethodGet, "/models",
 )
 
-// runtimeAllowed pins each runtime's additions to the common set. A runtime
-// absent from this map is allowed nothing, including the common routes.
+// runtimeAllowed pins each runtime's additions to the common set. A built-in
+// runtime absent from this map is allowed nothing, including the common
+// routes; a runtime that names a MetalRuntime is allowed the common routes.
 var runtimeAllowed = map[string]map[routeKey]struct{}{
 	runtimeLlamaServer: llamaCPPAllowed,
 	runtimeLlamaCPP:    llamaCPPAllowed,
@@ -121,7 +122,7 @@ var runtimeAllowed = map[string]map[routeKey]struct{}{
 // and case-sensitive.
 func Allowed(runtime, method, rawPath string) bool {
 	extra, ok := runtimeAllowed[runtime]
-	if !ok {
+	if !ok && !inferencev1alpha1.IsMetalRuntimeName(runtime) {
 		return false
 	}
 	p, ok := canonicalPath(rawPath)

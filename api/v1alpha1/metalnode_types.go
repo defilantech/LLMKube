@@ -263,6 +263,15 @@ type MetalNodeStatus struct {
 	// +listType=atomic
 	Candidates []MetalNodeCandidate `json:"candidates,omitempty"`
 
+	// ServableMetalRuntimes are the MetalRuntimes of this namespace the agent
+	// reports it can run: each valid, with every program it runs resolving
+	// on the host under the agent's binary rules. At most 32, sorted.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=63
+	// +listType=atomic
+	ServableMetalRuntimes []string `json:"servableMetalRuntimes,omitempty"`
+
 	// HostIP is the first candidate the dial-back verified. It is set only
 	// while Reachable is True.
 	// +optional

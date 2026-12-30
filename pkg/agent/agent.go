@@ -133,6 +133,10 @@ type MetalAgentConfig struct {
 	// registered when this is set or Runtime is "tensorfold"; empty then
 	// means "tensorfold" from $PATH.
 	TensorFoldBin string
+	// AllowedBinaryRoots is --allowed-binary-roots, resolved: directories
+	// inside the system binary directories that MetalRuntime programs may
+	// also resolve into.
+	AllowedBinaryRoots policy.Roots
 	// LlamaServerPort is a fixed port for the llama-server runtime. Only used
 	// when Runtime is "llama-server"; zero allocates an ephemeral port per
 	// process (the historical behavior).
@@ -357,12 +361,24 @@ type MetalAgent struct {
 	ingressListening atomic.Bool
 	watcher          *InferenceServiceWatcher
 	executors        map[string]ProcessExecutor // runtime name -> executor
-	registry         *ServiceRegistry
-	processes        map[string]*ManagedProcess // namespacedName -> process
-	logger           *zap.SugaredLogger
-	mu               sync.RWMutex
-	memoryProvider   MemoryProvider
-	memoryFraction   float64
+	// metalRuntimeExecutor serves every runtime that names a MetalRuntime.
+	metalRuntimeExecutor metalRuntimeProcessExecutor
+	// metalRuntimes holds the MetalRuntimes of the agent's namespace.
+	metalRuntimes metalRuntimeStore
+	// binaryRules resolves and checks the programs MetalRuntimes run.
+	binaryRules binaryRules
+	// metalRuntimeListWarnedAt is when a failing MetalRuntime list last
+	// logged; only the watcher's goroutine touches it.
+	metalRuntimeListWarnedAt time.Time
+	// adoptionListedMetalRuntimes is set once adoption listed MetalRuntimes;
+	// only the adoption pass touches it.
+	adoptionListedMetalRuntimes bool
+	registry                    *ServiceRegistry
+	processes                   map[string]*ManagedProcess // namespacedName -> process
+	logger                      *zap.SugaredLogger
+	mu                          sync.RWMutex
+	memoryProvider              MemoryProvider
+	memoryFraction              float64
 	// downloadRecords notes which Model each download in the store is for;
 	// the executor writes it and the model store cleanup reads it.
 	downloadRecords *downloadRecords
@@ -545,6 +561,10 @@ type ManagedProcess struct {
 	// so deleteProcess and Shutdown can pick the correct executor even
 	// when the agent hosts multiple runtimes concurrently (#525).
 	Runtime string
+
+	// MetalRuntime is the engine of a MetalRuntime service; nil for every
+	// built-in runtime.
+	MetalRuntime *metalRuntimeEngine
 
 	// AdmittedBytes is the memory estimate this process was admitted with.
 	// Memory admission sums it across running processes, so a new model must
@@ -739,14 +759,15 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 		relayRegisteredAt:   make(map[string]time.Time),
 		relayNotAdoptedSent: make(map[string]bool),
 		digestMismatches:    newDigestMismatchMemo(),
+		binaryRules:         newBinaryRules(goruntime.GOOS, config.AllowedBinaryRoots),
 	}
 }
 
-// buildLlamaCPPExecutor registers the llama.cpp executor under both of its
-// runtime names.
-func (a *MetalAgent) buildLlamaCPPExecutor() {
-	metalExec := NewMetalExecutor(
-		a.config.LlamaServerBin,
+// newMetalExecutor returns a llama.cpp executor for llamaServerBin with the
+// agent's download settings.
+func (a *MetalAgent) newMetalExecutor(llamaServerBin string) *MetalExecutor {
+	return NewMetalExecutor(
+		llamaServerBin,
 		a.config.ModelStorePath,
 		a.logger.With("subsystem", "executor"),
 		WithKubeClient(a.config.K8sClient, nil),
@@ -756,6 +777,12 @@ func (a *MetalAgent) buildLlamaCPPExecutor() {
 		WithDownloadFreeSpaceHeadroom(a.config.DownloadFreeSpaceHeadroom),
 		WithDownloadRecords(a.downloadRecords),
 	)
+}
+
+// buildLlamaCPPExecutor registers the llama.cpp executor under both of its
+// runtime names.
+func (a *MetalAgent) buildLlamaCPPExecutor() {
+	metalExec := a.newMetalExecutor(a.config.LlamaServerBin)
 	if a.config.LlamaServerStartupTimeout > 0 {
 		metalExec.SetStartupTimeout(a.config.LlamaServerStartupTimeout)
 	}
@@ -850,6 +877,26 @@ func (a *MetalAgent) buildExecutors() {
 		tensorFoldExec.SetEngineEnvPassthrough(a.config.EngineEnvPassthrough)
 		a.executors[runtimeTensorFold] = tensorFoldExec
 	}
+	a.buildMetalRuntimeExecutor()
+}
+
+// buildMetalRuntimeExecutor creates the executor of every runtime that names
+// a MetalRuntime. It downloads models through the llama.cpp executor when
+// there is one, and through a llama.cpp executor of its own otherwise, so
+// both share the model store's cache slots and download records.
+func (a *MetalAgent) buildMetalRuntimeExecutor() {
+	downloader, ok := a.executors[runtimeLlamaCPP].(*MetalExecutor)
+	if !ok {
+		downloader = a.newMetalExecutor("")
+	}
+	metalRuntimeExec := NewMetalRuntimeExecutor(
+		a.config.ModelStorePath,
+		downloader,
+		a.binaryRules,
+		a.logger.With("subsystem", "executor"),
+	)
+	metalRuntimeExec.SetEngineEnvPassthrough(a.config.EngineEnvPassthrough)
+	a.metalRuntimeExecutor = metalRuntimeExec
 }
 
 func (a *MetalAgent) Start(ctx context.Context) error {
@@ -957,6 +1004,7 @@ func (a *MetalAgent) Start(ctx context.Context) error {
 
 	// Act on the exit of an adopted engine at once, as for a child (#2405).
 	a.watchAdoptedExits(ctx)
+	a.probeAdoptedMetalRuntimes(ctx)
 
 	// Report the model store's used and free bytes (#2409).
 	go a.watchModelStore(ctx)
@@ -1228,6 +1276,10 @@ func (a *MetalAgent) validateRuntimeFormat(model *inferencev1alpha1.Model, runti
 		bad = modelFormat == formatGGUF
 		runtimeLabel = runtimeTensorFold
 	default:
+		if inferencev1alpha1.IsMetalRuntimeName(runtime) {
+			// The MetalRuntime's template decides what it loads.
+			return nil
+		}
 		bad = modelFormat == formatMLX
 		runtimeLabel = runtimeLlamaServer
 	}
@@ -1266,6 +1318,9 @@ func engineServedName(runtime string, cfg ExecutorConfig) string {
 		}
 		return tensorFoldServedName(cfg)
 	}
+	if inferencev1alpha1.IsMetalRuntimeName(runtime) {
+		return metalRuntimeServedName(cfg)
+	}
 	return ""
 }
 
@@ -1284,14 +1339,18 @@ func (a *MetalAgent) backends() []proxyBackend {
 		if p == nil || p.Port <= 0 {
 			continue
 		}
-		bs = append(bs, proxyBackend{
+		b := proxyBackend{
 			id:          p.Namespace + "/" + p.Name,
 			addr:        fmt.Sprintf("127.0.0.1:%d", p.Port),
 			runtime:     p.Runtime,
 			healthy:     p.Healthy,
 			servedModel: p.ServedModel,
 			modelID:     p.ModelID,
-		})
+		}
+		if p.MetalRuntime != nil {
+			b.apiPrefix = p.MetalRuntime.APIPrefix
+		}
+		bs = append(bs, b)
 	}
 	sort.Slice(bs, func(i, j int) bool { return bs[i].id < bs[j].id })
 	return bs
@@ -1457,7 +1516,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		Name:      isvc.Name,
 	}.String()
 
-	desiredHash := computeSpecHash(isvc)
+	desiredHash := a.desiredSpecHash(isvc)
 
 	// Serialize starts per service. The health monitor holds this guard
 	// while it stops an unhealthy engine before a restart, and the spawn
@@ -1512,7 +1571,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		return nil
 	}
 
-	if exists && sameEngineSpec(existing.SpecHash, isvc) {
+	if exists && a.runsDesiredSpec(existing.SpecHash, isvc) {
 		a.refreshEvictionPolicy(key, isvc)
 		// An unhealthy process is left to the health monitor, which stops
 		// it and restarts it after healthFailureThreshold consecutive
@@ -1535,9 +1594,9 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 
 	// Refuse a runtime with no executor before fetchModelThenStopStale, which
 	// stops the running engine of a changed spec.
-	exec, ok := a.executors[runtime]
-	if !ok {
-		return a.refuseStart(ctx, isvc, EventReasonRuntimeNotAvailable, runtimeNotAvailableMessage(goruntime.GOOS, runtime))
+	exec, metalRuntime, metalRuntimeProbes, err := a.runtimeExecutor(ctx, isvc, key, exists, runtime)
+	if err != nil {
+		return err
 	}
 
 	// From here the start either stores a process or leaves none, so a Hailo
@@ -1662,6 +1721,10 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		UBatchSize:     uBatchSize,
 	})
 	cfg.BindHost = a.engineBindHost()
+	cfg.AdmittedMemoryBytes = admittedEstimate.TotalBytes
+	cfg.MetalRuntime = metalRuntime
+	cfg.MetalRuntimeProbes = metalRuntimeProbes
+	cfg.ServedModelName = metalRuntimeServedModelName(metalRuntime, model, cfg.ServedModelName)
 	ns, name := isvc.Namespace, isvc.Name
 	cfg.OnSpawned = a.recordOnSpawn(ns, name, runtime)
 	// A start that fails after the provisional record was written leaves no
@@ -1711,6 +1774,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	stored = true
 	processHealthy.WithLabelValues(isvc.Name, isvc.Namespace).Set(1)
 	a.watchEngineExit(ctx, key, process)
+	go a.runMetalRuntimeProbes(ctx, key, process)
 
 	if err := a.completeEngineRecord(ctx, key, process); err != nil {
 		return err
@@ -1749,6 +1813,29 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	a.noteEvictedRestarted(ctx, key)
 
 	return nil
+}
+
+// runtimeExecutor returns the executor of runtime, or refuses the start with
+// RuntimeNotAvailable when there is none. A runtime that names a MetalRuntime
+// also returns the MetalRuntime, resolved on this host, and the probes it
+// starts under (metalRuntimeForStart); running is whether an engine for key
+// runs now.
+func (a *MetalAgent) runtimeExecutor(
+	ctx context.Context, isvc *inferencev1alpha1.InferenceService, key string, running bool, runtime string,
+) (ProcessExecutor, *resolvedMetalRuntime, *metalRuntimeProbes, error) {
+	if inferencev1alpha1.IsMetalRuntimeName(runtime) {
+		rt, probes, err := a.metalRuntimeForStart(ctx, isvc, key, running)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return a.metalRuntimeExecutor, rt, probes, nil
+	}
+	exec, ok := a.executors[runtime]
+	if !ok {
+		return nil, nil, nil, a.refuseStart(ctx, isvc, EventReasonRuntimeNotAvailable,
+			runtimeNotAvailableMessage(goruntime.GOOS, runtime))
+	}
+	return exec, nil, nil, nil
 }
 
 // errStopFailed marks the part of a deleteProcess error that means the
@@ -1917,6 +2004,9 @@ func (a *MetalAgent) removeEngineRecord(process *ManagedProcess) {
 // does not reload a model nothing wants. The health restart passes false: its
 // model must survive in the set so the replacement reloads it.
 func (a *MetalAgent) stopManagedProcess(ctx context.Context, process *ManagedProcess, forgetServed bool) error {
+	if process.MetalRuntime != nil {
+		return a.stopMetalRuntimeEngine(process)
+	}
 	// Pick the executor that matches the process's runtime.
 	exec := a.executors[process.Runtime]
 	if exec == nil {
@@ -2097,6 +2187,9 @@ func (a *MetalAgent) newWatcher() *InferenceServiceWatcher {
 	// The Local Network hint names the API server's address from it when a
 	// failed list's error names none.
 	w.SetAPIServer(a.config.APIServerHost)
+	// Each poll's events see the MetalRuntimes as they are now, and a
+	// MetalRuntime edit reaches the services that run it.
+	w.SetMetalRuntimeRefresh(a.refreshMetalRuntimes)
 	if len(a.config.InferenceServiceAllowlist) > 0 {
 		w.SetNameAllowlist(a.config.InferenceServiceAllowlist)
 		a.logger.Infow(
@@ -2536,8 +2629,7 @@ func (a *MetalAgent) checkMemoryAdmission(
 	// adopted engines whatever order the watcher delivers them in (#2535). One
 	// whose spec changed is left to the reconcile that replaces it.
 	a.reestimatePendingAdoptedCharges(ctx)
-	estimate, err := a.estimateModelMemory(ctx, model, contextSize, cacheTypeK, cacheTypeV,
-		derefInt32(isvc.Spec.ParallelSlots))
+	estimate, err := a.estimateServiceMemory(ctx, isvc, model, contextSize, cacheTypeK, cacheTypeV)
 	if err != nil {
 		return MemoryEstimate{}, contextSize, a.failModelEstimate(ctx, isvc, model, err)
 	}
@@ -3076,8 +3168,11 @@ func hashedReplicas(replicas *int32) *int32 {
 // every record written before #2410, and such a record holds the raw count
 // for a service that ran with replicas above 1, so neither a replicas edit
 // nor the agent upgrade restarts the engine.
-func sameEngineSpec(stored string, isvc *inferencev1alpha1.InferenceService) bool {
-	if stored == computeSpecHash(isvc) {
+// Each candidate hash is folded with metalRuntimeDigest
+// (withMetalRuntimeDigest), which is "" for a service that runs no
+// MetalRuntime.
+func sameEngineSpec(stored string, isvc *inferencev1alpha1.InferenceService, metalRuntimeDigest string) bool {
+	if stored == withMetalRuntimeDigest(computeSpecHash(isvc), metalRuntimeDigest) {
 		return true
 	}
 	if isvc.Spec.Replicas != nil && *isvc.Spec.Replicas < 1 {
@@ -3085,11 +3180,38 @@ func sameEngineSpec(stored string, isvc *inferencev1alpha1.InferenceService) boo
 	}
 	one := int32(1)
 	for _, r := range []*int32{nil, &one, isvc.Spec.Replicas} {
-		if specHashWithReplicas(isvc, r) == stored {
+		if withMetalRuntimeDigest(specHashWithReplicas(isvc, r), metalRuntimeDigest) == stored {
 			return true
 		}
 	}
 	return false
+}
+
+// withMetalRuntimeDigest folds the digest of a service's MetalRuntime (its
+// spec, the programs it resolved to and the probes the service runs it with,
+// metalRuntimeDigest) into its spec hash, so editing the MetalRuntime, a
+// program moving on the host or a probe override changes the hash. An empty
+// digest leaves the hash unchanged.
+func withMetalRuntimeDigest(specHash, metalRuntimeDigest string) string {
+	if metalRuntimeDigest == "" {
+		return specHash
+	}
+	sum := sha256.Sum256([]byte(specHash + "\n" + metalRuntimeDigest))
+	return hex.EncodeToString(sum[:])
+}
+
+// desiredSpecHash is the spec hash an engine started for isvc now carries:
+// computeSpecHash, folded with the digest of its MetalRuntime.
+func (a *MetalAgent) desiredSpecHash(isvc *inferencev1alpha1.InferenceService) string {
+	if isvc == nil {
+		return ""
+	}
+	return withMetalRuntimeDigest(computeSpecHash(isvc), a.metalRuntimeDigest(isvc))
+}
+
+// runsDesiredSpec is sameEngineSpec against desiredSpecHash.
+func (a *MetalAgent) runsDesiredSpec(stored string, isvc *inferencev1alpha1.InferenceService) bool {
+	return sameEngineSpec(stored, isvc, a.metalRuntimeDigest(isvc))
 }
 
 // computeSpecHash returns a stable hash of the InferenceServiceSpec fields that,

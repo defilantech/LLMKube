@@ -708,11 +708,372 @@ A later `join` keeps these flags (see [Rejoining](#rejoining)).
 | `--memory-fraction <0-1>` | Give models more or less of the Mac's memory ([Memory budgets](#memory-budgets)). |
 | `--allowed-download-hosts <hosts,cidrs>` | Allow a model source on your LAN. |
 | `--allowed-model-roots <dirs>` | Serve a GGUF that is already on the Mac. |
+| `--allowed-binary-roots <dirs>` | Let MetalRuntime programs run from a system directory such as `/usr/bin` ([Where binaries come from](#where-binaries-come-from)). |
 | `--port`, `--ingress-port`, `--client-port` | Move the agent off 9090, 9443 or 9999 when another program holds them. `--ingress-port` must be 1024 or above. |
 
 `llmkube-metal-agent --help` lists every flag;
 [`deployment/macos/README.md`](https://github.com/defilantech/LLMKube/blob/main/deployment/macos/README.md#configuration)
 explains them.
+
+## Run another engine (MetalRuntime)
+
+Besides the engines it knows (llama.cpp, mlx-server, vllm-swift, TensorFold,
+oMLX, Ollama), the agent runs any engine a `MetalRuntime` describes. The
+motivating case is tiered-memory engines, which spread a model across GPU
+memory, RAM and SSD and stream MoE experts between the tiers, so a Mac serves
+a model larger than its memory. A MetalRuntime lives in the namespace of the
+hosts and InferenceServices that use it, and every host in that namespace
+runs it.
+
+A MetalRuntime has one of two shapes:
+
+- **`binary`**: the agent starts one engine process per InferenceService, in
+  its own process group, on a loopback port it picks, and stops the group.
+- **`daemon`**: the operator runs one long-lived server (with `brew
+  services`, launchd or systemd) that the agent loads each InferenceService's
+  model into with `lifecycle.postStart` and unloads it from with
+  `lifecycle.preStop`. The agent starts no process.
+
+### Binary engines
+
+Strata (`strata serve`, Metal). Strata's setup writes a run profile JSON,
+which is the "model". Its `/health` answers 200 with `"loaded": true` even
+when the engine cannot answer: on DeepSeek V4.1 Flash (224 GB, on a 16 GB Mac
+mini) it reported loaded while the engine aborted on its first request. So
+readiness is the agent's completion probe, and a TCP connect is the startup
+probe, since Strata starts its engine before it binds the port:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: strata, namespace: home-lab}
+spec:
+  binary: strata                      # ~/.local/bin/strata from Strata's install.sh
+  args: [serve, --profile, "{modelPath}",
+    --host, "{bindHost}", --port, "{port}", --output, jsonl]
+  memory: {residentBytes: 9Gi}        # 8.7 GB RSS measured for DeepSeek V4.1 Flash
+  startupProbe: {tcpSocket: {}, periodSeconds: 2, failureThreshold: 450}
+  readinessProbe:
+    exec: {command: [llmkube-metal-agent, probe, chat, --port, "{port}", --model, "{servedModel}"]}
+    periodSeconds: 60
+    timeoutSeconds: 180               # one request at a time: a probe waits behind a long prompt
+    failureThreshold: 3
+```
+
+Strata ignores a request's `model` field: one server serves one model. It
+also handles one request at a time, so a completion probe queues behind
+whatever is generating, 50-80 s behind a long prompt on the 16 GB Mac mini.
+On an engine like that, a completion probe's `timeoutSeconds` must exceed the
+longest request you expect: a shorter one withdraws a healthy server, or,
+as a liveness probe, restarts it. So this example probes readiness with a long
+timeout and sets no liveness probe. Caveats for strata-dsv41 0.1.97:
+
+- `args` needed `--no-expert-cache` (a Metal kernel aborted without it), and
+  `--dspark off` turns off its drafter.
+- On 16 GB, a 128K context instead of 1M kept 2.1-2.5 tok/s, and
+  `--experts 4` gave 3.0. A learned `--expert-profile FILE --vram-experts 0
+  --ssd-cache 3 --ssd-policy lfu`, with `env: {DS4_STORE_FLOOR_GB: "0"}`,
+  gave about 3.7 on short prompts. The expert profile has to be learned on
+  the model: the shipped `expert-profile.bin` is the wrong size for DeepSeek
+  V4.1.
+
+colibri (`coli serve`). The model is a directory `coli import` makes from a
+GGUF, `--model-id` sets the served name and `COLI_METAL=1` turns on its Metal
+backend. Its `/health` answers 503 while the engine loads, and `coli serve`
+restarts its own engine when it dies, so readiness is plain HTTP and liveness
+is left to colibri:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: colibri, namespace: home-lab}
+spec:
+  binary: coli
+  args: [serve, --model, "{modelPath}",
+    --host, "{bindHost}", --port, "{port}", --model-id, "{servedModel}"]
+  env: {COLI_METAL: "1"}
+  memory: {residentBytes: 12Gi}
+  startupProbe: {httpGet: {path: /health}, periodSeconds: 5, failureThreshold: 360}
+  readinessProbe: {httpGet: {path: /health}}
+```
+
+Caveats for colibri 2.5.0:
+
+- Use the foreground `coli serve`, as above; `colibri launch` puts the
+  server in the background, where the agent cannot watch or stop it.
+- colibri refuses a model whose projected peak does not fit the host, for
+  example GLM-5.3 744B UD-IQ1_S at 21.6 GB on a 16 GB Mac: it exits with
+  status 2 within seconds and writes the reason to
+  `~/Library/Application Support/colibri/logs/serve.log`. The agent reports
+  the start as `StartFailed` with the exit status and the tail of the
+  engine's log, and retries on the restart backoff (10 seconds, doubling up to
+  5 minutes), which keeps failing until the model or the host changes.
+  `env: {COLI_RAM_OVERCOMMIT: "1"}` overrides colibri's check; that is not
+  recommended.
+- The low-memory settings `TRUNK_RESIDENT_LAYERS=0 COLI_MMAP=1 RAM_GB=2` did
+  not lower the resident memory of a GGUF model (14.5 GB to about 14.1 GB):
+  colibri maps dense layers only from its own imported format.
+
+SwiftLM (MLX, `--stream-experts`). It runs in the foreground, stops cleanly
+on SIGTERM, and answers `/health` within a second or two of starting, before
+it can tell whether the model is usable. So `/health` is only the startup
+probe, and readiness is the completion probe:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: swiftlm, namespace: home-lab}
+spec:
+  binary: SwiftLM                     # from the release tarball, with mlx.metallib beside it
+  args: [--model, "{modelPath}", --host, "{bindHost}", --port, "{port}",
+    --no-vision, --stream-experts, --prefill-size, "4096"]
+  env: {SWIFTLM_TOP_K: "8"}           # experts per token: 8 ~12 tok/s, 6 ~14-15, 4 ~18 and less accurate
+  memory: {residentBytes: 7Gi}        # Qwen3.6-35B-A3B 4-bit (21.7 GB) peaked at 5.5 GB on a 16 GB Mac mini
+  startupProbe: {httpGet: {path: /health}, periodSeconds: 2, failureThreshold: 300}
+  readinessProbe:
+    exec: {command: [llmkube-metal-agent, probe, chat, --port, "{port}", --model, "{servedModel}"]}
+    periodSeconds: 60
+    timeoutSeconds: 180               # one request at a time: a probe waits behind a long prompt
+    failureThreshold: 3
+```
+
+Caveats for SwiftLM b1121, from a 16 GB Mac mini:
+
+- Qwen3.6-35B-A3B-UD-MLX-4bit ran at about 12 tok/s with all 8 experts and
+  no swap growth, and tool calls worked. `SWIFTLM_TOP_K` (the README
+  recommends 6) trades quality for speed; one answer at 4 was less accurate.
+- `--prefill-size` matters: an 8,863-token prompt took 75.7 s at the default
+  512 and 20.6 s at 4096, at the same peak memory.
+- `/health` does not prove a model is usable: Qwen3.5-122B-A10B-4bit (69.6 GB)
+  reported ready in 4 seconds, then ran at about 65 s per token with 2.5-5 GB
+  of swap. The completion probe's `timeoutSeconds` catches a model that slow.
+- It serves one request at a time (`parallel=1` by default), and a client
+  that disconnected mid-prompt left no sign of the request being cancelled,
+  so, as for Strata, a completion probe's `timeoutSeconds` must exceed the
+  longest request you expect.
+- `--mem-limit "{memoryMiB}"` passes the agent's charge to SwiftLM as a cap,
+  if you want one.
+
+### Daemons
+
+Magnitude (`magnitude serve`) takes no model and no port flag (the port is
+`MAGNITUDE_PORT` or its config), runs once per machine and serves every
+loaded model under `/inference/v1`. Models are loaded on command, by their
+Magnitude id, `hf:<owner>/<repo>/<file>` for a Hugging Face file. The Model
+names the file as an `hf://` source, and the agent passes the daemon's id as
+`{servedModel}`:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata: {name: glimmer, namespace: home-lab}
+spec:
+  source: hf://owner/repo/file.gguf   # {servedModel} is hf:owner/repo/file.gguf
+  format: gguf
+  hardware: {accelerator: metal}
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: magnitude, namespace: home-lab}
+spec:
+  daemon: {port: 10100, apiPrefix: /inference/v1}
+  lifecycle:
+    postStart: {exec: {command: [magnitude, models, load, "{servedModel}"]}}
+    preStop:   {exec: {command: [magnitude, models, stop, "{servedModel}"]}}
+  memory: {residentBytes: 11Gi}       # Glimmer 1.5 30B measured at 9-11 GB on a 16 GB Mac mini
+  startupProbe:                       # waits out the first load, about 195 s for a 10.6 GB model
+    exec: {command: [llmkube-metal-agent, probe, chat, --port, "{port}",
+      --path-prefix, /inference/v1, --model, "{servedModel}"]}
+    periodSeconds: 5
+    failureThreshold: 180
+  readinessProbe:                     # per model: withdraws the endpoint after an idle unload
+    exec: {command: [llmkube-metal-agent, probe, chat, --port, "{port}",
+      --path-prefix, /inference/v1, --model, "{servedModel}"]}
+    periodSeconds: 30
+    timeoutSeconds: 60
+```
+
+For a daemon:
+
+- `lifecycle.postStart` and `lifecycle.preStop` are required. postStart runs
+  when an InferenceService starts, within the startup budget; a failure fails
+  the start. preStop runs when the service is deleted, scaled to zero,
+  suspended or replaced by a spec change, and when its liveness probe fails,
+  before postStart loads it again.
+- A model stopped behind the agent's back stays stopped. A failing readiness
+  probe only withdraws that service's endpoint; the agent loads a model only
+  when a service starts, never to repair a model that went away.
+- The agent's ingress and its host-side client proxy forward each allowed
+  `/v1/<route>` to `<apiPrefix>/<route>`, so clients and the router keep
+  using `/v1`.
+- Memory admission charges each InferenceService. How the daemon manages its
+  own memory, such as unloading an idle model after an hour, is the
+  operator's concern.
+- On an agent restart, a service whose readiness probe passes is re-attached,
+  as for Ollama; one that does not is started again, with postStart.
+- The agent cannot pin a daemon's version: Magnitude updates itself while
+  serving.
+- `{servedModel}` is the daemon's id for the Model, and the router rewrites
+  requests to the same id: `hf:<owner>/<repo>/<path>` for a Model whose
+  source is `hf://<owner>/<repo>/<path>` (or `hf://<owner>/<repo>` with the
+  path as `spec.files[0]`; a `@revision` is not part of the id), and the
+  Model's name for any other source. That fits Magnitude's Hugging Face ids;
+  a daemon with another id scheme would need a mapping of its own. A binary
+  MetalRuntime is told `spec.modelRef`.
+- The agent does not download a daemon's model: the daemon fetches it.
+
+### Templates
+
+`args`, and the command of an `exec` lifecycle handler or probe, may carry
+these placeholders, whole or inside a longer argument:
+
+| Placeholder | Value |
+|---|---|
+| `{modelPath}` | The Model's file or directory: an absolute `spec.source` as is, a relative one under the model store, an empty one as `<store>/<Model name>`; an `http(s)://`, `hf://` or `s3://` source is downloaded into the model store first, as for llama.cpp. It can be an engine's own config file, such as Strata's run profile. The agent resolves the model only for a MetalRuntime that uses `{modelPath}`. |
+| `{port}` | The loopback port the agent picks for a binary, or `daemon.port`. |
+| `{bindHost}` | The address a binary must listen on (`127.0.0.1` unless the agent runs with `--legacy-direct-endpoints`). `args` only. |
+| `{servedModel}` | The model name clients send: `spec.modelRef` for a binary; for a daemon, its id for the Model (see [Daemons](#daemons)). |
+| `{contextSize}` | `spec.contextSize`; a service that sets none is refused. Not in probes. |
+| `{memoryMiB}` | The memory the agent charges the service, in MiB. Not in probes. |
+| `{name}`, `{namespace}` | The InferenceService's name and namespace. |
+
+`env` is added to the environment of the engine, its exec handlers and its
+exec probes, as literal values. An unknown placeholder or an invalid probe is
+refused when a service starts, with `RuntimeNotAvailable`.
+
+### Where binaries come from
+
+`binary`, and the `command[0]` of every `exec` handler and probe, is a bare
+program name the agent looks up on its own `$PATH`, with symlinks followed.
+Each host finds its own copy, under Homebrew on one Mac and `/usr/local/bin`
+on Linux, so one MetalRuntime serves every host in the namespace. Engines
+such as Strata, SwiftLM and colibri install into `~/.local/bin`,
+`/usr/local/bin` or `/opt/homebrew/bin` and need no flag.
+
+A program that resolves into a system directory is refused: `/bin`, `/sbin`,
+`/usr/bin`, `/usr/sbin`, and on macOS `/System` and `/Library/Apple`. Those
+hold `sh`, `bash`, `curl` and `python3`, so `binary: sh` with `args: [-c, ...]`
+is refused out of the box, with `RuntimeNotAvailable` naming the program and
+where it resolved. `--allowed-binary-roots` adds directories back:
+comma-separated absolute directories inside the default-refused system
+directories that MetalRuntime binaries and exec probe binaries may also
+resolve into (symlinks followed), for example `/usr/bin` for an engine
+installed by the system package manager. The agent refuses to start with an
+entry that is relative, missing, not a directory, or outside those system
+directories. The agent's own `llmkube-metal-agent probe ...` is always
+allowed; the agent's binary runs no other subcommand for a MetalRuntime.
+
+`llmkube-metal-agent probe chat --port N --model NAME [--path-prefix /v1]
+[--timeout D]` sends a one-token chat completion to
+`127.0.0.1:N<prefix>/chat/completions` and exits 0 only on a 200 whose
+`choices` is not empty, with a one-line reason on stderr otherwise. A health
+endpoint is not proof that a model can answer. As a probe it takes the
+probe's `timeoutSeconds` as its own timeout (the agent passes it the time
+left in `LLMKUBE_PROBE_TIMEOUT`), so set `timeoutSeconds` to cover a
+completion: the kubelet default of 1 second does not. On an engine that
+serves one request at a time, it must exceed the longest request you expect,
+since the probe waits behind it.
+
+### Trust model
+
+A MetalRuntime picks programs and their arguments. Refusing the system
+directories stops the obvious shells, but general tools also live outside
+them, such as Homebrew's own `bash` and `python3` in `/opt/homebrew/bin`.
+Grant `create` and `update` on `metalruntimes` as you would the right to
+create privileged Pods: to namespace admins only. The agents get `list` on
+MetalRuntimes in their namespace and no write verbs.
+
+### Probes and lifecycle
+
+`startupProbe`, `readinessProbe` and `livenessProbe` are Kubernetes probes,
+with the kubelet's fields and defaults (`periodSeconds` 10, `timeoutSeconds`
+1, `successThreshold` 1, `failureThreshold` 3) and handlers `httpGet` (HTTP
+only, always to `127.0.0.1`; 200-399 passes), `tcpSocket` and `exec` (exit
+status 0 passes). A port that is unset, 0 or a name is the engine's port, or
+the daemon's. `grpc` is not supported.
+
+- **Startup**: a service is served once its startup probe has passed and then
+  its readiness probe has passed once. A startup probe that reaches its
+  `failureThreshold`, an engine that exits, or a first readiness pass that
+  does not come within the startup budget (the startup probe's
+  `failureThreshold` x `periodSeconds`, or the readiness probe's when there is
+  no startup probe) fails the start, which is retried on the restart backoff.
+- **Readiness**: after the start, a readiness probe that fails
+  `failureThreshold` times in a row takes the host's endpoint out of the
+  Service without a restart or a load; one that passes again puts it back.
+- **Liveness**: a liveness probe that fails `failureThreshold` times in a row
+  restarts the service on the restart backoff.
+
+A MetalRuntime that sets no probe gets a startup probe on `GET /health` every
+2s for up to 10 minutes and a readiness probe on the same path.
+
+`lifecycle.postStart` and `lifecycle.preStop` are Kubernetes lifecycle
+handlers: `exec`, `httpGet` (GET on `127.0.0.1`, the engine's or the daemon's
+port when it names none) and `sleep`. `tcpSocket`, which Kubernetes
+deprecated for lifecycle hooks, and `stopSignal` are refused. For a binary,
+postStart runs once the process has started, alongside the startup probe, as
+the kubelet runs it; a postStart that fails stops the engine and fails the
+start. preStop runs before SIGTERM. `terminationGracePeriodSeconds` (default
+10) bounds a stop, as on a Pod: preStop and then the wait from SIGTERM to
+SIGKILL share it, and the engine gets at least 2 seconds after SIGTERM.
+
+### Select a MetalRuntime
+
+An InferenceService on a Model whose `hardware.accelerator` is `metal` names
+the MetalRuntime in `spec.runtime`:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata: {name: big-moe, namespace: home-lab}
+spec:
+  modelRef: qwen-moe            # hardware.accelerator: metal
+  runtime: strata               # the MetalRuntime above
+  startupTimeout: 20m           # the startup probe's failureThreshold becomes ceil(20m / periodSeconds)
+  resources:
+    memory: 10Gi                # this service's charge, in place of the MetalRuntime's
+  probeOverrides:
+    readiness:                  # this service's prompts run up to 4 minutes
+      exec: {command: [llmkube-metal-agent, probe, chat, --port, "{port}", --model, "{servedModel}"]}
+      periodSeconds: 60
+      timeoutSeconds: 300
+```
+
+- `spec.runtime` is any DNS label. A built-in name (`llamacpp`, `ollama`,
+  `tensorfold` and so on, and `llama-server`) selects the built-in runtime,
+  and no MetalRuntime may take one. Any other name selects the MetalRuntime
+  of that name in the InferenceService's namespace; on a Model that is not a
+  Metal Model it is refused. `runtime: generic` on a Metal Model is refused,
+  as before.
+- The agent's `--runtime` may name a MetalRuntime too: InferenceServices
+  that set no `spec.runtime` run it, and an agent started that way does not
+  need llama-server.
+- A name with no MetalRuntime, or one this host cannot run, is refused with
+  `RuntimeNotAvailable`, for example `no built-in runtime or MetalRuntime
+  named "strata" exists in namespace "home-lab"`. Each host reports the
+  MetalRuntimes it can run in its MetalNode's
+  `status.servableMetalRuntimes`.
+- `spec.probeOverrides.startup`, `.readiness` and `.liveness` replace the
+  MetalRuntime's probe of the same kind. `exec` probes are resolved under the
+  same binary rules; a numeric port is refused with `ProbeOverrideRejected`,
+  since a probe from an InferenceService may probe only the engine's port.
+  `spec.startupTimeout` applies when there is no startup override. An
+  InferenceService cannot override `lifecycle` yet.
+- `spec.resources.memory`, when set, is the service's memory charge in place
+  of the MetalRuntime's `memory`; the agent ignores it for every other Metal
+  runtime.
+- The engine's arguments come only from the MetalRuntime: `extraArgs` is
+  refused with `ExtraArgsRejected`.
+- Editing a MetalRuntime, or a host's copy of its binary moving, restarts the
+  services that use it. Deleting it stops them, and a restarted agent stops,
+  rather than adopts, an engine whose MetalRuntime is gone.
+- A binary engine logs to
+  `<model store>/metalruntime-<MetalRuntime>-<namespace>-<name>.log`.
+
+The agent's Role needs `list` on `metalruntimes`. `llmkube metal token
+create` creates the Role with it in a namespace that lacks one, but leaves an
+existing Role as it is: apply `deployment/macos/metal-agent-rbac.yaml` again,
+or upgrade the chart, in a namespace joined before this release.
 
 ## How it works
 

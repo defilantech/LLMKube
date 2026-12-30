@@ -53,6 +53,9 @@ type proxyBackend struct {
 	servedModel string
 	// modelID is the shared daemon's model identifier (oMLX, Ollama).
 	modelID string
+	// apiPrefix replaces the /v1 of a request path to this child: a daemon
+	// MetalRuntime's spec.daemon.apiPrefix.
+	apiPrefix string
 }
 
 // backendProvider lists the inference children the client proxy can forward
@@ -137,7 +140,7 @@ func (p *ClientProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// see the matching call in pkg/agent/ingress/server.go's ServeHTTP. Every
 	// host-side client reaches this listener over plaintext HTTP/1.1.
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	rp := p.reverseProxy(b.addr)
+	rp := p.reverseProxy(b.addr, b.apiPrefix)
 	sw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	rp.ServeHTTP(sw, r)
 	clientProxyRequests.WithLabelValues(statusClass(sw.status)).Inc()
@@ -172,11 +175,12 @@ func anyAllowed(bs []proxyBackend, method, rawPath string) bool {
 // an engine that upgrades unsolicited still never reaches the caller as a
 // 101; ErrorHandler turns that refusal into the same 502 JSON body as any
 // other upstream failure.
-func (p *ClientProxy) reverseProxy(addr string) *httputil.ReverseProxy {
+func (p *ClientProxy) reverseProxy(addr, apiPrefix string) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: addr}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			ingress.WithAPIPrefix(pr.Out.URL, apiPrefix)
 			pr.Out.Header.Del("Upgrade")
 			pr.Out.Header.Del("Connection")
 			pr.Out.Trailer = nil

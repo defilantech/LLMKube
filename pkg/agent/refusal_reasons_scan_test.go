@@ -64,6 +64,7 @@ var knownReasonConstants = map[string]string{
 	"EventReasonRuntimeNotAvailable":      EventReasonRuntimeNotAvailable,
 	"EventReasonRuntimeCannotServeSource": EventReasonRuntimeCannotServeSource,
 	"EventReasonDeviceInUse":              EventReasonDeviceInUse,
+	"EventReasonProbeOverrideRejected":    EventReasonProbeOverrideRejected,
 	"EventReasonMemoryCheckFailed":        EventReasonMemoryCheckFailed,
 	"EventReasonInsufficientMemory":       EventReasonInsufficientMemory,
 	"EventReasonStartFailed":              EventReasonStartFailed,

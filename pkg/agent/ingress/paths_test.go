@@ -184,7 +184,9 @@ func TestAllowedNegative(t *testing.T) {
 		{ollama, "POST", "/api/blobs/sha256:x"},
 		{ollama, "HEAD", "/api/blobs/sha256:x"},
 		{inferencev1alpha1.RuntimeOMLX, "POST", "/v1/models/x/unload"},
-		{"unknown-runtime", "GET", "/health"},
+		{"generic", "GET", "/health"},
+		{"vllm", "GET", "/health"},
+		{"strata", "POST", "/tokenize"},
 		{"", "GET", "/health"},
 		{ollama, "GET", "//"},
 	}

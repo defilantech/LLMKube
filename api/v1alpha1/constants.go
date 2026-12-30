@@ -16,7 +16,10 @@ limitations under the License.
 
 package v1alpha1
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	// AnnotationAgentHeartbeat is stamped (RFC3339) on agent-managed Endpoints
@@ -172,6 +175,35 @@ func IsMetalOnlyRuntime(runtime string) bool {
 	default:
 		return false
 	}
+}
+
+// RuntimeLlamaServer is the metal-agent's own name for the llamacpp runtime,
+// its --runtime default.
+const RuntimeLlamaServer = "llama-server"
+
+// BuiltInRuntimes are the spec.runtime values LLMKube serves itself, with a
+// controller backend, a metal-agent executor or both. Any other spec.runtime
+// names a MetalRuntime.
+var BuiltInRuntimes = []string{
+	"llamacpp", "llamacpp-router", "personaplex", "vllm", "tgi", "sglang", "radiance", "generic",
+	RuntimeMLXServer, RuntimeOMLX, RuntimeVLLMSwift, RuntimeOllama, RuntimeTensorFold, "dluth",
+}
+
+// ReservedRuntimeNames are the names no MetalRuntime may take: the built-in
+// runtimes and RuntimeLlamaServer, which the metal-agent resolves to its
+// llama.cpp executor. The MetalRuntime CRD's metadata.name rule lists the
+// same names.
+var ReservedRuntimeNames = append(slices.Clone(BuiltInRuntimes), RuntimeLlamaServer)
+
+// IsBuiltInRuntime reports whether runtime is one of BuiltInRuntimes.
+func IsBuiltInRuntime(runtime string) bool {
+	return slices.Contains(BuiltInRuntimes, runtime)
+}
+
+// IsMetalRuntimeName reports whether spec.runtime names a MetalRuntime: it is
+// set and is none of ReservedRuntimeNames.
+func IsMetalRuntimeName(runtime string) bool {
+	return runtime != "" && !slices.Contains(ReservedRuntimeNames, runtime)
 }
 
 // InferenceService and Model lifecycle phase strings written to
@@ -331,6 +363,12 @@ const (
 	// host.
 	ReasonDeviceInUse string = "DeviceInUse"
 
+	// ReasonProbeOverrideRejected is set when a MetalRuntime service's
+	// spec.probeOverrides holds a probe the metal-agent cannot run for it: one
+	// that names another port than the engine's, or an exec probe whose
+	// command the binary rules refuse.
+	ReasonProbeOverrideRejected string = "ProbeOverrideRejected"
+
 	// ReasonStartFailed is set when a start the agent did not refuse failed
 	// anyway: the engine exited while loading, the download failed (a full
 	// disk, say), or the engine did not answer its health check in time. The
@@ -371,6 +409,7 @@ var MetalAgentRefusalReasons = []string{
 	ReasonRuntimeNotAvailable,
 	ReasonRuntimeCannotServeSource,
 	ReasonDeviceInUse,
+	ReasonProbeOverrideRejected,
 	ReasonStartFailed,
 }
 
