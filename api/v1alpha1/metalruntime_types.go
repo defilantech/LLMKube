@@ -67,6 +67,16 @@ type MetalRuntimeSpec struct {
 	// +optional
 	Daemon *MetalRuntimeDaemon `json:"daemon,omitempty"`
 
+	// Routes are the requests the engine serves beyond the common
+	// OpenAI-compatible routes the agent's ingress forwards to every
+	// MetalRuntime (GET /health, GET /v1/models, POST /v1/chat/completions,
+	// /v1/completions, /v1/embeddings and /v1/responses, GET /metrics): each
+	// a method and an exact path, as clients send it.
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=atomic
+	// +optional
+	Routes []MetalRuntimeRoute `json:"routes,omitempty"`
+
 	// Env is added to the environment the engine, exec lifecycle handlers and
 	// exec probes run with. Values are literal.
 	// +kubebuilder:validation:MaxProperties=64
@@ -136,6 +146,24 @@ type MetalRuntimeDaemon struct {
 	// +kubebuilder:validation:Pattern=`^(/[A-Za-z0-9._~-]+)+$`
 	// +optional
 	APIPrefix string `json:"apiPrefix,omitempty"`
+}
+
+// MetalRuntimeRoute is one request an engine serves: a method and an exact,
+// canonical path, with no query.
+// +kubebuilder:validation:XValidation:rule="!self.path.matches('(^|/)[.][.]?(/|$)')",message="path must be canonical: no '.' or '..' segment"
+type MetalRuntimeRoute struct {
+	// Method is GET or POST.
+	// +kubebuilder:validation:Enum=GET;POST
+	// +required
+	Method string `json:"method"`
+
+	// Path is the exact path, for example /v1/systemone: absolute, with no
+	// empty segment, trailing slash or query.
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^(/[A-Za-z0-9._~-]+)+$`
+	// +required
+	Path string `json:"path"`
 }
 
 // MetalRuntimeMemory is the memory charge of a MetalRuntime per

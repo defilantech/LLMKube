@@ -30,6 +30,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+
+	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
 // writeProgram writes an executable shell script named name into dir, the
@@ -101,6 +103,7 @@ func TestMetalRuntimeStartProcess_HealthyChildThenStop(t *testing.T) {
 		recordCmd(`for a in "$@"; do echo "$a"; done`, argsFile)+
 			recordCmd(`echo "$FAKE_ENGINE_MODE"`, envFile)+
 			"exec sleep 60\n")
+	cfg.MetalRuntime.Spec.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/systemone"}}
 	program := filepath.Join(dir, "fake-engine")
 	port := readyPathPort(t)
 	e.allocatePort = func() (int, error) { return port, nil }
@@ -115,6 +118,9 @@ func TestMetalRuntimeStartProcess_HealthyChildThenStop(t *testing.T) {
 	if !proc.Healthy || proc.Port != port || proc.ModelPath != modelPath || proc.ModelID != "qwen38" ||
 		proc.MetalRuntime == nil || proc.MetalRuntime.Name != "fake" || proc.MetalRuntime.Daemon {
 		t.Errorf("process = %+v, want healthy on %d serving qwen38 from %s by MetalRuntime fake", proc, port, modelPath)
+	}
+	if len(proc.MetalRuntime.Routes) != 1 || proc.MetalRuntime.Routes[0].Path != "/v1/systemone" {
+		t.Errorf("process routes = %+v, want the MetalRuntime's POST /v1/systemone", proc.MetalRuntime.Routes)
 	}
 	if proc.MetalRuntime.Probes.Readiness == nil || proc.MetalRuntime.Probes.Readiness.HTTPGet.Path != "/ready" ||
 		proc.MetalRuntime.Digest != cfg.MetalRuntime.digest() {

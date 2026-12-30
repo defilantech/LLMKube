@@ -1349,6 +1349,7 @@ func (a *MetalAgent) backends() []proxyBackend {
 		}
 		if p.MetalRuntime != nil {
 			b.apiPrefix = p.MetalRuntime.APIPrefix
+			b.engineRoutes = p.MetalRuntime.Routes
 		}
 		bs = append(bs, b)
 	}

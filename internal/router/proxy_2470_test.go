@@ -354,3 +354,40 @@ func TestProxy2470_NotImplementedDoesNotQuarantine(t *testing.T) {
 		t.Fatalf("chat after two 501s: status = %d, want 200: a 501 quarantined the backend (body %q)", rec.Code, rec.Body.String())
 	}
 }
+
+// TestProxy2470_ForwardsABodyWithNoModelToTheDefaultRoute: a POST to an
+// engine's own /v1 path whose body names no model (laya-hailo10h's
+// /v1/systemone) goes to the default route's backend on the same path, with
+// the backend's served model added and the rest of the body kept.
+func TestProxy2470_ForwardsABodyWithNoModelToTheDefaultRoute(t *testing.T) {
+	laya := newFakeBackend(t)
+	cfg := &Config{
+		Backends: []Backend{{Name: "laya", Tier: "local", Address: laya.URL(),
+			InferenceService: "laya-hailo10h", ServedModel: "laya-hailo10h"}},
+		DefaultRoute: "laya",
+		Policy:       Policy{Classification: ClassificationPolicy{Mode: "header-only"}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	mux := http.NewServeMux()
+	NewProxy(cfg, slog.Default()).Mount(mux)
+	const body = `{"state":{"article":"a"},"questions":{"topic":{"type":"choice","instructions":"i",` +
+		`"criteria":{"a":"a"}}}}`
+
+	rec := postRaw(t, mux, "/v1/systemone", body, nil)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if got := laya.LastPath(); got != "/v1/systemone" {
+		t.Errorf("backend path = %q, want /v1/systemone", got)
+	}
+	var forwarded map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(laya.LastBody()), &forwarded); err != nil {
+		t.Fatalf("backend body %q: %v", laya.LastBody(), err)
+	}
+	if string(forwarded["model"]) != `"laya-hailo10h"` || forwarded["state"] == nil || forwarded["questions"] == nil {
+		t.Errorf("backend body = %s, want the served model added to the state and questions", laya.LastBody())
+	}
+}

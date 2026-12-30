@@ -58,6 +58,9 @@ type Route struct {
 	// APIPrefix, when set, replaces the /v1 of an allowed /v1/<route> on
 	// the way to the engine: a daemon MetalRuntime's spec.daemon.apiPrefix.
 	APIPrefix string
+	// EngineRoutes are the routes the engine serves beyond its runtime's
+	// allowlist: a MetalRuntime's spec.routes.
+	EngineRoutes []EngineRoute
 }
 
 // Router resolves relay targets to engine routes.
@@ -143,7 +146,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(sw, http.StatusServiceUnavailable, "target is not ready")
 		return
 	}
-	if !Allowed(route.Runtime, r.Method, escapedPath) {
+	if !Allowed(route.Runtime, r.Method, escapedPath, route.EngineRoutes...) {
 		writeJSONError(sw, http.StatusForbidden, "path is not allowed for this runtime")
 		return
 	}

@@ -369,6 +369,39 @@ tensorfold` on a Model whose accelerator is not `metal` runs as a pod (see
   [Run another engine](/docs/guides/macos-metal#run-another-engine-metalruntime)).
   The `metalruntime` e2e suite runs both shapes on Linux.
 
+### MetalRuntime programs and routes
+
+A MetalRuntime's programs are looked up on the agent's own `$PATH`, the
+`PATH` of the systemd user manager that runs it, with symlinks followed. A
+program under the user's home, such as `~/.local/bin`, or under
+`/usr/local/bin` runs with no flag. One that resolves into `/bin`, `/sbin`,
+`/usr/bin` or `/usr/sbin` is refused unless `--allowed-binary-roots` names
+that directory.
+
+The ingress forwards a MetalRuntime engine the common OpenAI-compatible
+routes. An engine that serves other requests declares each one, a method
+and an exact path, in `spec.routes`, and the ingress and the host-side client
+proxy forward those too, to that engine only:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: my-engine, namespace: pi5}
+spec:
+  binary: my-engine                   # ~/.local/bin/my-engine
+  args: [--model, "{modelPath}", --host, "{bindHost}", --port, "{port}"]
+  routes:
+    - {method: POST, path: /v1/score}
+  memory: {residentBytes: 2Gi}
+  startupProbe: {httpGet: {path: /health}, periodSeconds: 2, failureThreshold: 60}
+  readinessProbe: {httpGet: {path: /health}}
+```
+
+A path is absolute and canonical, with no query; there are no wildcards.
+Clients reach it through the InferenceService's Service, or a ModelRouter,
+on the same path. The Hailo-10H page has a full example,
+[laya-hailo10h](/docs/guides/linux-host-agent/hailo#serve-laya-hailo10h-with-a-metalruntime).
+
 ## Memory
 
 On Linux the agent reads `/proc/meminfo`, capped by the cgroup v2 limits from

@@ -92,6 +92,14 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
 	})
 
+	It("admits a route the engine serves", func() {
+		spec := binarySpec()
+		spec.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/systemone"}}
+		mr := newMetalRuntime("with-routes", spec)
+		Expect(k8sClient.Create(ctx, mr)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
+	})
+
 	It("defaults a daemon's apiPrefix to /v1", func() {
 		spec := daemonSpec()
 		spec.Daemon.APIPrefix = ""
@@ -154,6 +162,24 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
 				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{}}}
 		}, "tcpSocket lifecycle handlers are deprecated"},
+		{"a route with a .. segment", "mr-route-dotdot", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/../admin"}}
+		}, "spec.routes[0]"},
+		{"a route with an empty segment", "mr-route-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1//systemone"}}
+		}, "spec.routes[0].path"},
+		{"a route with a trailing slash", "mr-route-slash", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/systemone/"}}
+		}, "spec.routes[0].path"},
+		{"a route with a query", "mr-route-query", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/systemone?x=1"}}
+		}, "spec.routes[0].path"},
+		{"a route with a relative path", "mr-route-relative", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "v1/systemone"}}
+		}, "spec.routes[0].path"},
+		{"a route with a PUT method", "mr-route-put", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "PUT", Path: "/v1/systemone"}}
+		}, "spec.routes[0].method"},
 		{"a zero grace period", "mr-grace-zero", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			zero := int64(0)
 			s.TerminationGracePeriodSeconds = &zero

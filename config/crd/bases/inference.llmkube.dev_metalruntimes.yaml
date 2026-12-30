@@ -628,6 +628,42 @@ spec:
                 - message: grpc probes are not supported for a MetalRuntime; use httpGet,
                     tcpSocket or exec
                   rule: '!has(self.grpc)'
+              routes:
+                description: |-
+                  Routes are the requests the engine serves beyond the common
+                  OpenAI-compatible routes the agent's ingress forwards to every
+                  MetalRuntime (GET /health, GET /v1/models, POST /v1/chat/completions,
+                  /v1/completions, /v1/embeddings and /v1/responses, GET /metrics): each
+                  a method and an exact path, as clients send it.
+                items:
+                  description: |-
+                    MetalRuntimeRoute is one request an engine serves: a method and an exact,
+                    canonical path, with no query.
+                  properties:
+                    method:
+                      description: Method is GET or POST.
+                      enum:
+                      - GET
+                      - POST
+                      type: string
+                    path:
+                      description: |-
+                        Path is the exact path, for example /v1/systemone: absolute, with no
+                        empty segment, trailing slash or query.
+                      maxLength: 256
+                      minLength: 2
+                      pattern: ^(/[A-Za-z0-9._~-]+)+$
+                      type: string
+                  required:
+                  - method
+                  - path
+                  type: object
+                  x-kubernetes-validations:
+                  - message: 'path must be canonical: no ''.'' or ''..'' segment'
+                    rule: '!self.path.matches(''(^|/)[.][.]?(/|$)'')'
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: atomic
               startupProbe:
                 description: |-
                   StartupProbe holds back the other probes until it passes, as the

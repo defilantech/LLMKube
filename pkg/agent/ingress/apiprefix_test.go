@@ -59,3 +59,49 @@ func TestServer_DaemonRouteGetsItsAPIPrefix(t *testing.T) {
 		t.Errorf("a request already under the apiPrefix got %d, want 403: the allowlist judges /v1", rec.Code)
 	}
 }
+
+// TestAllowed_EngineRoutes: a route an engine declares is allowed for that
+// method and exact path, and nothing else is.
+func TestAllowed_EngineRoutes(t *testing.T) {
+	systemone := EngineRoute{Method: http.MethodPost, Path: "/v1/systemone"}
+	if !Allowed("laya-hailo10h", http.MethodPost, "/v1/systemone", systemone) {
+		t.Error("a declared route is refused")
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/systemone"},
+		{http.MethodPost, "/v1/systemone/"},
+		{http.MethodPost, "/v1/systemone/x"},
+		{http.MethodPost, "/v1//systemone"},
+		{http.MethodPost, "/v1/./systemone"},
+		{http.MethodPost, "/v1/systemtwo"},
+	} {
+		if Allowed("laya-hailo10h", tc.method, tc.path, systemone) {
+			t.Errorf("%s %s is allowed by a route for POST /v1/systemone", tc.method, tc.path)
+		}
+	}
+	if Allowed("laya-hailo10h", http.MethodPost, "/v1/systemone") {
+		t.Error("an undeclared route is allowed")
+	}
+	if !Allowed("laya-hailo10h", http.MethodGet, "/health", systemone) {
+		t.Error("declaring a route took away a common route")
+	}
+}
+
+// TestServer_EngineRouteReachesTheEngine: a request on a route the engine
+// declares reaches it through the ingress, and is refused for an engine that
+// does not declare it.
+func TestServer_EngineRouteReachesTheEngine(t *testing.T) {
+	fx := newFixture(t, nil)
+	fx.router.set("a/laya", Route{Runtime: "laya-hailo10h", Port: fx.engine.port, Ready: true,
+		EngineRoutes: []EngineRoute{{Method: http.MethodPost, Path: "/v1/systemone"}}})
+	if rec := fx.do(newReq(http.MethodPost, "a/laya", tokA, "/v1/systemone")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (body %q), want 200", rec.Code, rec.Body.String())
+	}
+	if got := fx.engine.lastRequest().URL.Path; got != "/v1/systemone" {
+		t.Errorf("the engine got %q, want /v1/systemone", got)
+	}
+	fx.router.set("a/other", Route{Runtime: "laya-hailo10h", Port: fx.engine.port, Ready: true})
+	if rec := fx.do(newReq(http.MethodPost, "a/other", tokA, "/v1/systemone")); rec.Code != http.StatusForbidden {
+		t.Errorf("an engine without the route got %d, want 403", rec.Code)
+	}
+}

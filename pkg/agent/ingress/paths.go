@@ -120,7 +120,9 @@ var runtimeAllowed = map[string]map[routeKey]struct{}{
 // be canonical (equal to path.Clean of itself and absolute): "..", ".", "//"
 // and trailing-slash variants are rejected, never cleaned. Matching is exact
 // and case-sensitive.
-func Allowed(runtime, method, rawPath string) bool {
+// engineRoutes are the routes one engine declares beyond its runtime's set
+// (a MetalRuntime's spec.routes), matched exactly like the rest.
+func Allowed(runtime, method, rawPath string, engineRoutes ...EngineRoute) bool {
 	extra, ok := runtimeAllowed[runtime]
 	if !ok && !inferencev1alpha1.IsMetalRuntimeName(runtime) {
 		return false
@@ -136,7 +138,19 @@ func Allowed(runtime, method, rawPath string) bool {
 	if _, ok := extra[k]; ok {
 		return true
 	}
+	for _, route := range engineRoutes {
+		if route.Method == method && route.Path == p {
+			return true
+		}
+	}
 	return method == http.MethodGet && isModelIDPath(p)
+}
+
+// EngineRoute is one request an engine serves beyond its runtime's
+// allowlist: a method and an exact, canonical path.
+type EngineRoute struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
 }
 
 // canonicalPath decodes and checks rawPath. ServeHTTP passes

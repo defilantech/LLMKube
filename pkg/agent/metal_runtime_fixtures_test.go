@@ -37,7 +37,8 @@ import (
 )
 
 // realEngineMetalRuntimes are the MetalRuntimes of #2759 for Strata,
-// colibri, SwiftLM and Magnitude, as an operator would apply them.
+// colibri, SwiftLM and Magnitude, and of the Linux host agent guide for
+// laya-hailo10h, as an operator would apply them.
 const realEngineMetalRuntimes = `
 apiVersion: inference.llmkube.dev/v1alpha1
 kind: MetalRuntime
@@ -101,6 +102,18 @@ spec:
       --model, "{servedModel}"]}
     periodSeconds: 30
     timeoutSeconds: 60
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: laya-hailo10h, namespace: default}
+spec:
+  binary: laya-hailo10h
+  args: [--model, "{modelPath}", --host, "{bindHost}", --port, "{port}"]
+  routes:
+    - {method: POST, path: /v1/systemone}
+  memory: {residentBytes: 1536Mi}
+  startupProbe: {httpGet: {path: /health}, periodSeconds: 2, failureThreshold: 60}
+  readinessProbe: {httpGet: {path: /health}}
 `
 
 // realEngineMetalRuntime returns the MetalRuntime of realEngineMetalRuntimes

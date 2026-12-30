@@ -42,7 +42,8 @@ import (
 
 // metalRuntimeHostPrograms are the programs on the fake $PATH of
 // metalRuntimeAgent: the real engines' and the test's own.
-var metalRuntimeHostPrograms = []string{"strata", "coli", "SwiftLM", "magnitude", "fake-engine", "loader"}
+var metalRuntimeHostPrograms = []string{"strata", "coli", "SwiftLM", "magnitude", "laya-hailo10h", "fake-engine",
+	"loader"}
 
 // metalRuntimeAgent is refusalFixture with a recordingExecutor standing in
 // for the MetalRuntime executor, binary rules over a fake $PATH holding
@@ -730,5 +731,92 @@ func TestEnsureProcess_DaemonServesTheModelUnderItsOwnID(t *testing.T) {
 	}
 	if ex.lastCfg.ServedModelName != refusalModelName {
 		t.Fatalf("binary served model = %q, want the modelRef %q", ex.lastCfg.ServedModelName, refusalModelName)
+	}
+}
+
+// systemoneRoute is laya-hailo10h's extra route.
+var systemoneRoute = ingress.EngineRoute{Method: http.MethodPost, Path: "/v1/systemone"}
+
+// TestEngineRoutes_ReachTheIngressAndTheClientProxy: the routes an engine
+// declares go with its route and its client proxy backend.
+func TestEngineRoutes_ReachTheIngressAndTheClientProxy(t *testing.T) {
+	a := newTestAgent()
+	a.processes["pi5/laya"] = &ManagedProcess{Name: "laya", Namespace: "pi5", Port: 18080, Runtime: "laya-hailo10h",
+		Healthy: true, MetalRuntime: &metalRuntimeEngine{Name: "laya-hailo10h",
+			Routes: []ingress.EngineRoute{systemoneRoute}}}
+	route, ok := a.Route("pi5", "laya")
+	if !ok || !slices.Equal(route.EngineRoutes, []ingress.EngineRoute{systemoneRoute}) {
+		t.Fatalf("route = %+v, want the engine's POST /v1/systemone", route)
+	}
+	if b := a.backends(); len(b) != 1 || !slices.Equal(b[0].engineRoutes, []ingress.EngineRoute{systemoneRoute}) {
+		t.Fatalf("client proxy backends = %+v, want the engine's routes", b)
+	}
+}
+
+// TestAdopt_EngineRoutesComeBack: an adopted engine is allowed the routes its
+// MetalRuntime declared when it started, from its record.
+func TestAdopt_EngineRoutesComeBack(t *testing.T) {
+	in := adoptInspector{tokens: map[int]string{4242: "t1"}, exes: map[int]string{4242: "/bin/engine"}}
+	a, _ := newAdoptAgent(t, in, true, map[int]bool{4242: true})
+	laya := testMetalRuntime("laya-hailo10h", "laya-hailo10h")
+	if err := a.config.K8sClient.Create(context.Background(), laya); err != nil {
+		t.Fatal(err)
+	}
+	engine := &metalRuntimeEngine{Name: "laya-hailo10h", Digest: "d", Routes: []ingress.EngineRoute{systemoneRoute},
+		Probes: metalRuntimeProbes{Readiness: httpGetProbe("/health")}}
+	if err := a.engineRecords.WriteProvisional("default", "svc", "laya-hailo10h", SpawnedProcess{
+		PID: 4242, PGID: 4242, Port: healthyPort(t), Executable: "/bin/engine", BindHost: engineBindHost,
+		MetalRuntime: engine,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeRunning(t, a, &ManagedProcess{Name: "svc", Namespace: "default", PID: 4242, Port: healthyPort(t),
+		Runtime: "laya-hailo10h", MetalRuntime: engine, SpecHash: "h"})
+	if !a.adoptEngines(context.Background())["default/svc"] {
+		t.Fatal("the engine was not adopted")
+	}
+	route, ok := a.Route("default", "svc")
+	if !ok || !ingress.Allowed(route.Runtime, http.MethodPost, "/v1/systemone", route.EngineRoutes...) {
+		t.Fatalf("adopted route = %+v, want POST /v1/systemone allowed", route)
+	}
+}
+
+func TestValidateMetalRuntimeRoute(t *testing.T) {
+	if err := validateMetalRuntimeRoute(inferencev1alpha1.MetalRuntimeRoute{Method: "POST",
+		Path: "/v1/systemone"}); err != nil {
+		t.Errorf("POST /v1/systemone refused: %v", err)
+	}
+	for _, route := range []inferencev1alpha1.MetalRuntimeRoute{
+		{Method: "PUT", Path: "/v1/x"}, {Method: "POST", Path: "v1/x"}, {Method: "POST", Path: "/v1/x/"},
+		{Method: "POST", Path: "/v1//x"}, {Method: "POST", Path: "/v1/../x"}, {Method: "POST", Path: "/v1/x?y=1"},
+		{Method: "POST", Path: "/"},
+	} {
+		if err := validateMetalRuntimeRoute(route); err == nil {
+			t.Errorf("%s %s accepted", route.Method, route.Path)
+		}
+	}
+}
+
+// TestEnsureProcess_LayaHailo10hStartsWithItsRoute: the guide's laya-hailo10h
+// MetalRuntime starts on the agent's default --runtime (ollama on the Pi)
+// with its args rendered and POST /v1/systemone among its engine's routes.
+func TestEnsureProcess_LayaHailo10hStartsWithItsRoute(t *testing.T) {
+	isvc := metalRuntimeISVC("laya-hailo10h", "laya-hailo10h")
+	a, ex, _ := metalRuntimeAgent(t, isvc, refusalModel(), realEngineMetalRuntimeObject(t, "laya-hailo10h"))
+	a.config.Runtime = runtimeOllama
+	if err := a.ensureProcess(context.Background(), isvc); err != nil {
+		t.Fatalf("ensureProcess: %v", err)
+	}
+	rt := ex.lastCfg.MetalRuntime
+	if ex.starts != 1 || rt == nil || !slices.Equal(rt.engineRoutes(), []ingress.EngineRoute{systemoneRoute}) ||
+		ex.lastCfg.AdmittedMemoryBytes != 1536<<20 {
+		t.Fatalf("starts = %d cfg = %+v, want laya-hailo10h with POST /v1/systemone charged 1536 MiB", ex.starts,
+			ex.lastCfg)
+	}
+	args, err := renderTemplate(rt.Spec.Args, templateValues{ModelPath: "/m/laya-hailo10h.safetensors", Port: 8123,
+		BindHost: "127.0.0.1"})
+	want := []string{"--model", "/m/laya-hailo10h.safetensors", "--host", "127.0.0.1", "--port", "8123"}
+	if err != nil || !slices.Equal(args, want) {
+		t.Errorf("args = %q, %v; want %q", args, err, want)
 	}
 }

@@ -221,6 +221,7 @@ func (a *MetalAgent) Route(namespace, name string) (ingress.Route, bool) {
 	route := ingress.Route{Runtime: p.Runtime, Port: p.Port, Ready: p.Healthy}
 	if p.MetalRuntime != nil {
 		route.APIPrefix = p.MetalRuntime.APIPrefix
+		route.EngineRoutes = p.MetalRuntime.Routes
 	}
 	return route, true
 }

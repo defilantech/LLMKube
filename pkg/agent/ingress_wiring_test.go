@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -64,7 +65,7 @@ func TestRoute_ReturnsRunningProcess(t *testing.T) {
 	if !ok {
 		t.Fatal("Route(team-a, llm) = false, want true")
 	}
-	if r != (ingress.Route{Runtime: "llamacpp", Port: 51234, Ready: true}) {
+	if !reflect.DeepEqual(r, ingress.Route{Runtime: "llamacpp", Port: 51234, Ready: true}) {
 		t.Errorf("Route = %+v, want llamacpp 51234 ready", r)
 	}
 	r, ok = a.Route("team-a", "sick")

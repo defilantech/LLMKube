@@ -29,6 +29,8 @@ import (
 
 	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/defilantech/llmkube/pkg/agent/ingress"
 )
 
 // modelDownloader fetches a downloaded Model source into the model store and
@@ -49,6 +51,9 @@ type metalRuntimeEngine struct {
 	Daemon bool `json:"daemon,omitempty"`
 	// APIPrefix is the daemon's apiPrefix when it is not /v1.
 	APIPrefix string `json:"apiPrefix,omitempty"`
+	// Routes are the MetalRuntime's spec.routes, which the ingress and the
+	// client proxy allow for this engine.
+	Routes []ingress.EngineRoute `json:"routes,omitempty"`
 	// Env is the MetalRuntime's spec.env as NAME=value entries.
 	Env []string `json:"env,omitempty"`
 	// Probes are the probes the service runs under after its start.
@@ -156,6 +161,7 @@ func (e *MetalRuntimeExecutor) StartProcess(ctx context.Context, config Executor
 		Digest:             rt.digest(),
 		Daemon:             rt.isDaemon(),
 		APIPrefix:          rt.apiPrefix(),
+		Routes:             rt.engineRoutes(),
 		Env:                metalRuntimeEnvEntries(rt.Spec),
 		Probes:             probes,
 		PreStop:            preStop,

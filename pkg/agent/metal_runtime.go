@@ -23,6 +23,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -32,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
+	"github.com/defilantech/llmkube/pkg/agent/ingress"
 )
 
 // Placeholders a MetalRuntime template may carry, each replaced by the value
@@ -159,6 +162,18 @@ func (rt resolvedMetalRuntime) apiPrefix() string {
 	return rt.Spec.Daemon.APIPrefix
 }
 
+// engineRoutes returns spec.routes as the ingress takes them.
+func (rt resolvedMetalRuntime) engineRoutes() []ingress.EngineRoute {
+	if len(rt.Spec.Routes) == 0 {
+		return nil
+	}
+	routes := make([]ingress.EngineRoute, 0, len(rt.Spec.Routes))
+	for _, route := range rt.Spec.Routes {
+		routes = append(routes, ingress.EngineRoute{Method: route.Method, Path: route.Path})
+	}
+	return routes
+}
+
 // openAIPathPrefix is the path prefix of the OpenAI-compatible routes clients
 // and the router send.
 const openAIPathPrefix = "/v1"
@@ -212,6 +227,11 @@ func validateMetalRuntime(rt resolvedMetalRuntime) error {
 	if err := checkPlaceholders("spec.args", spec.Args, argsPlaceholderNames); err != nil {
 		return err
 	}
+	for i, route := range spec.Routes {
+		if err := validateMetalRuntimeRoute(route); err != nil {
+			return fmt.Errorf("spec.routes[%d]: %w", i, err)
+		}
+	}
 	for name := range spec.Env {
 		if !envNameRE.MatchString(name) {
 			return fmt.Errorf("spec.env name %q must match %s", name, envNameRE.String())
@@ -245,6 +265,20 @@ func checkPlaceholders(field string, template, allowed []string) error {
 					field, i, element, m[1], field, strings.Join(allowed, "} {"))
 			}
 		}
+	}
+	return nil
+}
+
+// validateMetalRuntimeRoute refuses a route the CRD would: a method other
+// than GET or POST, or a path that is not absolute and canonical or carries a
+// query.
+func validateMetalRuntimeRoute(route inferencev1alpha1.MetalRuntimeRoute) error {
+	if route.Method != http.MethodGet && route.Method != http.MethodPost {
+		return fmt.Errorf("method %q must be GET or POST", route.Method)
+	}
+	if !strings.HasPrefix(route.Path, "/") || route.Path == "/" || route.Path != path.Clean(route.Path) ||
+		strings.ContainsAny(route.Path, "?#%") {
+		return fmt.Errorf("path %q must be absolute and canonical, with no trailing slash or query", route.Path)
 	}
 	return nil
 }

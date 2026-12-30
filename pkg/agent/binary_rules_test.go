@@ -165,3 +165,23 @@ func TestParseAllowedBinaryRoots(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedDirectory_LinuxHostAgent: on a Linux host agent (a Raspberry Pi
+// whose user manager puts ~/.local/bin first on $PATH), a program under the
+// user's home or /usr/local/bin is outside the system directories, and one
+// under /usr/bin or /bin is not.
+func TestRefusedDirectory_LinuxHostAgent(t *testing.T) {
+	rules := binaryRules{refusedDirectories: refusedBinaryDirectories("linux")}
+	for _, program := range []string{"/home/pi/.local/bin/laya-hailo10h", "/usr/local/bin/laya-hailo10h",
+		"/usr/binaries/engine", "/opt/bin/engine"} {
+		if dir := rules.refusedDirectory(program); dir != "" {
+			t.Errorf("%s is refused as inside %s", program, dir)
+		}
+	}
+	for program, want := range map[string]string{"/usr/bin/python3": "/usr/bin", "/bin/sh": "/bin",
+		"/usr/sbin/sshd": "/usr/sbin", "/sbin/init": "/sbin"} {
+		if dir := rules.refusedDirectory(program); dir != want {
+			t.Errorf("%s: refused directory %q, want %q", program, dir, want)
+		}
+	}
+}

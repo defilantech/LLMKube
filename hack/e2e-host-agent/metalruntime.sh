@@ -38,6 +38,9 @@
 #   - a MetalRuntime that does not exist is refused,
 #   - extraArgs on a MetalRuntime service are refused with ExtraArgsRejected,
 #   - a MetalRuntime named like a built-in runtime is refused by the API server,
+#   - a route outside the common set reaches host-a's engine, whose
+#     MetalRuntime declares it in spec.routes, and is refused for host-b's,
+#     whose MetalRuntime does not,
 #   - the daemon serves both models through /v1, one model unloaded out of
 #     band withdraws only its service's endpoint and is not loaded again,
 #     and deleting a service unloads its model and leaves the other serving.
@@ -116,6 +119,8 @@ spec:
   binary: hostenginesim
   args: [serve, --model, "{modelPath}", --host, "{bindHost}", --port, "{port}",
     --served-model, "{servedModel}", --loading, 5s]
+  routes:
+    - {method: POST, path: /v1/systemone}
   startupProbe:
     httpGet: {path: /health}
     periodSeconds: 1
@@ -214,6 +219,24 @@ refusal_is() {
 	case "$message" in $4) ;; *) fail "$2's refusal is '$message', want it to match '$4'" ;; esac
 }
 
+# post_service HOST SERVICE PATH prints the reply to one POST of a JSON
+# body to PATH on SERVICE in namespace HOST, through the relay, with the
+# HTTP status on its last line.
+post_service() {
+	local h=$1 svc=$2 path=$3 pod phase _
+	pod="post-$h-$RANDOM"
+	kubectl -n "$h" run "$pod" --restart=Never --image="$CURL_IMG" -- \
+		curl -sS -m 60 -w '\n%{http_code}' "http://$svc.$h.svc.cluster.local:8080$path" \
+		-H 'Content-Type: application/json' -d '{"state":{},"questions":{}}' >/dev/null
+	for _ in $(seq 1 60); do
+		phase=$(kubectl -n "$h" get "pod/$pod" -o 'jsonpath={.status.phase}' 2>/dev/null || true)
+		case "$phase" in Succeeded | Failed) break ;; esac
+		sleep 2
+	done
+	kubectl -n "$h" logs "pod/$pod" 2>&1 || true
+	kubectl -n "$h" delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+}
+
 # daemon_events EVENT MODEL prints how many times the daemon logged EVENT
 # (loaded or unloaded) for MODEL.
 daemon_events() {
@@ -281,6 +304,18 @@ suite_checks() {
 		fail "could not turn host-a's engine readiness back on"
 	wait_for "host-a-svc endpoint restored" 30 endpoint_ready_is host-a host-a-svc true
 	reply=$(chat host-a) || fail "chat with host-a-svc failed after its endpoint was restored: $reply"
+
+	suite_log "a declared route reaches the engine, an undeclared one is refused"
+	reply=$(post_service host-a host-a-svc /v1/systemone)
+	case "$reply" in
+	*"metalruntime-engine systemone"*200) ;;
+	*) fail "POST /v1/systemone to host-a-svc, whose MetalRuntime declares it, got '$reply', want the engine's 200" ;;
+	esac
+	reply=$(post_service host-b host-b-svc /v1/systemone)
+	case "$reply" in
+	*"path is not allowed"*403) ;;
+	*) fail "POST /v1/systemone to host-b-svc, whose MetalRuntime does not declare it, got '$reply', want 403" ;;
+	esac
 
 	suite_log "editing a MetalRuntime restarts the service that runs it"
 	starts=$(engine_starts host-b)

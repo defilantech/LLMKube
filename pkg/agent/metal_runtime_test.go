@@ -154,6 +154,11 @@ func TestValidateMetalRuntimeSpec_Errors(t *testing.T) {
 			}
 			return s
 		}(), "deprecated"},
+		{"a route that is not canonical", func() inferencev1alpha1.MetalRuntimeSpec {
+			s := base()
+			s.Routes = []inferencev1alpha1.MetalRuntimeRoute{{Method: "POST", Path: "/v1/../admin"}}
+			return s
+		}(), "spec.routes[0]"},
 		{"a daemon without preStop", func() inferencev1alpha1.MetalRuntimeSpec {
 			s := daemon()
 			s.Lifecycle.PreStop = nil

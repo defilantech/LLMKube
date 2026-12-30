@@ -19,7 +19,9 @@ limitations under the License.
 // runs for a binary MetalRuntime: it answers only to the model name it was
 // given, only once the model file it was given exists, and /health and /ready
 // answer 503 until --loading has passed. POST /fail-ready and /pass-ready
-// turn /ready to 503 and back. "daemon" is a server for a daemon MetalRuntime:
+// turn /ready to 503 and back. POST /v1/systemone is a route outside the
+// common OpenAI-compatible set, which only a MetalRuntime that declares it
+// gets through the agent's ingress. "daemon" is a server for a daemon MetalRuntime:
 // it serves every model loaded into it under --api-prefix, and answers 503
 // for any other; "load" and "unload" load a model into it and unload it, and
 // it logs each. "model-file" serves a model file for the agent to download.
@@ -147,6 +149,10 @@ func serve(args []string) error {
 			"object": "list",
 			"data":   []map[string]any{{"id": *servedModel, "object": "model", "owned_by": "hostenginesim"}},
 		})
+	})
+	mux.HandleFunc("POST /v1/systemone", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"model": *servedModel, "answers": map[string]any{},
+			"engine": "metalruntime-engine systemone"})
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req chatRequest

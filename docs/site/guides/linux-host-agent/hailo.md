@@ -205,6 +205,97 @@ Checked on a Raspberry Pi 5 with an AI HAT+ 2:
   the device busy until its answer is done, and the next request waits behind
   it. Set `max_tokens` on requests to bound that.
 
+## Serve laya-hailo10h with a MetalRuntime
+
+[laya-hailo10h](https://github.com/cnuss/laya-hailo10h) serves the Laya model,
+which answers multiple-choice questions with a confidence score, on the
+Hailo-10H. It is one process per model that answers `GET /health` once the
+model has loaded (about 5 seconds) and `POST /v1/systemone`, a JSON body with
+`state` and `questions` and no `model` field. It has no `/v1/models` and no
+chat API, and it needs Debian 13 or newer and HailoRT 5.5.0 on the host (see
+its README).
+
+Put the executable in `~/.local/bin/laya-hailo10h`, which the agent finds on
+its `$PATH` with no flag. Then apply, in the agent's namespace:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: MetalRuntime
+metadata: {name: laya-hailo10h, namespace: pi5}
+spec:
+  binary: laya-hailo10h
+  args: [--model, "{modelPath}", --host, "{bindHost}", --port, "{port}"]
+  routes:
+    - {method: POST, path: /v1/systemone}
+  memory: {residentBytes: 1536Mi}     # about 1.2 GB resident
+  startupProbe: {httpGet: {path: /health}, periodSeconds: 2, failureThreshold: 60}
+  readinessProbe: {httpGet: {path: /health}}
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata: {name: laya-hailo10h, namespace: pi5}
+spec:
+  source: https://huggingface.co/cnuss/laya-hailo10h/resolve/1b96db11c2b9600c8a4c5ec574011b29700bd964/laya-hailo10h.safetensors
+  sha256: 66eb06e286059274c3886ca7aabad802b76af22af9896c53f14ecc27c50fbf09
+  format: safetensors
+  hardware: {accelerator: metal}
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata: {name: laya-hailo10h, namespace: pi5}
+spec: {modelRef: laya-hailo10h, runtime: laya-hailo10h, replicas: 1}
+```
+
+The agent downloads the model file into its model store, checks its SHA-256
+and starts `laya-hailo10h --model <file> --host 127.0.0.1 --port <port>`.
+`spec.runtime` selects the MetalRuntime, so the agent's `--runtime` stays as
+it is. The digest above is the one Hugging Face lists for the file; compare it
+with `sha256sum` after a download.
+
+Inside the cluster, `POST /v1/systemone` reaches it through the
+InferenceService's Service:
+
+```sh
+curl http://laya-hailo10h.pi5.svc.cluster.local:8080/v1/systemone \
+  -H 'Content-Type: application/json' -d '{
+  "state": {"article": "The striker scored twice in the final."},
+  "questions": {"topic": {"type": "choice",
+    "instructions": "What is the topic of `article`?",
+    "criteria": {"sports": "sports", "business": "business and economy"}}}}'
+```
+
+A ModelRouter forwards `/v1/systemone` like any other `/v1` path. The body
+names no model, so a `defaultRoute` or a header rule picks the backend; the
+router adds the backend's `model` to the body, which laya-hailo10h ignores:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: ModelRouter
+metadata: {name: laya-router, namespace: pi5}
+spec:
+  backends:
+    - name: laya
+      tier: local
+      inferenceServiceRef: {name: laya-hailo10h}
+  rules:
+    - name: systemone-to-laya
+      match: {headers: {x-llmkube-backend: laya}}
+      route: {backends: [laya]}
+  defaultRoute: laya
+```
+
+```sh
+curl http://laya-router-router-proxy.pi5.svc.cluster.local:8080/v1/systemone \
+  -H 'Content-Type: application/json' -H 'x-llmkube-backend: laya' -d '{...}'
+```
+
+- laya-hailo10h and hailo-ollama each claim the Hailo-10H, and the agent does
+  not arbitrate between them: hailo-ollama takes the chip while a model is
+  loaded, and laya-hailo10h then fails with `HAILO_OUT_OF_PHYSICAL_DEVICES`.
+  Keep hailo-ollama stopped, or serve no `hailo://` model, on a host that
+  serves laya-hailo10h.
+- It answers one request at a time: a request waits behind the one before it.
+
 ## Raspberry Pi 5 with an AI HAT+ 2
 
 The AI HAT+ 2 is a Hailo-10H with 8 GB of its own memory on the Pi 5's PCIe
