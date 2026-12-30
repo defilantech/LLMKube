@@ -205,7 +205,9 @@ Prometheus to `9090` only on Metal relays.
   pod, restricts Prometheus to port `9090`, and dynamically pins `Strict`
   egress to the live `<isvc>-agent` EndpointSlice IP and port (`/32` or `/128`).
   Legacy direct-endpoint Metal services have no in-cluster pod to isolate and
-  report `NetworkIsolated=False` (`MetalLegacyUnsupported`).
+  report `NetworkIsolated=False` (`MetalLegacyUnsupported`). A Metal service
+  that no metal-agent has registered yet, with no relay Deployment either,
+  reports `NetworkIsolated=False` (`MetalAgentNotRegistered`) until one does.
 - **Multi-node (`spec.multiNode`)**: Multi-node vLLM members currently run with
   `hostNetwork: true` for RDMA/NCCL, which standard Kubernetes `NetworkPolicy`
   does not enforce on most CNIs. These services report `NetworkIsolated=False`

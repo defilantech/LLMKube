@@ -701,9 +701,11 @@ func (r *InferenceServiceReconciler) getRadianceAdditionalModels(ctx context.Con
 // ran is torn down and "<isvc>" is left to the agent (hand-back).
 //
 // A relay write that loses an optimistic-lock race (the Deployment controller
-// updated the object between our Get and Update) is not a failure: it returns
-// a short requeue result with no error and no RelayReconcileFailed event, and
-// the next reconcile works from the fresh object.
+// updated the object between our Get and Update), or a relay create that
+// finds the object already there (the cache has not yet seen what an earlier
+// pass created), is not a failure: it returns a short requeue result with no
+// error and no RelayReconcileFailed event, and the next reconcile works from
+// the fresh object.
 //
 // A relay token Secret the controller did not create (no managed-by label)
 // stops relay mode for the namespace: reconcileMetal records a
@@ -728,7 +730,7 @@ func (r *InferenceServiceReconciler) reconcileMetal(ctx context.Context, isvc *i
 			snap.refusalReplaced = !snap.refusalHeld
 		}
 		available, err := r.reconcileRelay(ctx, isvc, pin)
-		if apierrors.IsConflict(err) {
+		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
 			logf.FromContext(ctx).V(1).Info("Relay object changed under the reconcile; requeueing", "reason", err.Error())
 			return 0, nil, &ctrl.Result{RequeueAfter: relayConflictRequeueAfter}, nil
 		}

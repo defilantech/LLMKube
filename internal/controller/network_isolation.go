@@ -642,8 +642,13 @@ func (r *InferenceServiceReconciler) reconcileNetworkIsolation(
 			if err := r.deleteOwnedNetworkPolicy(ctx, isvc); err != nil {
 				return 0, err
 			}
-			setNetworkIsolatedCondition(isvc, metav1.ConditionFalse, inferencev1alpha1.ReasonNetworkIsolationMetalLegacy,
-				"Metal service is running in legacy direct-endpoint mode with no in-cluster pod to isolate; upgrade the metal-agent to relay mode")
+			reason, message := inferencev1alpha1.ReasonNetworkIsolationMetalLegacy,
+				"Metal service is running in legacy direct-endpoint mode with no in-cluster pod to isolate; upgrade the metal-agent to relay mode"
+			if metalModeVal == metalModeUnregistered {
+				reason, message = inferencev1alpha1.ReasonNetworkIsolationMetalAgentNotRegistered,
+					"Waiting for the metal-agent to register this service"
+			}
+			setNetworkIsolatedCondition(isvc, metav1.ConditionFalse, reason, message)
 			llmkubemetrics.PublishInferenceServiceNetworkIsolated(isvc.Name, isvc.Namespace, metricModeUnsupported, false)
 			return 0, nil
 		}

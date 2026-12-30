@@ -601,13 +601,15 @@ func TestNetworkIsolationMetalRelayAndLegacy(t *testing.T) {
 		},
 	}
 
-	// Without a relay EndpointSlice (legacy mode), reports MetalLegacyUnsupported.
+	// Before any metal-agent registers the service, there is no relay and no
+	// agent: it reports MetalAgentNotRegistered, not legacy mode.
 	if _, err := r.reconcileNetworkIsolation(ctx, isvc, true); err != nil {
-		t.Fatalf("reconcileNetworkIsolation legacy metal: %v", err)
+		t.Fatalf("reconcileNetworkIsolation unregistered metal: %v", err)
 	}
 	cond := meta.FindStatusCondition(isvc.Status.Conditions, inferencev1alpha1.ConditionNetworkIsolated)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != inferencev1alpha1.ReasonNetworkIsolationMetalLegacy {
-		t.Fatalf("legacy metal condition = %+v, want False/MetalLegacyUnsupported", cond)
+	if cond == nil || cond.Status != metav1.ConditionFalse ||
+		cond.Reason != inferencev1alpha1.ReasonNetworkIsolationMetalAgentNotRegistered {
+		t.Fatalf("unregistered metal condition = %+v, want False/MetalAgentNotRegistered", cond)
 	}
 
 	// Create a valid relay-mode "<isvc>-agent" EndpointSlice with SPKI pin.
@@ -938,4 +940,55 @@ func TestNetworkIsolationMetalRelayKeepsPinOnStaleHeartbeat(t *testing.T) {
 		t.Fatalf("persisted relay agent egress Ports = %+v, want TCP 8443", agentEgress.Ports)
 	}
 	assertCondition(t, isvc.Status.Conditions, metav1.ConditionTrue, inferencev1alpha1.ReasonNetworkIsolationEnforced)
+}
+
+// TestNetworkIsolationMetalLegacySliceReportsLegacy: a Metal service a
+// legacy metal-agent serves directly, through a fresh "<isvc>" slice, still
+// reports MetalLegacyUnsupported.
+func TestNetworkIsolationMetalLegacySliceReportsLegacy(t *testing.T) {
+	c, _, _ := sharedTestEnv(t, baseCRDPath)
+	ctx := context.Background()
+	ns := testNS
+
+	model := createReadyModelForNetIso(t, ctx, c, ns, "netiso-metal-legacy-model", true)
+	isvc := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "netiso-metal-legacy", Namespace: ns},
+		Spec:       inferencev1alpha1.InferenceServiceSpec{ModelRef: model.Name},
+	}
+	if err := c.Create(ctx, isvc); err != nil {
+		t.Fatalf("create Metal InferenceService: %v", err)
+	}
+	t.Cleanup(func() { llmkubemetrics.DeleteInferenceServiceSeries(isvc.Name, ns) })
+	legacySlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      sanitizeDNSName(isvc.Name),
+			Namespace: ns,
+			Labels: map[string]string{
+				"kubernetes.io/service-name":     sanitizeDNSName(isvc.Name),
+				inferencev1alpha1.LabelManagedBy: inferencev1alpha1.ManagedByMetalAgent,
+			},
+			Annotations: map[string]string{
+				inferencev1alpha1.AnnotationAgentHeartbeat: time.Now().UTC().Format(time.RFC3339),
+			},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{{
+			Addresses:  []string{"192.0.2.43"},
+			Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)},
+		}},
+	}
+	if err := c.Create(ctx, legacySlice); err != nil {
+		t.Fatalf("create legacy EndpointSlice: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Delete(context.Background(), legacySlice) })
+
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme.Scheme, Recorder: events.NewFakeRecorder(16),
+		NetworkIsolation: NetworkIsolationConfig{ControllerNamespace: "llmkube-system"}}
+	if _, err := r.reconcileNetworkIsolation(ctx, isvc, true); err != nil {
+		t.Fatalf("reconcileNetworkIsolation legacy metal: %v", err)
+	}
+	cond := meta.FindStatusCondition(isvc.Status.Conditions, inferencev1alpha1.ConditionNetworkIsolated)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != inferencev1alpha1.ReasonNetworkIsolationMetalLegacy {
+		t.Fatalf("legacy metal condition = %+v, want False/MetalLegacyUnsupported", cond)
+	}
 }

@@ -2940,6 +2940,10 @@ const (
 	ReasonNetworkIsolationMetalLegacy      = "MetalLegacyUnsupported"
 	ReasonNetworkIsolationNameTaken        = "PolicyNameTaken"
 	ReasonNetworkIsolationPrefetchRequired = "PrefetchRequired"
+	// ReasonNetworkIsolationMetalAgentNotRegistered: no metal-agent has
+	// registered this Metal service yet, so there is neither a relay pod to
+	// isolate nor an agent serving it directly.
+	ReasonNetworkIsolationMetalAgentNotRegistered = "MetalAgentNotRegistered"
 )
 
 // NetworkIsolationSpec configures per-InferenceService NetworkPolicy isolation.

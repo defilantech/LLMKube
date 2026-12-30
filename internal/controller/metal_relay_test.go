@@ -138,6 +138,33 @@ func (c *updateCountingClient) Update(ctx context.Context, obj client.Object, op
 	return c.Client.Update(ctx, obj, opts...)
 }
 
+// relayCreateRaceClient stands in for a cache that has not yet seen an
+// object an earlier pass created: the first Create of a Deployment (raceKind
+// "Deployment") or a Service ("Service") lands, as that earlier pass's did,
+// and then reports AlreadyExists to this pass.
+type relayCreateRaceClient struct {
+	client.Client
+	raceKind string
+	raced    bool
+}
+
+func (c *relayCreateRaceClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	_, isDeployment := obj.(*appsv1.Deployment)
+	_, isService := obj.(*corev1.Service)
+	if c.raced || (c.raceKind == "Deployment" && !isDeployment) || (c.raceKind == "Service" && !isService) {
+		return c.Client.Create(ctx, obj, opts...)
+	}
+	c.raced = true
+	if err := c.Client.Create(ctx, obj, opts...); err != nil {
+		return err
+	}
+	resource := appsv1.Resource("deployments")
+	if isService {
+		resource = corev1.Resource("services")
+	}
+	return apierrors.NewAlreadyExists(resource, obj.GetName())
+}
+
 var _ = Describe("metal relay mode", func() {
 	const (
 		namespace = "default"
@@ -223,6 +250,15 @@ var _ = Describe("metal relay mode", func() {
 			mode, pin, err := reconciler.decideMetalMode(ctx, isvc)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(mode).To(Equal(metalModeLegacy))
+			Expect(pin).To(BeEmpty())
+		})
+
+		It("reports unregistered with no agent slice and no relay Deployment", func() {
+			isvc := newISVC("relay-mode-unregistered")
+
+			mode, pin, err := reconciler.decideMetalMode(ctx, isvc)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mode).To(Equal(metalModeUnregistered))
 			Expect(pin).To(BeEmpty())
 		})
 
@@ -1008,6 +1044,41 @@ var _ = Describe("metal relay mode", func() {
 			Expect(relayEnv(dep, relayPinEnv)).To(Equal(pinB))
 			Expect(drainEvents()).NotTo(ContainElement(HavePrefix("Warning")))
 		})
+
+		DescribeTable("requeues quietly when a relay create finds the object an earlier pass created",
+			func(name, raceKind string) {
+				metalModel(name)
+				newISVC(name)
+				cleanupRelay(name)
+				create(agentSlice(name, now(), pinA))
+
+				racing := &relayCreateRaceClient{Client: k8sClient, raceKind: raceKind}
+				reconciler.Client = racing
+				result, err := reconciler.Reconcile(ctx, reconcile.Request{
+					NamespacedName: types.NamespacedName{Name: name, Namespace: namespace},
+				})
+				Expect(err).NotTo(HaveOccurred(), "a create the cache had not seen yet is not a reconcile error")
+				Expect(racing.raced).To(BeTrue(), "the %s Create must have raced", raceKind)
+				Expect(result.RequeueAfter).To(Equal(relayConflictRequeueAfter))
+				Expect(drainEvents()).NotTo(ContainElement(ContainSubstring("RelayReconcileFailed")))
+
+				By("the requeued pass converges on the object that is there")
+				reconciler.Client = k8sClient
+				reconcileISVC(name)
+				isvc := &inferencev1alpha1.InferenceService{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, isvc)).To(Succeed())
+				dep := &appsv1.Deployment{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: relayDeploymentName(name), Namespace: namespace},
+					dep)).To(Succeed())
+				Expect(metav1.IsControlledBy(dep, isvc)).To(BeTrue())
+				svc := &corev1.Service{}
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, svc)).To(Succeed())
+				Expect(metav1.IsControlledBy(svc, isvc)).To(BeTrue())
+				Expect(drainEvents()).NotTo(ContainElement(ContainSubstring("RelayReconcileFailed")))
+			},
+			Entry("the relay Deployment", "relay-full-create-race-deployment", "Deployment"),
+			Entry("the relay Service", "relay-full-create-race-service", "Service"),
+		)
 
 		It("requeues with the error when the mode decision cannot list slices", func() {
 			name := "relay-full-listerr"

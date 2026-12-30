@@ -49,6 +49,11 @@ type metalMode int
 const (
 	metalModeLegacy metalMode = iota
 	metalModeRelay
+	// metalModeUnregistered: no metal-agent has written an EndpointSlice for
+	// this service, fresh or stale, and no relay Deployment runs for it. It is
+	// served as legacy mode, which leaves "<isvc>" to the agent, and reported
+	// as waiting for the agent rather than as legacy.
+	metalModeUnregistered
 )
 
 const (
@@ -130,7 +135,9 @@ func relayPodSelector(isvc string) map[string]string {
 //     (a pre-1b or rolled-back agent owns "<isvc>"; never set its selector).
 //  3. Otherwise (agent offline): keep the current mode, which is relay when
 //     this InferenceService's relay Deployment exists, pinned to its current
-//     RELAY_SPKI_PIN.
+//     RELAY_SPKI_PIN. With no relay Deployment and no agent-written slice of
+//     either name, fresh or stale, no agent has registered the service yet:
+//     metalModeUnregistered.
 func (r *InferenceServiceReconciler) decideMetalMode(ctx context.Context, isvc *inferencev1alpha1.InferenceService) (metalMode, string, error) {
 	// Both rules read slices through freshestAgentSlice, which propagates
 	// List errors. metalEndpointSnapshot is for readiness only: it logs a
@@ -166,6 +173,13 @@ func (r *InferenceServiceReconciler) decideMetalMode(ctx context.Context, isvc *
 	err = r.Get(ctx, types.NamespacedName{Name: relayDeploymentName(isvc.Name), Namespace: isvc.Namespace}, dep)
 	switch {
 	case apierrors.IsNotFound(err):
+		registered, err := r.agentRegistered(ctx, isvc)
+		if err != nil {
+			return metalModeLegacy, "", err
+		}
+		if !registered {
+			return metalModeUnregistered, "", nil
+		}
 		return metalModeLegacy, "", nil
 	case err != nil:
 		return metalModeLegacy, "", fmt.Errorf("get relay Deployment for %s/%s: %w", isvc.Namespace, isvc.Name, err)
@@ -216,6 +230,27 @@ func (r *InferenceServiceReconciler) freshestAgentSlice(ctx context.Context, nam
 		return nil, nil
 	}
 	return freshest, nil
+}
+
+// agentRegistered reports whether a metal-agent has written an EndpointSlice
+// for isvc, "<isvc>-agent" or "<isvc>", with any heartbeat, fresh or not.
+func (r *InferenceServiceReconciler) agentRegistered(ctx context.Context, isvc *inferencev1alpha1.InferenceService) (bool, error) {
+	for _, serviceName := range []string{agentServiceName(isvc.Name), sanitizeDNSName(isvc.Name)} {
+		slices := &discoveryv1.EndpointSliceList{}
+		if err := r.List(ctx, slices,
+			client.InNamespace(isvc.Namespace),
+			client.MatchingLabels{
+				"kubernetes.io/service-name":     serviceName,
+				inferencev1alpha1.LabelManagedBy: inferencev1alpha1.ManagedByMetalAgent,
+			},
+		); err != nil {
+			return false, fmt.Errorf("list EndpointSlices for %s/%s: %w", isvc.Namespace, serviceName, err)
+		}
+		if len(slices.Items) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // relayDeploymentPin reads the SPKI pin the relay Deployment currently runs with.
@@ -461,6 +496,8 @@ func (r *InferenceServiceReconciler) reconcileRelayDeployment(ctx context.Contex
 	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
 		if err := r.Create(ctx, desired); err != nil {
+			// AlreadyExists here is the cache not yet holding a Deployment an
+			// earlier pass created; %w keeps it visible to reconcileMetal.
 			return nil, fmt.Errorf("create relay Deployment %s/%s: %w", desired.Namespace, desired.Name, err)
 		}
 		r.relayEvent(isvc, corev1.EventTypeNormal, EventRelayCreated,
@@ -554,6 +591,8 @@ func (r *InferenceServiceReconciler) reconcileRelayService(ctx context.Context, 
 			return fmt.Errorf("set owner on Service: %w", err)
 		}
 		if err := r.Create(ctx, desired); err != nil {
+			// AlreadyExists here is the cache not yet holding a Service an
+			// earlier pass created; %w keeps it visible to reconcileMetal.
 			return fmt.Errorf("create Service %s/%s: %w", desired.Namespace, desired.Name, err)
 		}
 		return nil
