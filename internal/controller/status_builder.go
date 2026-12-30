@@ -285,7 +285,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 
 	case "Progressing", "Creating":
@@ -358,7 +357,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 
 	case PhaseSuspended:
@@ -376,7 +374,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 	}
 
@@ -415,6 +412,11 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 			Reason:             availableReason,
 			Message:            availableMessage,
 		})
+	}
+
+	// Degraded carries a Failed phase's error, so any other phase drops it.
+	if phase != PhaseFailed {
+		meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionDegraded)
 	}
 
 	// Set unconditionally (not gated on phase) so the Suspended condition

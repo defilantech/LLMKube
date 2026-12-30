@@ -31,9 +31,9 @@ import (
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
-// A Metal service's conditions must follow its current phase: a pass that
-// wrote Available=False/Suspended must not outlive spec.suspend while the
-// agent refuses or fails the start.
+// A Metal service's conditions must follow its current phase: one pass that
+// wrote Available=False/Suspended or Degraded=True/"Model not found" must not
+// outlive the cause while the agent refuses or fails the start.
 var _ = Describe("Metal InferenceService conditions after the cause clears", func() {
 	var (
 		ctx        context.Context
@@ -147,5 +147,33 @@ var _ = Describe("Metal InferenceService conditions after the cause clears", fun
 		Expect(available).NotTo(BeNil())
 		Expect(available.Status).To(Equal(metav1.ConditionFalse))
 		Expect(available.Reason).To(Equal("NoReadyReplicas"))
+	})
+
+	It("drops Degraded/\"Model not found\" once the Model exists and keeps the agent's refusal", func() {
+		const (
+			name          = "late-model"
+			refusalReason = inferencev1alpha1.ReasonRuntimeNotAvailable
+			refusalMsg    = "MetalRuntime \"laya\": binary \"laya-server\" not found on PATH"
+		)
+		key := createService(name, name+"-model", false)
+
+		missing := reconcileISVC(key)
+		Expect(missing.Status.Phase).To(Equal(PhaseFailed))
+		degraded := meta.FindStatusCondition(missing.Status.Conditions, ConditionDegraded)
+		Expect(degraded).NotTo(BeNil())
+		Expect(degraded.Message).To(ContainSubstring("Model not found"))
+
+		createReadyMetalModel(name + "-model")
+		model := &inferencev1alpha1.Model{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-model", Namespace: namespace}, model)).To(Succeed())
+		Expect(reconciler.findInferenceServicesForModel(ctx, model)).To(ContainElement(reconcile.Request{NamespacedName: key}))
+
+		agentWritesSchedulingStatus(key, refusalReason, refusalMsg)
+		got := reconcileISVC(key)
+		Expect(got.Status.Phase).To(Equal(PhaseCreating))
+		Expect(got.Status.ModelReady).To(BeTrue())
+		Expect(meta.FindStatusCondition(got.Status.Conditions, ConditionDegraded)).To(BeNil())
+		Expect(got.Status.SchedulingStatus).To(Equal(refusalReason))
+		Expect(got.Status.SchedulingMessage).To(Equal(refusalMsg))
 	})
 })

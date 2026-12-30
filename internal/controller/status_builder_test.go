@@ -315,6 +315,59 @@ func TestUpdateStatusAvailableStaysTrueWithReadyReplicas(t *testing.T) {
 	}
 }
 
+// TestUpdateStatusDegradedOnlyWhileFailed pins Degraded to the Failed phase:
+// a Failed pass's error must not outlive it into any phase that follows.
+func TestUpdateStatusDegradedOnlyWhileFailed(t *testing.T) {
+	cases := []struct {
+		phase        string
+		wantDegraded bool
+	}{
+		{PhaseFailed, true},
+		{"Pending", false},
+		{PhaseCreating, false},
+		{"Progressing", false},
+		{PhaseWaitingForGPU, false},
+		{PhaseReady, false},
+		{PhaseStopped, false},
+		{PhaseSuspended, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.phase, func(t *testing.T) {
+			ctx := context.Background()
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "degraded-isvc", Namespace: "default", Generation: 1},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef: "some-model",
+					Replicas: ptrInt32(1),
+				},
+			}
+			r := newStatusBuilderReconciler(t, isvc)
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, PhaseFailed, false, 0, 0, 0, "", "Model not found", nil); err != nil {
+				t.Fatalf("seed Failed: %v", err)
+			}
+
+			readyReplicas := int32(0)
+			if tc.phase == PhaseReady {
+				readyReplicas = 1
+			}
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, tc.phase, true, readyReplicas, readyReplicas, 1, "", "", nil); err != nil {
+				t.Fatalf("updateStatusWithSchedulingInfo: %v", err)
+			}
+
+			got := &inferencev1alpha1.InferenceService{}
+			if err := r.Client.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, got); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			degraded := meta.FindStatusCondition(got.Status.Conditions, ConditionDegraded)
+			if (degraded != nil) != tc.wantDegraded {
+				t.Errorf("phase %q: Degraded = %+v, want present=%v", tc.phase, degraded, tc.wantDegraded)
+			}
+		})
+	}
+}
+
 // TestPublishInferenceServiceConfig pins what the reconcile's defer exports
 // for capacity: the limits from the spec on every pass, the GPUs and image
 // only once a Model resolved.
