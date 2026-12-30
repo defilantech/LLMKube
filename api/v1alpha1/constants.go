@@ -99,6 +99,12 @@ const (
 	// agent.
 	IngressReadyPath = "/_llmkube/ready"
 
+	// LabelDRIRenderGID is set by the cluster admin on a Node: the GID that owns
+	// /dev/dri/renderD128 there (stat -c '%g' /dev/dri/renderD128). The group is
+	// allocated per host, so a mixed fleet has no single right value for the
+	// operator's --dri-render-gid, which is the fallback for unlabeled nodes.
+	LabelDRIRenderGID = "llmkube.dev/dri-render-gid"
+
 	// LabelManagedBy marks objects by writer.
 	LabelManagedBy      = "llmkube.ai/managed-by"
 	ManagedByMetalAgent = "metal-agent"

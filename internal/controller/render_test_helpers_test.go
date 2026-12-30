@@ -63,7 +63,7 @@ func (r *InferenceServiceReconciler) memberPodsFor(
 	draftHFEndpoint string,
 ) ([]*corev1.Pod, string, error) {
 	return r.constructMemberPods(isvc, model, cache, draftModel, hfEndpoint, draftHFEndpoint,
-		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)), nil)
 }
 
 // warnRuntimeCacheFor emits the runtime-cache warning a reconcile of isvc would

@@ -252,11 +252,12 @@ func devShmVolume(isvc *inferencev1alpha1.InferenceService, backend RuntimeBacke
 // node's render GID in supplementalGroups to open /dev/dri/renderD128, or
 // llama.cpp fails open and serves from CPU at roughly half speed with no
 // status condition (#1560). When the resolved runtime is Vulkan (vulkan) and
-// driRenderGID > 0, that GID is appended to supplementalGroups. The GID is
-// node-local and not knowable at admission, so it comes from the operator's
-// --dri-render-gid flag, which defaults to 0 (disabled): `render` is allocated
-// dynamically and differs per host, so there is no portable default to ship
-// (#1572). This is applied only on the Vulkan
+// driRenderGID > 0, that GID is appended to supplementalGroups. It is the
+// operator's --dri-render-gid flag, which defaults to 0 (disabled): `render` is
+// allocated dynamically and differs per host, so there is no portable default
+// to ship (#1572). The caller then replaces it with the GIDs the nodes' own
+// llmkube.dev/dri-render-gid labels carry (applyNodeRenderGIDs), which needs
+// the pod's final placement. This is applied only on the Vulkan
 // path; the CUDA and Metal paths are untouched. A user-supplied
 // Spec.PodSecurityContext is returned as-is, so setting it takes full
 // ownership of supplementalGroups (the per-service workaround for a node

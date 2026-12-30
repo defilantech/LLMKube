@@ -355,10 +355,34 @@ kubectl exec <pod> -- ls -ln /dev/dri/
 ```
 
 The GID in `supplementalGroups` must match the group shown against
-`renderD128`. On a fleet whose nodes disagree, set the chart value to the
-majority and override the outliers with `spec.podSecurityContext` on the
-individual InferenceService, which takes full ownership of
-`supplementalGroups`.
+`renderD128`.
+
+#### Nodes with different render GIDs
+
+One cluster-wide value cannot be right when the nodes disagree. Label each GPU
+node with its own GID instead:
+
+```bash
+kubectl label node <node> llmkube.dev/dri-render-gid=991
+```
+
+- **The label wins over `driRenderGID`**, which then only covers the render
+  nodes that carry no label. With every GPU node labeled you can leave it at `0`.
+- **A pod gets the GID of every node it could be scheduled on.** The groups are
+  fixed when the pod is created, before a node is picked. Narrow the set with
+  `spec.nodeSelector` or a required `spec.affinity`. A `spec.multiNode` member
+  is pinned to its node and gets exactly that node's GID.
+- **Labeling a node can restart running services.** If a service's pods need a
+  group they do not have yet, its Deployment rolls, subject to
+  `spec.rolloutPolicy`. When one of several labeled nodes leaves the cluster,
+  its group stays until the next change to the pod template, so the services on
+  the other nodes keep running.
+- **An unusable value is ignored** (not a number, or `0`, the root group) and
+  the service gets an `InvalidDRIRenderGIDLabel` Warning event.
+
+The label applies where `driRenderGID` does: to pods that request
+`devic.es/dri-render`. A service that sets `spec.podSecurityContext` owns its
+`supplementalGroups`, and neither the label nor the chart value is added.
 
 ### Insufficient amd.com/gpu
 

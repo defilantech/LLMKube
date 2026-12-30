@@ -329,8 +329,10 @@ The message says which of two cases you are in:
 
 - **The engine found no usable GPU.** The device never reached the engine. For
   Vulkan or ROCm, check that `podSecurityContext.supplementalGroups` includes the
-  host's render group, so the container can open `/dev/dri/renderD128`. Also
-  check that the runtime image has a GPU backend.
+  host's render group, so the container can open `/dev/dri/renderD128`. The
+  operator adds it from the node's `llmkube.dev/dri-render-gid` label, or from the
+  chart's `controllerManager.driRenderGID` when the node has none. Also check
+  that the runtime image has a GPU backend.
 - **The engine saw the device but offloaded 0 layers.** Check the GPU layer
   count (`hardware.gpu.layers`, or `-ngl` in `extraArgs`) and the device's free
   memory.
