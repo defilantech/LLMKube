@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -1028,6 +1029,68 @@ func TestMarkStopped_SuspendedPhaseIsIdempotent(t *testing.T) {
 				"already-settled Suspended status must not be rewritten",
 				seededTransition, c.LastTransitionTime)
 		}
+	}
+}
+
+// TestMarkStopped_ResumedBeforeRefetchWritesNothing covers a resume that lands
+// between the watch event and markStopped's re-fetch: the event still says
+// suspend=true, the re-fetched InferenceService says suspend=false with two
+// replicas. markStopped must decide from the re-fetched object, write no
+// stopped status, and requeue the service so the start path runs.
+func TestMarkStopped_ResumedBeforeRefetchWritesNothing(t *testing.T) {
+	scheme := newTestScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = discoveryv1.AddToScheme(scheme)
+
+	replicas := int32(2)
+	resumed := &inferencev1alpha1.InferenceService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "resumed-isvc",
+			Namespace:  "default",
+			Generation: 6,
+		},
+		Spec: inferencev1alpha1.InferenceServiceSpec{
+			ModelRef: "any-model",
+			Replicas: &replicas,
+		},
+		Status: inferencev1alpha1.InferenceServiceStatus{
+			Phase:           "Ready",
+			ReadyReplicas:   1,
+			DesiredReplicas: 2,
+		},
+	}
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		WithRuntimeObjects(resumed).
+		Build()
+
+	agent := NewMetalAgent(MetalAgentConfig{K8sClient: k8sClient, Namespace: "default"})
+	agent.executors["llama-server"] = NewMetalExecutor("/fake/llama-server", "/tmp/models", newNopLogger())
+	agent.registry = NewServiceRegistry(k8sClient, "", newNopLogger(), "")
+	agent.watcher = agent.newWatcher()
+
+	suspendedEvent := resumed.DeepCopy()
+	suspendedEvent.Generation = 5
+	suspendedEvent.Spec.Suspend = true
+	if err := agent.ensureProcess(context.Background(), suspendedEvent); err != nil {
+		t.Fatalf("ensureProcess returned unexpected error: %v", err)
+	}
+
+	got := &inferencev1alpha1.InferenceService{}
+	if err := k8sClient.Get(context.Background(),
+		types.NamespacedName{Name: "resumed-isvc", Namespace: "default"}, got); err != nil {
+		t.Fatalf("fetch InferenceService back: %v", err)
+	}
+	if got.Status.Phase != "Ready" || got.Status.ReadyReplicas != 1 || got.Status.DesiredReplicas != 2 {
+		t.Errorf("status = phase %q, readyReplicas %d, desiredReplicas %d; want Ready, 1, 2 left untouched: "+
+			"the re-fetched service is resumed", got.Status.Phase, got.Status.ReadyReplicas, got.Status.DesiredReplicas)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, conditionAvailable) != nil {
+		t.Errorf("Available condition written for a resumed service: %+v", got.Status.Conditions)
+	}
+	if !agent.watcher.takeRequeue("default/resumed-isvc") {
+		t.Error("resumed service not requeued: the start path would wait for its next spec change")
 	}
 }
 
