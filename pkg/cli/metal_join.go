@@ -957,19 +957,11 @@ func checkMetalAgentPlist(paths metalAgentPaths, force bool) error {
 		"Pass --force to replace it (join keeps it as %s), or join another Mac", paths.Plist, paths.PlistBackup)
 }
 
-// installMetalAgent writes the LaunchAgent plist and (re)starts it. A plist
-// join did not write is kept as paths.PlistBackup; an earlier join's is not,
-// so a backup is never overwritten by join's own. It returns when the old
+// installLaunchdAgent writes svc's LaunchAgent plist, or for a system svc
+// its LaunchDaemon, which runs as svc.serviceUser, and (re)starts it. A plist
+// join did not write is kept as svc.paths.PlistBackup; an earlier join's is
+// not, so a backup is never overwritten by join's own. It returns when the old
 // agent had been booted out: the new agent's status is newer than that.
-func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPaths, args []string,
-	log io.Writer) (time.Time, error) {
-	svc := macAgentService{supervisor: metalAgentServiceLaunchd, paths: paths, domain: "gui/" + strconv.Itoa(host.uid),
-		job: host.agentJob(), file: launchAgentFile, home: host.home}
-	return installLaunchdAgent(ctx, host, svc, args, log)
-}
-
-// installLaunchdAgent is installMetalAgent for svc's LaunchAgent, or for a
-// system svc, its LaunchDaemon, which runs as svc.serviceUser.
 func installLaunchdAgent(ctx context.Context, host metalHost, svc macAgentService, args []string,
 	log io.Writer) (time.Time, error) {
 	paths, what := svc.paths, svc.file.what

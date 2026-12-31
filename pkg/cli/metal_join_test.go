@@ -1037,8 +1037,10 @@ func TestInstallMetalAgentKeepsThePreviousPlistOutsideLaunchAgents(t *testing.T)
 	}
 	// The second install replaces join's own plist, which must not
 	// overwrite the backup of the one join replaced first.
+	svc := macAgentService{supervisor: metalAgentServiceLaunchd, paths: paths, domain: "gui/" + strconv.Itoa(host.uid),
+		job: host.agentJob(), file: launchAgentFile, home: host.home}
 	for range 2 {
-		if _, err := installMetalAgent(context.Background(), host, paths, []string{mac.agentBin}, io.Discard); err != nil {
+		if _, err := installLaunchdAgent(context.Background(), host, svc, []string{mac.agentBin}, io.Discard); err != nil {
 			t.Fatalf("install: %v", err)
 		}
 	}
