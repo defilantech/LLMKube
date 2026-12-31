@@ -400,9 +400,14 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		availableReason := "NoReadyReplicas"
 		availableMessage := fmt.Sprintf("0/%d replicas ready; service is not serving (phase %s)",
 			desiredReplicas, phase)
-		if agentRefusalReasons[isvc.Status.SchedulingStatus] {
+		// Only a start the agent is attempting carries its refusal: in Pending
+		// the service waits on its Model, and a refusal kept from an earlier
+		// start is not the cause.
+		if phase == PhaseCreating && agentRefusalReasons[isvc.Status.SchedulingStatus] {
 			availableReason = isvc.Status.SchedulingStatus
-			availableMessage = isvc.Status.SchedulingMessage
+			if isvc.Status.SchedulingMessage != "" {
+				availableMessage = isvc.Status.SchedulingMessage
+			}
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
 			Type:               "Available",
