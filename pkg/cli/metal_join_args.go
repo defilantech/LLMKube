@@ -65,6 +65,7 @@ var metalAgentFlags = map[string]agentFlagKind{
 	"host-ip":                            agentFlagString,
 	"inference-service-allowlist":        agentFlagString,
 	"ingress-port":                       agentFlagInt,
+	"keep-awake":                         agentFlagString,
 	"kube-context":                       agentFlagString,
 	"kubeconfig":                         agentFlagString, // controller-runtime's client/config registers it
 	"legacy-direct-endpoints":            agentFlagBool,

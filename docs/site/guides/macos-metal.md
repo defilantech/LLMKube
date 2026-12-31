@@ -460,12 +460,14 @@ A Mac that serves around the clock needs:
   macOS update the Mac serves nothing until someone logs in at its screen.
   Without FileVault, turn on automatic login for that user in System
   Settings > Users & Groups.
-- **No sleep.** The agent does not keep the Mac awake. On a Mac mini or Mac
-  Studio, turn on "Prevent automatic sleeping when the display is off" in
-  System Settings > Energy (Energy Saver on macOS 13). A MacBook has the same
-  setting under Battery > Options for when it is on power, and it sleeps when
-  you close the lid. `pmset -g` shows `sleep 0` once the system no longer
-  sleeps on its own.
+- **No sleep while it serves.** The agent keeps the Mac awake while an
+  engine runs, starts or is owed a restart, and lets it sleep again once it
+  serves nothing (`--keep-awake=serving`, the default). See
+  [Keeping the Mac awake](#keeping-the-mac-awake). A Mac that must also take
+  its first model while it serves nothing needs `--keep-awake=always`, or
+  "Prevent automatic sleeping when the display is off" in System Settings >
+  Energy (Energy Saver on macOS 13): an asleep Mac does not see a new
+  InferenceService until something wakes it.
 - **A restart after power loss.** "Start up automatically after a power
   failure", in the same settings pane, together with automatic login, brings
   a desktop Mac back.
@@ -484,6 +486,44 @@ What the cluster sees when the Mac sleeps, loses its network, or restarts:
 - **After a wake** the engines are still loaded, and the Mac serves again
   once the agent is back on the network. **After a restart or a logout**
   every model loads again from disk.
+
+### Keeping the Mac awake
+
+While `--keep-awake` asks for it, the agent holds a macOS power assertion
+that keeps the Mac out of system sleep:
+
+| `--keep-awake` | Held |
+|---|---|
+| `serving` (default) | While at least one engine runs, starts (from its model download on) or is owed a health restart, whatever its runtime, adopted engines included |
+| `always` | For as long as the agent runs |
+| `never` | Never: sleep is left to the system settings |
+
+The assertion is two IOKit assertions under one name.
+`PreventUserIdleSystemSleep` stops idle sleep on any power source.
+`PreventSystemSleep`, the one `caffeinate -s` takes, applies on AC power
+only and also stops the maintenance sleep that sends a Mac with its display
+off back to sleep after a dark wake, which `pmset -a sleep 0` does not always
+prevent. Neither stops a MacBook sleeping when you close its lid, or the
+sleep you ask for from the Apple menu. Any process may take one: the agent
+needs no root and no extra entitlement for it.
+
+`pmset -g assertions` lists it under the agent's process, named after what
+it serves:
+
+```text
+pid 812(llmkube-metal-agent): [...] PreventUserIdleSystemSleep named: "llmkube-metal-agent: serving 2 models"
+pid 812(llmkube-metal-agent): [...] PreventSystemSleep named: "llmkube-metal-agent: serving 2 models"
+```
+
+macOS drops the assertion when the agent's process exits, so a crashed or
+stopped agent cannot keep the Mac awake; while the agent is down nothing
+does. The next agent process takes it again when it adopts the engines that
+kept running.
+
+The cluster sees the state on the MetalNode as `status.keepAwake` (the
+mode) and `status.sleepPrevented` (`true` while the assertion is held), and
+in the agent's metrics as `llmkube_metal_agent_power_assertion_held`. On
+Linux the flag does nothing and the MetalNode reports neither field.
 
 ## Restarts and upgrades
 
@@ -1551,7 +1591,8 @@ Three parties each write only what they know:
   `--metal-node <name>`, it renews the Lease every 15 seconds and
   puts what it knows in the Lease's `llmkube.ai/metal-node-report`
   annotation: version, chip, memory, GPU cores, Metal version, the
-  ingress port, the ingress SPKI pin, the ingress certificate, and the
+  ingress port, the ingress SPKI pin, the ingress certificate, its
+  `--keep-awake` mode and whether it holds the power assertion, and the
   addresses it thinks the cluster can reach it at, in order of
   preference. Before it reports, it reads its MetalNode's UID and makes
   its ingress certificate name it (see [The dial-back](#the-dial-back)).
@@ -1759,11 +1800,11 @@ is `Unknown` (reason `ReportInvalid` when the report is what is wrong,
 `AgentNotConnected` otherwise), `status.hostIP` is cleared, and any
 verifier pod is deleted. When the Lease is missing or
 its report is invalid, the agent's reported facts (`agentVersion`,
-`capacity`, `ingressPort`, `ingressSPKI`) are cleared too; a stale but
-valid report keeps them as the last known facts. `status.lastHeartbeatTime`
-is accurate to about a minute: it advances when `AgentConnected`
-changes or when it is more than 60 seconds behind the Lease, which
-holds the exact time. A Lease update that only advances `renewTime`
+`capacity`, `ingressPort`, `ingressSPKI`, `keepAwake`, `sleepPrevented`)
+are cleared too; a stale but valid report keeps them as the last known
+facts. `status.lastHeartbeatTime` is accurate to about a minute: it
+advances when `AgentConnected` changes or when it is more than 60 seconds
+behind the Lease, which holds the exact time. A Lease update that only advances `renewTime`
 on schedule does not wake the controller; its 60 s resync does.
 
 #### Security notes

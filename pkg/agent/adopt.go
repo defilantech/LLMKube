@@ -71,6 +71,7 @@ func (a *MetalAgent) adoptEngines(ctx context.Context) map[string]bool {
 	managedProcesses.Set(float64(len(a.processes)))
 	a.updateCommittedMetricLocked()
 	a.mu.Unlock()
+	a.updateKeepAwake()
 	return adopted
 }
 

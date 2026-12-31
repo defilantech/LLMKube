@@ -300,5 +300,6 @@ func (a *MetalAgent) metalNodeReport(ctx context.Context) metalnode.Report {
 	}
 	env := newCandidateGatherer().gather(ctx, a.config.HostIP, a.config.APIServerHost)
 	report.Candidates = buildMetalNodeCandidates(env)
+	report.KeepAwake, report.SleepPrevented = a.keepAwakeReport()
 	return report
 }

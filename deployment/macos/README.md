@@ -1184,6 +1184,10 @@ spec:
 
 Admission still counts the full estimate for such a service.
 
+### `--keep-awake` flag (system sleep)
+
+The agent holds a macOS power assertion (`PreventUserIdleSystemSleep` and, on AC power, `PreventSystemSleep`) that keeps the Mac out of system sleep: with `serving`, the default, while an engine runs, starts or is owed a health restart; with `always`, while the agent runs; with `never`, not at all. `pmset -g assertions` lists it under the agent's process as `llmkube-metal-agent: serving N models`; macOS drops it when the agent exits. With `serving`, a Mac that serves nothing may sleep and then does not see a new InferenceService until something wakes it. See [Keeping the Mac awake](https://llmkube.com/docs/guides/macos-metal#keeping-the-mac-awake).
+
 ## Apple Silicon Power Metrics (for InferCost)
 
 The Metal Agent can publish real-time CPU / GPU / ANE / Combined power gauges sourced from macOS `powermetrics`. These gauges are designed to be scraped by [InferCost](https://github.com/defilantech/infercost) for per-token cost attribution on Apple Silicon (where DCGM doesn't exist). The feature is **disabled by default** because `powermetrics` requires root.
@@ -1299,6 +1303,7 @@ The Metal Agent exposes an HTTP server on `127.0.0.1:9090` (configurable via `--
 | `llmkube_metal_agent_model_store_used_bytes` | Gauge | Bytes of regular files under the model store, refreshed every minute |
 | `llmkube_metal_agent_model_store_free_bytes` | Gauge | Free bytes on the model store's filesystem, refreshed every minute |
 | `llmkube_metal_agent_evictions_skipped_total` | Counter | Times the watchdog was at Critical but did not evict. Labels: `reason` (`disabled`, `below_guard`, `empty`, `floor`, `all_protected`, `runtime_ineligible`) |
+| `llmkube_metal_agent_power_assertion_held` | Gauge | 1 while the agent holds the power assertion that keeps the Mac out of system sleep (`--keep-awake`), 0 otherwise |
 | `llmkube_metal_agent_watch_consecutive_failures` | Gauge | Consecutive failed Kubernetes lists by the InferenceService watcher; resets to 0 on success. At `--max-watch-failures` the API counts as unreachable |
 | `llmkube_metal_agent_api_unreachable` | Gauge | 1 while the agent counts the Kubernetes API as unreachable (`--max-watch-failures` or more consecutive failed lists), 0 otherwise. The agent keeps running and its engines keep serving; see [API server outages](#api-server-outages) |
 | `llmkube_metal_agent_local_network_blocked` | Gauge | macOS only: 1 while the API counts as unreachable and the latest failed list failed with no route to host or network unreachable to a private or link-local address, the way macOS refuses an agent without Local Network access; 0 otherwise. See [LAN download fails with `no route to host` after an upgrade](#lan-download-fails-with-no-route-to-host-after-an-upgrade) |
