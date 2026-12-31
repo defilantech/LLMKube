@@ -301,6 +301,18 @@ spec:
                   requires the certificate the agent reports, which must name this
                   MetalNode's UID.
                 type: string
+              keepAwake:
+                description: |-
+                  KeepAwake is the agent's --keep-awake mode: serving holds a power
+                  assertion that keeps the Mac out of system sleep while an engine runs,
+                  starts or is owed a restart; always holds it while the agent runs;
+                  never does not hold it. Empty when the agent's host has no power
+                  assertions (Linux) or the agent does not report it.
+                enum:
+                - serving
+                - always
+                - never
+                type: string
               lastHeartbeatTime:
                 description: |-
                   LastHeartbeatTime is the Lease's renewTime, accurate to about a
@@ -313,6 +325,10 @@ spec:
                   reflects.
                 format: int64
                 type: integer
+              sleepPrevented:
+                description: SleepPrevented is true while the agent holds that power
+                  assertion.
+                type: boolean
               verification:
                 description: Verification is the dial-back bookkeeping.
                 properties:

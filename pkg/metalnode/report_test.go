@@ -37,6 +37,8 @@ func sampleReport() Report {
 			{Address: "100.64.0.2", Source: SourceTailnet},
 			{Address: "192.168.1.47", Source: SourceLAN},
 		},
+		KeepAwake:      KeepAwakeServing,
+		SleepPrevented: true,
 	}
 }
 
@@ -62,7 +64,8 @@ func TestDecodeWireFormat(t *testing.T) {
 	raw := `{"version":"0.11.0","chip":"Apple M5 Max","memoryBytes":137438953472,` +
 		`"gpuCores":40,"metalVersion":"Metal 4","ingressPort":9443,` +
 		`"ingressSPKI":"q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=","ingressCert":"MIIBY2VydA==",` +
-		`"candidates":[{"address":"100.64.0.2","source":"tailnet"},{"address":"192.168.1.47","source":"lan"}]}`
+		`"candidates":[{"address":"100.64.0.2","source":"tailnet"},{"address":"192.168.1.47","source":"lan"}],` +
+		`"keepAwake":"serving","sleepPrevented":true}`
 	got, err := Decode(raw)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
@@ -116,6 +119,7 @@ func TestDecodeRejectsInvalidReports(t *testing.T) {
 		{"certificate not base64", `{"ingressCert":"-----BEGIN CERTIFICATE-----"}`, "ingressCert"},
 		{"certificate URL-safe base64", `{"ingressCert":"MIIB_2Vy-A=="}`, "ingressCert"},
 		{"oversized certificate", `{"ingressCert":"` + strings.Repeat("A", MaxIngressCertLength+4) + `"}`, "ingressCert"},
+		{"an unknown keep-awake mode", `{"keepAwake":"sometimes"}`, "keepAwake"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,6 +154,7 @@ func TestDecodeErrorsDoNotQuoteValues(t *testing.T) {
 	for _, raw := range []string{
 		`{"candidates":[{"address":"evil-marker.example","source":"lan"}]}`,
 		`{"candidates":[{"address":"10.0.0.1","source":"evil-marker!"}]}`,
+		`{"keepAwake":"evil-marker"}`,
 	} {
 		_, err := Decode(raw)
 		if err == nil {
