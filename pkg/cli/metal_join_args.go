@@ -56,6 +56,7 @@ var metalAgentFlags = map[string]agentFlagKind{
 	"apple-power-enabled":                agentFlagBool,
 	"apple-power-interval":               agentFlagDuration,
 	"client-port":                        agentFlagInt,
+	"config":                             agentFlagString,
 	"download-free-space-headroom":       agentFlagString,
 	"engine-env-passthrough":             agentFlagString,
 	"eviction-enabled":                   agentFlagBool,
@@ -109,6 +110,7 @@ var metalAgentFlags = map[string]agentFlagKind{
 // undo what it sets up, and why. --agent-arg refuses them, and a re-join does
 // not carry them over from the previous LaunchAgent.
 var metalJoinManagedFlags = map[string]string{
+	"config":                      "join writes the agent's flags itself",
 	"kubeconfig":                  "join writes the agent's kubeconfig",
 	"kube-context":                "join's kubeconfig has one context, the host's own",
 	"namespace":                   "the join string sets it",

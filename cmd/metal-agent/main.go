@@ -733,6 +733,24 @@ func resolveOptionalRuntimeBins(cfg *AgentConfig, logger *zap.SugaredLogger) {
 	}
 }
 
+// exitForVersionOrConfig prints the version and exits for --version, and
+// applies the --config file, exiting when it cannot.
+func exitForVersionOrConfig(showVersion bool, configFile string) {
+	if showVersion {
+		fmt.Printf("llmkube-metal-agent version %s\n", Version)
+		fmt.Printf("  git commit: %s\n", GitCommit)
+		fmt.Printf("  build date: %s\n", BuildDate)
+		os.Exit(0)
+	}
+	if configFile == "" {
+		return
+	}
+	if err := applyConfigFile(flag.CommandLine, configFile); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "llmkube-metal-agent: --config: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == metaljoin.StopEnginesCommand {
 		os.Exit(runStopEnginesCommand(os.Args[2:]))
@@ -896,14 +914,11 @@ func main() {
 			"starts, in addition to PATH, HOME, USER, LOGNAME, TMPDIR, LANG, TZ, HF_HOME, HF_HUB_CACHE and LC_*. "+
 			"Every other variable in the agent's environment stays with the agent. Default: none.")
 	showVersion := flag.Bool("version", false, "Show version information")
+	configFile := flag.String("config", "",
+		"YAML file of agent flags, each a flag name without dashes and its value, such as namespace: metal. "+
+			"A flag given on the command line overrides the file; a flag in neither keeps its default.")
 	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("llmkube-metal-agent version %s\n", Version)
-		fmt.Printf("  git commit: %s\n", GitCommit)
-		fmt.Printf("  build date: %s\n", BuildDate)
-		os.Exit(0)
-	}
+	exitForVersionOrConfig(*showVersion, *configFile)
 
 	baseLogger, err := newLogger(cfg.LogLevel)
 	if err != nil {
