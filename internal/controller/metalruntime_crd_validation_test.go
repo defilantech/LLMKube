@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
@@ -44,13 +46,20 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 			Memory: inferencev1alpha1.MetalRuntimeMemory{ResidentBytes: &resident},
 		}
 	}
-	execHandler := func(command ...string) *inferencev1alpha1.MetalRuntimeLifecycleHandler {
-		return &inferencev1alpha1.MetalRuntimeLifecycleHandler{Exec: &corev1.ExecAction{Command: command}}
+	enginePort := intstr.FromString(inferencev1alpha1.MetalRuntimeEnginePortName)
+	httpGetOnEnginePort := func(path string) *corev1.HTTPGetAction {
+		return &corev1.HTTPGetAction{Path: path, Port: enginePort}
+	}
+	tcpSocketOnEnginePort := func() *corev1.TCPSocketAction {
+		return &corev1.TCPSocketAction{Port: enginePort}
+	}
+	execHandler := func(command ...string) *corev1.LifecycleHandler {
+		return &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: command}}
 	}
 	daemonSpec := func() inferencev1alpha1.MetalRuntimeSpec {
 		return inferencev1alpha1.MetalRuntimeSpec{
 			Daemon: &inferencev1alpha1.MetalRuntimeDaemon{Port: 10100, APIPrefix: "/inference/v1"},
-			Lifecycle: &inferencev1alpha1.MetalRuntimeLifecycle{
+			Lifecycle: &corev1.Lifecycle{
 				PostStart: execHandler("magnitude", "models", "load", "{servedModel}"),
 				PreStop:   execHandler("magnitude", "models", "stop", "{servedModel}"),
 			},
@@ -92,26 +101,46 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
 	})
 
-	// The examples of #2759 leave probe and handler ports unset: the engine's.
-	It("admits probes and handlers with no port", func() {
+	It("admits probes and handlers on the engine port", func() {
 		spec := binarySpec()
-		spec.StartupProbe = &inferencev1alpha1.MetalRuntimeProbe{TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{},
+		spec.StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocketOnEnginePort()},
 			PeriodSeconds: 2, FailureThreshold: 450}
-		spec.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
-			HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/health"}}
-		spec.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-			HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/warm"}}}
-		mr := newMetalRuntime("no-ports", spec)
+		spec.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+			Path: "/health", Port: enginePort, HTTPHeaders: []corev1.HTTPHeader{{Name: "Accept", Value: "application/json"}}}}}
+		spec.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{HTTPGet: httpGetOnEnginePort("/warm")}}
+		mr := newMetalRuntime("engine-ports", spec)
 		Expect(k8sClient.Create(ctx, mr)).To(Succeed())
-		Expect(mr.Spec.StartupProbe.TCPSocket.Port).To(BeNil())
+		Expect(mr.Spec.StartupProbe.TCPSocket.Port).To(Equal(enginePort))
+		Expect(mr.Spec.ReadinessProbe.HTTPGet.HTTPHeaders).To(HaveLen(1))
+		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
+	})
+
+	It("admits a daemon's httpGet hooks and probe on the engine port", func() {
+		spec := daemonSpec()
+		spec.Lifecycle = &corev1.Lifecycle{
+			PostStart: &corev1.LifecycleHandler{HTTPGet: httpGetOnEnginePort("/load")},
+			PreStop:   &corev1.LifecycleHandler{HTTPGet: httpGetOnEnginePort("/unload")},
+		}
+		spec.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: httpGetOnEnginePort("/health")}}
+		mr := newMetalRuntime("daemon-http-hooks", spec)
+		Expect(k8sClient.Create(ctx, mr)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
+	})
+
+	It("admits env names with literal values and keeps their order", func() {
+		spec := binarySpec()
+		spec.Env = []corev1.EnvVar{{Name: "STRATA_HOME", Value: "/opt/strata"}, {Name: "STRATA_LOG", Value: "$(STRATA_HOME)/log"}}
+		mr := newMetalRuntime("env-literal", spec)
+		Expect(k8sClient.Create(ctx, mr)).To(Succeed())
+		Expect(mr.Spec.Env).To(Equal(spec.Env))
 		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
 	})
 
 	It("admits an exec probe and a sleep hook", func() {
 		spec := binarySpec()
-		spec.LivenessProbe = &inferencev1alpha1.MetalRuntimeProbe{
-			Exec: &corev1.ExecAction{Command: []string{"strata", "ping", "{port}"}}}
-		spec.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
+		spec.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{Command: []string{"strata", "ping", "{port}"}}}}
+		spec.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
 			Sleep: &corev1.SleepAction{Seconds: 2}}}
 		mr := newMetalRuntime("exec-probe-sleep-hook", spec)
 		Expect(k8sClient.Create(ctx, mr)).To(Succeed())
@@ -132,11 +161,12 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		})
 	}
 
-	It("admits an httpGet with scheme HTTP and an explicitly empty host", func() {
+	It("admits an httpGet with scheme HTTP, protocol HTTP1 and an explicitly empty host", func() {
 		spec := unstructuredBinarySpec()
-		spec["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/health", "host": "", "scheme": "HTTP"}}
+		spec["readinessProbe"] = map[string]any{"httpGet": map[string]any{
+			"path": "/health", "port": "engine", "host": "", "scheme": "HTTP", "protocol": "HTTP1"}}
 		spec["lifecycle"] = map[string]any{"postStart": map[string]any{
-			"httpGet": map[string]any{"path": "/warm", "host": "", "scheme": "HTTP"}}}
+			"httpGet": map[string]any{"path": "/warm", "port": "engine", "host": "", "scheme": "HTTP"}}}
 		Expect(createUnstructuredMetalRuntime("http-scheme-host", spec)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, newMetalRuntime("http-scheme-host", binarySpec()))).To(Succeed())
 	})
@@ -232,81 +262,140 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ModelFileFraction: "0.0"}
 		}, "modelFileFraction must be greater than 0"},
 		{"a grpc probe", "mr-grpc", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{GRPC: &corev1.GRPCAction{Port: 50051}}
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 50051}}}
 		}, "grpc probes are not supported for a MetalRuntime"},
 		{"a grpc startup probe", "mr-grpc-startup", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.StartupProbe = &inferencev1alpha1.MetalRuntimeProbe{GRPC: &corev1.GRPCAction{Port: 50051}}
+			s.StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 50051}}}
 		}, "grpc probes are not supported for a MetalRuntime"},
 		{"a grpc liveness probe", "mr-grpc-liveness", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.LivenessProbe = &inferencev1alpha1.MetalRuntimeProbe{GRPC: &corev1.GRPCAction{Port: 50051}}
+			s.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 50051}}}
 		}, "grpc probes are not supported for a MetalRuntime"},
 		{"a tcpSocket postStart", "mr-tcp-poststart", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{}}}
-		}, "tcpSocket lifecycle handlers are deprecated"},
+			s.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{TCPSocket: tcpSocketOnEnginePort()}}
+		}, "spec.lifecycle.postStart: Invalid value: tcpSocket lifecycle handlers are deprecated"},
 		{"a tcpSocket preStop", "mr-tcp-prestop", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{}}}
-		}, "tcpSocket lifecycle handlers are deprecated"},
+			s.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{TCPSocket: tcpSocketOnEnginePort()}}
+		}, "spec.lifecycle.preStop: Invalid value: tcpSocket lifecycle handlers are deprecated"},
 		{"a probe with no handler", "mr-probe-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{PeriodSeconds: 5}
+			s.ReadinessProbe = &corev1.Probe{PeriodSeconds: 5}
 		}, "a probe needs exactly one of exec, httpGet and tcpSocket"},
 		{"a probe with two handlers", "mr-probe-two", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.StartupProbe = &inferencev1alpha1.MetalRuntimeProbe{
+			s.StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 				Exec:      &corev1.ExecAction{Command: []string{"true"}},
-				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{}}
+				TCPSocket: tcpSocketOnEnginePort()}}
 		}, "a probe needs exactly one of exec, httpGet and tcpSocket"},
 		{"a grpc probe with another handler", "mr-grpc-and-exec", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 				GRPC: &corev1.GRPCAction{Port: 50051},
-				Exec: &corev1.ExecAction{Command: []string{"true"}}}
+				Exec: &corev1.ExecAction{Command: []string{"true"}}}}
 		}, "grpc probes are not supported for a MetalRuntime"},
 		{"an exec probe with no command", "mr-probe-exec-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.LivenessProbe = &inferencev1alpha1.MetalRuntimeProbe{Exec: &corev1.ExecAction{}}
+			s.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{}}}
 		}, "exec needs a command whose first element, the program, is not empty"},
 		{"an exec probe with an empty program", "mr-probe-exec-blank", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.LivenessProbe = &inferencev1alpha1.MetalRuntimeProbe{Exec: &corev1.ExecAction{Command: []string{""}}}
+			s.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{""}}}}
 		}, "exec needs a command whose first element, the program, is not empty"},
+		{"a probe with its own grace period", "mr-probe-grace", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			grace := int64(30)
+			s.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocketOnEnginePort()},
+				TerminationGracePeriodSeconds: &grace}
+		}, "a MetalRuntime probe cannot set terminationGracePeriodSeconds"},
+		{"a probe with a negative period", "mr-probe-negative-period", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocketOnEnginePort()},
+				PeriodSeconds: -1}
+		}, "cannot be negative"},
+		{"a probe with a negative failure threshold", "mr-probe-negative-failures", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocketOnEnginePort()},
+				FailureThreshold: -3}
+		}, "cannot be negative"},
 		{"a postStart with no handler", "mr-poststart-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{}}
+			s.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{}}
 		}, "a lifecycle handler needs exactly one of exec, httpGet and sleep"},
 		{"a preStop with two handlers", "mr-prestop-two", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
+			s.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
 				Exec:  &corev1.ExecAction{Command: []string{"true"}},
 				Sleep: &corev1.SleepAction{Seconds: 1}}}
 		}, "a lifecycle handler needs exactly one of exec, httpGet and sleep"},
 		{"a tcpSocket hook with another handler", "mr-tcp-and-sleep", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{},
+			s.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
+				TCPSocket: tcpSocketOnEnginePort(),
 				Sleep:     &corev1.SleepAction{Seconds: 1}}}
 		}, "tcpSocket lifecycle handlers are deprecated"},
 		{"an exec hook with no command", "mr-hook-exec-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				Exec: &corev1.ExecAction{}}}
+			s.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{}}}
 		}, "exec needs a command whose first element, the program, is not empty"},
 		{"an exec hook with an empty program", "mr-hook-exec-blank", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: execHandler("", "load")}
+			s.Lifecycle = &corev1.Lifecycle{PostStart: execHandler("", "load")}
 		}, "exec needs a command whose first element, the program, is not empty"},
+		{"an exec preStop with an empty program", "mr-prestop-exec-blank", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Lifecycle = &corev1.Lifecycle{PreStop: execHandler("", "unload")}
+		}, "exec needs a command whose first element, the program, is not empty"},
+		{"a stop signal", "mr-stop-signal", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			signal := corev1.SIGINT
+			s.Lifecycle = &corev1.Lifecycle{StopSignal: &signal}
+		}, "lifecycle.stopSignal is not supported for a MetalRuntime"},
 		{"an httpGet probe with a host", "mr-probe-http-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
-				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/health", Host: "169.254.169.254"}}
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health", Port: enginePort, Host: "169.254.169.254"}}}
 		}, "httpGet.host must be empty"},
 		{"an httpGet probe over HTTPS", "mr-probe-http-https", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
-				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/health", Scheme: corev1.URISchemeHTTPS}}
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health", Port: enginePort, Scheme: corev1.URISchemeHTTPS}}}
 		}, "httpGet.scheme must be HTTP or empty"},
 		{"an httpGet hook with a host", "mr-hook-http-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/warm", Host: "example.com"}}}
+			s.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/warm", Port: enginePort, Host: "example.com"}}}
 		}, "httpGet.host must be empty"},
 		{"an httpGet hook over HTTPS", "mr-hook-http-https", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
-				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/unload", Scheme: corev1.URISchemeHTTPS}}}
+			s.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/unload", Port: enginePort, Scheme: corev1.URISchemeHTTPS}}}
 		}, "httpGet.scheme must be HTTP or empty"},
+		{"an httpGet probe over HTTP/2", "mr-probe-http2", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			http2 := corev1.HTTPProtocolHTTP2
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health", Port: enginePort, Protocol: &http2}}}
+		}, "httpGet.protocol must be HTTP1 or unset"},
+		{"an httpGet hook over HTTP/2", "mr-hook-http2", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			http2 := corev1.HTTPProtocolHTTP2
+			s.Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/warm", Port: enginePort, Protocol: &http2}}}
+		}, "httpGet.protocol must be HTTP1 or unset"},
 		{"a tcpSocket probe with a host", "mr-probe-tcp-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.StartupProbe = &inferencev1alpha1.MetalRuntimeProbe{
-				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{Host: "10.0.0.1"}}
+			s.StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{
+				Port: enginePort, Host: "10.0.0.1"}}}
 		}, "tcpSocket.host must be empty"},
+		{"an httpGet probe on a numbered port", "mr-probe-http-port-number", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health", Port: intstr.FromInt32(8080)}}}
+		}, "httpGet.port must be engine"},
+		{"an httpGet probe on another port name", "mr-probe-http-port-name", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health", Port: intstr.FromString("http")}}}
+		}, "httpGet.port must be engine"},
+		{"a tcpSocket probe on a numbered port", "mr-probe-tcp-port-number", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{
+				Port: intstr.FromInt32(8080)}}}
+		}, "tcpSocket.port must be engine"},
+		{"an httpGet hook on a numbered port", "mr-hook-http-port-number", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{
+				Path: "/drain", Port: intstr.FromInt32(8080)}}}
+		}, "httpGet.port must be engine"},
+		{"an env variable from a Secret", "mr-env-secret", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Env = []corev1.EnvVar{{Name: "HF_TOKEN", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}, Key: "token"}}}}
+		}, "env valueFrom is not supported for a MetalRuntime"},
+		{"an env variable from a field", "mr-env-field", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Env = []corev1.EnvVar{{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}
+		}, "env valueFrom is not supported for a MetalRuntime"},
+		{"two env variables with one name", "mr-env-duplicate", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Env = []corev1.EnvVar{{Name: "STRATA_LOG", Value: "info"}, {Name: "STRATA_LOG", Value: "debug"}}
+		}, "spec.env[1]: Duplicate value"},
+		{"more than 64 env variables", "mr-env-too-many", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			for i := range 65 {
+				s.Env = append(s.Env, corev1.EnvVar{Name: "VAR_" + strconv.Itoa(i), Value: "x"})
+			}
+		}, "spec.env: Too many"},
 		{"a zero grace period", "mr-grace-zero", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			zero := int64(0)
 			s.TerminationGracePeriodSeconds = &zero
@@ -337,10 +426,10 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 			s.Lifecycle = nil
 		}, "a daemon needs lifecycle.postStart"},
 		{"a daemon with an empty postStart", "daemon-poststart-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle.PostStart = &inferencev1alpha1.MetalRuntimeLifecycleHandler{}
+			s.Lifecycle.PostStart = &corev1.LifecycleHandler{}
 		}, "a lifecycle handler needs exactly one of exec, httpGet and sleep"},
 		{"a daemon with an empty preStop", "daemon-prestop-empty", func(s *inferencev1alpha1.MetalRuntimeSpec) {
-			s.Lifecycle.PreStop = &inferencev1alpha1.MetalRuntimeLifecycleHandler{}
+			s.Lifecycle.PreStop = &corev1.LifecycleHandler{}
 		}, "a lifecycle handler needs exactly one of exec, httpGet and sleep"},
 		{"a daemon with args", "daemon-args", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			s.Args = []string{"serve"}
@@ -385,6 +474,12 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		{"an exec hook with an empty command list", "raw-hook-exec-none", func(s map[string]any) {
 			s["lifecycle"] = map[string]any{"postStart": map[string]any{"exec": map[string]any{"command": []any{}}}}
 		}, "exec needs a command whose first element, the program, is not empty"},
+		{"an httpGet probe with no port", "raw-probe-http-no-port", func(s map[string]any) {
+			s["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/health"}}
+		}, "spec.readinessProbe.httpGet.port: Required value"},
+		{"a tcpSocket probe with no port", "raw-probe-tcp-no-port", func(s map[string]any) {
+			s["startupProbe"] = map[string]any{"tcpSocket": map[string]any{}}
+		}, "spec.startupProbe.tcpSocket.port: Required value"},
 	} {
 		It("rejects "+tc.desc, func() {
 			spec := unstructuredBinarySpec()
