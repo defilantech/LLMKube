@@ -366,7 +366,9 @@ release:
 # The metal-agent is macOS-only, so a cask fits it (#822). `llmkube metal
 # join` (CLI) joins the Mac to a cluster and writes the LaunchAgent; the cask
 # cannot, since it does not know the cluster and Homebrew's install steps
-# cannot render the launchd plist's paths.
+# cannot render the launchd plist's paths. The same script publishes a
+# llmkube-metal-agent formula from the same archive, for `brew services`
+# (#2753); the cask stays for the Macs that installed it.
 #
 # The LaunchAgent is removed by `zap`, not `uninstall`: Homebrew runs the old
 # version's `uninstall` directives on every `brew upgrade` too (only `signal`
@@ -392,6 +394,20 @@ homebrew_casks:
       template: "https://github.com/defilantech/LLMKube/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
     dependencies:
       - formula: llama.cpp
+    # Homebrew quarantines a cask's files, and a quarantined agent that launchd
+    # starts with nobody at the screen waits before main for a Gatekeeper
+    # prompt no one can answer; clearing the flag after that does not release
+    # the file (#2755). The postflight clears it before anything can start the
+    # binary, on install and on every upgrade. The binary is notarized and
+    # Homebrew checked its sha256. must_succeed: false because xattr exits 1
+    # when the flag is not there.
+    hooks:
+      post:
+        install_steps: |
+          run "/usr/bin/xattr",
+              args:         ["-d", "com.apple.quarantine", "{{ .StagedPath }}/llmkube-metal-agent"],
+              must_succeed: false,
+              print_stderr: false
     # Zap stops the engines before it trashes their records (#2401): since
     # #2116 they outlive the agent, and the state directory zap trashes holds
     # the records stop-engines finds them by. Homebrew runs a stanza's
