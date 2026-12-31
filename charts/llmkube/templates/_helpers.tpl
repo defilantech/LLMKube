@@ -288,6 +288,10 @@ cmd/check-metal-agent-rbac, which fails CI when the two drift.
 - apiGroups: ["inference.llmkube.dev"]
   resources: ["models"]
   verbs: ["get"]
+# Read the MetalRuntimes InferenceServices name; never write them.
+- apiGroups: ["inference.llmkube.dev"]
+  resources: ["metalruntimes"]
+  verbs: ["list"]
 # Publish each native server to the cluster as a selector-less Service plus
 # an EndpointSlice pointing at this Mac, and clean them up afterwards.
 - apiGroups: [""]
