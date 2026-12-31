@@ -229,6 +229,14 @@ spec:
                         and not supported for a MetalRuntime; use exec, httpGet or
                         sleep
                       rule: '!has(self.tcpSocket)'
+                    - message: a lifecycle handler needs exactly one of exec, httpGet
+                        and sleep
+                      rule: 'has(self.tcpSocket) || (has(self.exec) ? 1 : 0) + (has(self.httpGet)
+                        ? 1 : 0) + (has(self.sleep) ? 1 : 0) == 1'
+                    - message: exec needs a command whose first element, the program,
+                        is not empty
+                      rule: '!has(self.exec) || (has(self.exec.command) && size(self.exec.command)
+                        > 0 && size(self.exec.command[0]) > 0)'
                   preStop:
                     description: |-
                       PreStop runs before a binary is stopped, or unloads a model from a
@@ -327,6 +335,14 @@ spec:
                         and not supported for a MetalRuntime; use exec, httpGet or
                         sleep
                       rule: '!has(self.tcpSocket)'
+                    - message: a lifecycle handler needs exactly one of exec, httpGet
+                        and sleep
+                      rule: 'has(self.tcpSocket) || (has(self.exec) ? 1 : 0) + (has(self.httpGet)
+                        ? 1 : 0) + (has(self.sleep) ? 1 : 0) == 1'
+                    - message: exec needs a command whose first element, the program,
+                        is not empty
+                      rule: '!has(self.exec) || (has(self.exec.command) && size(self.exec.command)
+                        > 0 && size(self.exec.command[0]) > 0)'
                 type: object
               livenessProbe:
                 description: |-
@@ -470,6 +486,13 @@ spec:
                 - message: grpc probes are not supported for a MetalRuntime; use httpGet,
                     tcpSocket or exec
                   rule: '!has(self.grpc)'
+                - message: a probe needs exactly one of exec, httpGet and tcpSocket
+                  rule: 'has(self.grpc) || (has(self.exec) ? 1 : 0) + (has(self.httpGet)
+                    ? 1 : 0) + (has(self.tcpSocket) ? 1 : 0) == 1'
+                - message: exec needs a command whose first element, the program,
+                    is not empty
+                  rule: '!has(self.exec) || (has(self.exec.command) && size(self.exec.command)
+                    > 0 && size(self.exec.command[0]) > 0)'
               memory:
                 description: Memory is what memory admission charges each InferenceService.
                 properties:
@@ -632,6 +655,13 @@ spec:
                 - message: grpc probes are not supported for a MetalRuntime; use httpGet,
                     tcpSocket or exec
                   rule: '!has(self.grpc)'
+                - message: a probe needs exactly one of exec, httpGet and tcpSocket
+                  rule: 'has(self.grpc) || (has(self.exec) ? 1 : 0) + (has(self.httpGet)
+                    ? 1 : 0) + (has(self.tcpSocket) ? 1 : 0) == 1'
+                - message: exec needs a command whose first element, the program,
+                    is not empty
+                  rule: '!has(self.exec) || (has(self.exec.command) && size(self.exec.command)
+                    > 0 && size(self.exec.command[0]) > 0)'
               startupProbe:
                 description: |-
                   StartupProbe holds back the other probes until it passes, as the
@@ -777,6 +807,13 @@ spec:
                 - message: grpc probes are not supported for a MetalRuntime; use httpGet,
                     tcpSocket or exec
                   rule: '!has(self.grpc)'
+                - message: a probe needs exactly one of exec, httpGet and tcpSocket
+                  rule: 'has(self.grpc) || (has(self.exec) ? 1 : 0) + (has(self.httpGet)
+                    ? 1 : 0) + (has(self.tcpSocket) ? 1 : 0) == 1'
+                - message: exec needs a command whose first element, the program,
+                    is not empty
+                  rule: '!has(self.exec) || (has(self.exec.command) && size(self.exec.command)
+                    > 0 && size(self.exec.command[0]) > 0)'
               terminationGracePeriodSeconds:
                 default: 10
                 description: |-

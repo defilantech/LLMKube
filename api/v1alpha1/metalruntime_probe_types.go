@@ -24,8 +24,11 @@ import (
 // MetalRuntimeProbe mirrors a Kubernetes probe (corev1.Probe) field for field,
 // except that a port may be left unset (unset, 0 or a name is the engine's
 // port, or the daemon's) and that it has no terminationGracePeriodSeconds:
-// spec.terminationGracePeriodSeconds bounds a stop.
+// spec.terminationGracePeriodSeconds bounds a stop. Exactly one of exec,
+// httpGet and tcpSocket is set, and an exec command names a program.
 // +kubebuilder:validation:XValidation:rule="!has(self.grpc)",message="grpc probes are not supported for a MetalRuntime; use httpGet, tcpSocket or exec"
+// +kubebuilder:validation:XValidation:rule="has(self.grpc) || (has(self.exec) ? 1 : 0) + (has(self.httpGet) ? 1 : 0) + (has(self.tcpSocket) ? 1 : 0) == 1",message="a probe needs exactly one of exec, httpGet and tcpSocket"
+// +kubebuilder:validation:XValidation:rule="!has(self.exec) || (has(self.exec.command) && size(self.exec.command) > 0 && size(self.exec.command[0]) > 0)",message="exec needs a command whose first element, the program, is not empty"
 type MetalRuntimeProbe struct {
 	// Exec runs a command on the host; exit status 0 passes.
 	// +optional
@@ -124,7 +127,11 @@ type MetalRuntimeLifecycle struct {
 
 // MetalRuntimeLifecycleHandler is a Kubernetes lifecycle handler
 // (corev1.LifecycleHandler) with the handlers a MetalRuntime supports.
+// Exactly one of exec, httpGet and sleep is set, and an exec command names a
+// program.
 // +kubebuilder:validation:XValidation:rule="!has(self.tcpSocket)",message="tcpSocket lifecycle handlers are deprecated in Kubernetes and not supported for a MetalRuntime; use exec, httpGet or sleep"
+// +kubebuilder:validation:XValidation:rule="has(self.tcpSocket) || (has(self.exec) ? 1 : 0) + (has(self.httpGet) ? 1 : 0) + (has(self.sleep) ? 1 : 0) == 1",message="a lifecycle handler needs exactly one of exec, httpGet and sleep"
+// +kubebuilder:validation:XValidation:rule="!has(self.exec) || (has(self.exec.command) && size(self.exec.command) > 0 && size(self.exec.command[0]) > 0)",message="exec needs a command whose first element, the program, is not empty"
 type MetalRuntimeLifecycleHandler struct {
 	// Exec runs a command on the host, which must exit 0.
 	// +optional
