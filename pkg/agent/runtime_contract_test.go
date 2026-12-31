@@ -18,6 +18,9 @@ package agent
 
 import (
 	"os"
+	"regexp"
+	"slices"
+	"strings"
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -125,6 +128,52 @@ func TestCRDRuntimeContract(t *testing.T) {
 		if !enum[rt] {
 			t.Errorf("metal-agent runtime %q is not in the CRD spec.runtime enum %v; "+
 				"the API server rejects any CR that selects it", rt, enumNames)
+		}
+	}
+}
+
+const metalRuntimeCRDPath = "../../config/crd/bases/inference.llmkube.dev_metalruntimes.yaml"
+
+// reservedNameListRE matches the name list of the MetalRuntime CRD's
+// metadata.name rule.
+var reservedNameListRE = regexp.MustCompile(`^!\(self\.metadata\.name in \[(.*)\]\)$`)
+
+// TestMetalRuntimeCRDReservesTheBuiltInRuntimeNames keeps the generated
+// MetalRuntime CRD's metadata.name rule, which the API server enforces, equal
+// to inferencev1alpha1.ReservedRuntimeNames, and that list a superset of the
+// metal-agent's executor keys: a MetalRuntime taking a built-in name would be
+// shadowed by the built-in runtime.
+func TestMetalRuntimeCRDReservesTheBuiltInRuntimeNames(t *testing.T) {
+	raw, err := os.ReadFile(metalRuntimeCRDPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", metalRuntimeCRDPath, err)
+	}
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatalf("decode %s: %v", metalRuntimeCRDPath, err)
+	}
+	var reserved []string
+	for _, rule := range crd.Spec.Versions[0].Schema.OpenAPIV3Schema.XValidations {
+		m := reservedNameListRE.FindStringSubmatch(rule.Rule)
+		if m == nil {
+			continue
+		}
+		for _, quoted := range strings.Split(m[1], ",") {
+			reserved = append(reserved, strings.Trim(strings.TrimSpace(quoted), "'"))
+		}
+	}
+	if reserved == nil {
+		t.Fatalf("%s has no metadata.name rule listing the built-in runtime names", metalRuntimeCRDPath)
+	}
+	slices.Sort(reserved)
+	want := slices.Sorted(slices.Values(inferencev1alpha1.ReservedRuntimeNames))
+	if !slices.Equal(reserved, want) {
+		t.Errorf("the MetalRuntime CRD reserves %v, inferencev1alpha1.ReservedRuntimeNames is %v", reserved, want)
+	}
+	for _, key := range []string{runtimeLlamaServer, runtimeLlamaCPP, runtimeOMLX, runtimeOllama, runtimeVLLMSwift,
+		runtimeMLXServer, runtimeTensorFold} {
+		if !slices.Contains(reserved, key) {
+			t.Errorf("executor key %q is not a reserved runtime name", key)
 		}
 	}
 }

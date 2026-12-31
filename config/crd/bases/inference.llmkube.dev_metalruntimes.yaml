@@ -1,0 +1,816 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: metalruntimes.inference.llmkube.dev
+spec:
+  group: inference.llmkube.dev
+  names:
+    kind: MetalRuntime
+    listKind: MetalRuntimeList
+    plural: metalruntimes
+    shortNames:
+    - mrt
+    singular: metalruntime
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.binary
+      name: Binary
+      type: string
+    - jsonPath: .spec.daemon.port
+      name: Daemon Port
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          MetalRuntime is a host inference engine that metal-agent hosts run for the
+          InferenceServices in its namespace whose Model is a Metal Model and whose
+          spec.runtime names it. It picks programs and their arguments, so grant
+          create and update on metalruntimes as you would the right to create
+          privileged Pods.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines how hosts run the engine
+            properties:
+              args:
+                description: |-
+                  Args is the argument template binary is started with: each element is
+                  one argument, with these placeholders replaced by the value for the
+                  InferenceService:
+                    - {modelPath}: the path of the Model's file on the host;
+                    - {port}: the port the engine serves on, which the agent chooses for a
+                      binary and is daemon.port for a daemon;
+                    - {bindHost}: the address the agent binds engines to, 127.0.0.1 by
+                      default;
+                    - {contextSize}: the InferenceService's spec.contextSize;
+                    - {servedModel}: the model id clients request, the InferenceService's
+                      spec.modelRef; for a daemon, the daemon's own id for the Model;
+                    - {memoryMiB}: the charge memory admission took, in MiB;
+                    - {name} and {namespace}: the InferenceService's name and namespace.
+
+                  An exec lifecycle handler takes the same placeholders but {bindHost};
+                  an exec probe takes {port}, {servedModel}, {modelPath}, {name} and
+                  {namespace}.
+                items:
+                  type: string
+                maxItems: 256
+                type: array
+                x-kubernetes-list-type: atomic
+              binary:
+                description: |-
+                  Binary is the engine's program: a bare name, with no directory, that
+                  each host looks up on its own $PATH.
+                maxLength: 255
+                minLength: 1
+                pattern: ^[A-Za-z0-9_][A-Za-z0-9._+-]*$
+                type: string
+              daemon:
+                description: |-
+                  Daemon is a server the operator runs, which serves every model loaded
+                  into it. The agent starts no process for it: lifecycle.postStart loads
+                  each InferenceService's model and lifecycle.preStop unloads it.
+                properties:
+                  apiPrefix:
+                    default: /v1
+                    description: |-
+                      APIPrefix is the path the daemon serves its OpenAI-compatible routes
+                      under. The agent's ingress forwards each allowed /v1/<route> to
+                      <apiPrefix>/<route>, so clients and the router keep using /v1.
+                    maxLength: 128
+                    minLength: 2
+                    pattern: ^(/[A-Za-z0-9._~-]+)+$
+                    type: string
+                  port:
+                    description: Port is the daemon's port on 127.0.0.1.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                required:
+                - port
+                type: object
+              env:
+                additionalProperties:
+                  type: string
+                description: |-
+                  Env is added to the environment the engine, exec lifecycle handlers and
+                  exec probes run with. Values are literal.
+                maxProperties: 64
+                type: object
+              lifecycle:
+                description: |-
+                  Lifecycle holds the hooks the agent runs, as the kubelet runs a
+                  container's. With binary, postStart runs once the engine process has
+                  started, alongside the startup probe, and a failure stops the engine
+                  and fails the start; preStop runs before SIGTERM. With daemon, both are
+                  required: postStart loads the InferenceService's model into the daemon
+                  and preStop unloads it. Handlers are exec, httpGet (GET on 127.0.0.1;
+                  no port means the engine's or the daemon's) and sleep.
+                properties:
+                  postStart:
+                    description: |-
+                      PostStart runs once a binary has started, or loads a model into a
+                      daemon.
+                    properties:
+                      exec:
+                        description: Exec runs a command on the host, which must exit
+                          0.
+                        properties:
+                          command:
+                            description: |-
+                              Command is the command line to execute inside the container, the working directory for the
+                              command  is root ('/') in the container's filesystem. The command is simply exec'd, it is
+                              not run inside a shell, so traditional shell instructions ('|', etc) won't work. To use
+                              a shell, you need to explicitly call out to that shell.
+                              Exit status of 0 is treated as live/healthy and non-zero is unhealthy.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        type: object
+                      httpGet:
+                        description: HTTPGet sends a GET to 127.0.0.1, which must
+                          answer 200-399.
+                        properties:
+                          host:
+                            description: 'Host must be empty: the agent reaches engines
+                              on 127.0.0.1.'
+                            type: string
+                          httpHeaders:
+                            description: HTTPHeaders are sent with the request.
+                            items:
+                              description: HTTPHeader describes a custom header to
+                                be used in HTTP probes
+                              properties:
+                                name:
+                                  description: |-
+                                    The header field name.
+                                    This will be canonicalized upon output, so case-variant names will be understood as the same header.
+                                  type: string
+                                value:
+                                  description: The header field value
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          path:
+                            description: Path is the request path.
+                            type: string
+                          port:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                              port, or the daemon's.
+                            x-kubernetes-int-or-string: true
+                          scheme:
+                            description: Scheme must be HTTP or empty.
+                            type: string
+                        type: object
+                      sleep:
+                        description: Sleep waits.
+                        properties:
+                          seconds:
+                            description: Seconds is the number of seconds to sleep.
+                            format: int64
+                            type: integer
+                        required:
+                        - seconds
+                        type: object
+                      tcpSocket:
+                        description: |-
+                          TCPSocket is not supported: Kubernetes deprecated it for lifecycle
+                          hooks.
+                        properties:
+                          host:
+                            description: 'Host must be empty: the agent reaches engines
+                              on 127.0.0.1.'
+                            type: string
+                          port:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                              port, or the daemon's.
+                            x-kubernetes-int-or-string: true
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: tcpSocket lifecycle handlers are deprecated in Kubernetes
+                        and not supported for a MetalRuntime; use exec, httpGet or
+                        sleep
+                      rule: '!has(self.tcpSocket)'
+                  preStop:
+                    description: |-
+                      PreStop runs before a binary is stopped, or unloads a model from a
+                      daemon.
+                    properties:
+                      exec:
+                        description: Exec runs a command on the host, which must exit
+                          0.
+                        properties:
+                          command:
+                            description: |-
+                              Command is the command line to execute inside the container, the working directory for the
+                              command  is root ('/') in the container's filesystem. The command is simply exec'd, it is
+                              not run inside a shell, so traditional shell instructions ('|', etc) won't work. To use
+                              a shell, you need to explicitly call out to that shell.
+                              Exit status of 0 is treated as live/healthy and non-zero is unhealthy.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        type: object
+                      httpGet:
+                        description: HTTPGet sends a GET to 127.0.0.1, which must
+                          answer 200-399.
+                        properties:
+                          host:
+                            description: 'Host must be empty: the agent reaches engines
+                              on 127.0.0.1.'
+                            type: string
+                          httpHeaders:
+                            description: HTTPHeaders are sent with the request.
+                            items:
+                              description: HTTPHeader describes a custom header to
+                                be used in HTTP probes
+                              properties:
+                                name:
+                                  description: |-
+                                    The header field name.
+                                    This will be canonicalized upon output, so case-variant names will be understood as the same header.
+                                  type: string
+                                value:
+                                  description: The header field value
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          path:
+                            description: Path is the request path.
+                            type: string
+                          port:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                              port, or the daemon's.
+                            x-kubernetes-int-or-string: true
+                          scheme:
+                            description: Scheme must be HTTP or empty.
+                            type: string
+                        type: object
+                      sleep:
+                        description: Sleep waits.
+                        properties:
+                          seconds:
+                            description: Seconds is the number of seconds to sleep.
+                            format: int64
+                            type: integer
+                        required:
+                        - seconds
+                        type: object
+                      tcpSocket:
+                        description: |-
+                          TCPSocket is not supported: Kubernetes deprecated it for lifecycle
+                          hooks.
+                        properties:
+                          host:
+                            description: 'Host must be empty: the agent reaches engines
+                              on 127.0.0.1.'
+                            type: string
+                          port:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                              port, or the daemon's.
+                            x-kubernetes-int-or-string: true
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: tcpSocket lifecycle handlers are deprecated in Kubernetes
+                        and not supported for a MetalRuntime; use exec, httpGet or
+                        sleep
+                      rule: '!has(self.tcpSocket)'
+                type: object
+              livenessProbe:
+                description: |-
+                  LivenessProbe restarts the engine, on the agent's restart backoff,
+                  when it fails failureThreshold times in a row; for a daemon, it runs
+                  preStop and then postStart.
+                properties:
+                  exec:
+                    description: Exec runs a command on the host; exit status 0 passes.
+                    properties:
+                      command:
+                        description: |-
+                          Command is the command line to execute inside the container, the working directory for the
+                          command  is root ('/') in the container's filesystem. The command is simply exec'd, it is
+                          not run inside a shell, so traditional shell instructions ('|', etc) won't work. To use
+                          a shell, you need to explicitly call out to that shell.
+                          Exit status of 0 is treated as live/healthy and non-zero is unhealthy.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                  failureThreshold:
+                    description: |-
+                      FailureThreshold is how many failures in a row count as failing.
+                      Default 3.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  grpc:
+                    description: GRPC is not supported for a MetalRuntime.
+                    properties:
+                      mode:
+                        description: |-
+                          mode specifies the connection mode for the gRPC health probe.
+                          Set to "TLS" to use TLS without certificate verification.
+                          Set to "Plaintext" to use a plaintext (insecure) connection explicitly.
+                          If not specified, the probe uses a plaintext (insecure) connection.
+                        type: string
+                      port:
+                        description: Port number of the gRPC service. Number must
+                          be in the range 1 to 65535.
+                        format: int32
+                        type: integer
+                      service:
+                        default: ""
+                        description: |-
+                          Service is the name of the service to place in the gRPC HealthCheckRequest
+                          (see https://github.com/grpc/grpc/blob/master/doc/health-checking.md).
+
+                          If this is not specified, the default behavior is defined by gRPC.
+                        type: string
+                    required:
+                    - port
+                    type: object
+                  httpGet:
+                    description: HTTPGet sends a GET to 127.0.0.1; a status of 200-399
+                      passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      httpHeaders:
+                        description: HTTPHeaders are sent with the request.
+                        items:
+                          description: HTTPHeader describes a custom header to be
+                            used in HTTP probes
+                          properties:
+                            name:
+                              description: |-
+                                The header field name.
+                                This will be canonicalized upon output, so case-variant names will be understood as the same header.
+                              type: string
+                            value:
+                              description: The header field value
+                              type: string
+                          required:
+                          - name
+                          - value
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      path:
+                        description: Path is the request path.
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                      scheme:
+                        description: Scheme must be HTTP or empty.
+                        type: string
+                    type: object
+                  initialDelaySeconds:
+                    description: InitialDelaySeconds is how long after the start the
+                      probe first runs.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  periodSeconds:
+                    description: PeriodSeconds is how often the probe runs. Default
+                      10.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  successThreshold:
+                    description: |-
+                      SuccessThreshold is how many passes in a row count as passing after a
+                      failure. Default 1; must be 1 for startup and liveness probes.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  tcpSocket:
+                    description: TCPSocket connects to 127.0.0.1; a connection passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  timeoutSeconds:
+                    description: TimeoutSeconds bounds one probe. Default 1.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: grpc probes are not supported for a MetalRuntime; use httpGet,
+                    tcpSocket or exec
+                  rule: '!has(self.grpc)'
+              memory:
+                description: Memory is what memory admission charges each InferenceService.
+                properties:
+                  modelFileFraction:
+                    description: |-
+                      ModelFileFraction charges this fraction of the model file's size, plus
+                      the agent's fixed 512 MiB engine overhead, for example "0.25".
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$
+                    type: string
+                  residentBytes:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: ResidentBytes is a fixed charge, for example 14Gi.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+                x-kubernetes-validations:
+                - message: set exactly one of residentBytes and modelFileFraction
+                  rule: has(self.residentBytes) != has(self.modelFileFraction)
+              readinessProbe:
+                description: |-
+                  ReadinessProbe withdraws the host's endpoint while it fails, without
+                  a restart or a load, and restores it when it passes again.
+                properties:
+                  exec:
+                    description: Exec runs a command on the host; exit status 0 passes.
+                    properties:
+                      command:
+                        description: |-
+                          Command is the command line to execute inside the container, the working directory for the
+                          command  is root ('/') in the container's filesystem. The command is simply exec'd, it is
+                          not run inside a shell, so traditional shell instructions ('|', etc) won't work. To use
+                          a shell, you need to explicitly call out to that shell.
+                          Exit status of 0 is treated as live/healthy and non-zero is unhealthy.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                  failureThreshold:
+                    description: |-
+                      FailureThreshold is how many failures in a row count as failing.
+                      Default 3.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  grpc:
+                    description: GRPC is not supported for a MetalRuntime.
+                    properties:
+                      mode:
+                        description: |-
+                          mode specifies the connection mode for the gRPC health probe.
+                          Set to "TLS" to use TLS without certificate verification.
+                          Set to "Plaintext" to use a plaintext (insecure) connection explicitly.
+                          If not specified, the probe uses a plaintext (insecure) connection.
+                        type: string
+                      port:
+                        description: Port number of the gRPC service. Number must
+                          be in the range 1 to 65535.
+                        format: int32
+                        type: integer
+                      service:
+                        default: ""
+                        description: |-
+                          Service is the name of the service to place in the gRPC HealthCheckRequest
+                          (see https://github.com/grpc/grpc/blob/master/doc/health-checking.md).
+
+                          If this is not specified, the default behavior is defined by gRPC.
+                        type: string
+                    required:
+                    - port
+                    type: object
+                  httpGet:
+                    description: HTTPGet sends a GET to 127.0.0.1; a status of 200-399
+                      passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      httpHeaders:
+                        description: HTTPHeaders are sent with the request.
+                        items:
+                          description: HTTPHeader describes a custom header to be
+                            used in HTTP probes
+                          properties:
+                            name:
+                              description: |-
+                                The header field name.
+                                This will be canonicalized upon output, so case-variant names will be understood as the same header.
+                              type: string
+                            value:
+                              description: The header field value
+                              type: string
+                          required:
+                          - name
+                          - value
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      path:
+                        description: Path is the request path.
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                      scheme:
+                        description: Scheme must be HTTP or empty.
+                        type: string
+                    type: object
+                  initialDelaySeconds:
+                    description: InitialDelaySeconds is how long after the start the
+                      probe first runs.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  periodSeconds:
+                    description: PeriodSeconds is how often the probe runs. Default
+                      10.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  successThreshold:
+                    description: |-
+                      SuccessThreshold is how many passes in a row count as passing after a
+                      failure. Default 1; must be 1 for startup and liveness probes.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  tcpSocket:
+                    description: TCPSocket connects to 127.0.0.1; a connection passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  timeoutSeconds:
+                    description: TimeoutSeconds bounds one probe. Default 1.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: grpc probes are not supported for a MetalRuntime; use httpGet,
+                    tcpSocket or exec
+                  rule: '!has(self.grpc)'
+              startupProbe:
+                description: |-
+                  StartupProbe holds back the other probes until it passes, as the
+                  kubelet does; failureThreshold x periodSeconds is the startup budget.
+                  With no probe set the agent probes GET /health: a startup probe every
+                  2s for up to 10 minutes, and a readiness probe with the kubelet's
+                  defaults. A probe with no port probes the engine's port, or the
+                  daemon's.
+                properties:
+                  exec:
+                    description: Exec runs a command on the host; exit status 0 passes.
+                    properties:
+                      command:
+                        description: |-
+                          Command is the command line to execute inside the container, the working directory for the
+                          command  is root ('/') in the container's filesystem. The command is simply exec'd, it is
+                          not run inside a shell, so traditional shell instructions ('|', etc) won't work. To use
+                          a shell, you need to explicitly call out to that shell.
+                          Exit status of 0 is treated as live/healthy and non-zero is unhealthy.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                  failureThreshold:
+                    description: |-
+                      FailureThreshold is how many failures in a row count as failing.
+                      Default 3.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  grpc:
+                    description: GRPC is not supported for a MetalRuntime.
+                    properties:
+                      mode:
+                        description: |-
+                          mode specifies the connection mode for the gRPC health probe.
+                          Set to "TLS" to use TLS without certificate verification.
+                          Set to "Plaintext" to use a plaintext (insecure) connection explicitly.
+                          If not specified, the probe uses a plaintext (insecure) connection.
+                        type: string
+                      port:
+                        description: Port number of the gRPC service. Number must
+                          be in the range 1 to 65535.
+                        format: int32
+                        type: integer
+                      service:
+                        default: ""
+                        description: |-
+                          Service is the name of the service to place in the gRPC HealthCheckRequest
+                          (see https://github.com/grpc/grpc/blob/master/doc/health-checking.md).
+
+                          If this is not specified, the default behavior is defined by gRPC.
+                        type: string
+                    required:
+                    - port
+                    type: object
+                  httpGet:
+                    description: HTTPGet sends a GET to 127.0.0.1; a status of 200-399
+                      passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      httpHeaders:
+                        description: HTTPHeaders are sent with the request.
+                        items:
+                          description: HTTPHeader describes a custom header to be
+                            used in HTTP probes
+                          properties:
+                            name:
+                              description: |-
+                                The header field name.
+                                This will be canonicalized upon output, so case-variant names will be understood as the same header.
+                              type: string
+                            value:
+                              description: The header field value
+                              type: string
+                          required:
+                          - name
+                          - value
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      path:
+                        description: Path is the request path.
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                      scheme:
+                        description: Scheme must be HTTP or empty.
+                        type: string
+                    type: object
+                  initialDelaySeconds:
+                    description: InitialDelaySeconds is how long after the start the
+                      probe first runs.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  periodSeconds:
+                    description: PeriodSeconds is how often the probe runs. Default
+                      10.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  successThreshold:
+                    description: |-
+                      SuccessThreshold is how many passes in a row count as passing after a
+                      failure. Default 1; must be 1 for startup and liveness probes.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  tcpSocket:
+                    description: TCPSocket connects to 127.0.0.1; a connection passes.
+                    properties:
+                      host:
+                        description: 'Host must be empty: the agent reaches engines
+                          on 127.0.0.1.'
+                        type: string
+                      port:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Port is the port on 127.0.0.1; unset, 0 or a name is the engine's
+                          port, or the daemon's.
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  timeoutSeconds:
+                    description: TimeoutSeconds bounds one probe. Default 1.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: grpc probes are not supported for a MetalRuntime; use httpGet,
+                    tcpSocket or exec
+                  rule: '!has(self.grpc)'
+              terminationGracePeriodSeconds:
+                default: 10
+                description: |-
+                  TerminationGracePeriodSeconds bounds a stop, as on a Pod: preStop and
+                  then, for binary, the wait between SIGTERM and SIGKILL share it.
+                format: int64
+                maximum: 3600
+                minimum: 1
+                type: integer
+            required:
+            - memory
+            type: object
+            x-kubernetes-validations:
+            - message: set exactly one of binary and daemon
+              rule: has(self.binary) != has(self.daemon)
+            - message: args are the argument template of binary; a daemon loads and
+                unloads models with lifecycle.postStart and lifecycle.preStop
+              rule: '!has(self.daemon) || !has(self.args)'
+            - message: a daemon needs lifecycle.postStart, which loads a model into
+                it, and lifecycle.preStop, which unloads it
+              rule: '!has(self.daemon) || (has(self.lifecycle) && has(self.lifecycle.postStart)
+                && has(self.lifecycle.preStop))'
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name is a built-in runtime name, which an InferenceService's
+            spec.runtime selects the built-in runtime by; choose another name
+          rule: '!(self.metadata.name in [''llamacpp'', ''llamacpp-router'', ''personaplex'',
+            ''vllm'', ''tgi'', ''sglang'', ''radiance'', ''generic'', ''mlx-server'',
+            ''omlx'', ''vllm-swift'', ''ollama'', ''tensorfold'', ''dluth'', ''llama-server''])'
+        - message: metadata.name must be a DNS label (at most 63 lowercase letters,
+            digits and '-'), the form of an InferenceService's spec.runtime
+          rule: size(self.metadata.name) <= 63 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+    served: true
+    storage: true
+    subresources: {}

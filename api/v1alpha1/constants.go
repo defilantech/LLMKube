@@ -16,7 +16,10 @@ limitations under the License.
 
 package v1alpha1
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	// AnnotationAgentHeartbeat is stamped (RFC3339) on agent-managed Endpoints
@@ -173,6 +176,23 @@ func IsMetalOnlyRuntime(runtime string) bool {
 		return false
 	}
 }
+
+// RuntimeLlamaServer is the metal-agent's own name for the llamacpp runtime,
+// its --runtime default.
+const RuntimeLlamaServer = "llama-server"
+
+// BuiltInRuntimes are the spec.runtime values LLMKube serves itself, with a
+// controller backend, a metal-agent executor or both.
+var BuiltInRuntimes = []string{
+	"llamacpp", "llamacpp-router", "personaplex", "vllm", "tgi", "sglang", "radiance", "generic",
+	RuntimeMLXServer, RuntimeOMLX, RuntimeVLLMSwift, RuntimeOllama, RuntimeTensorFold, "dluth",
+}
+
+// ReservedRuntimeNames are the names no MetalRuntime may take: the built-in
+// runtimes and RuntimeLlamaServer, which the metal-agent resolves to its
+// llama.cpp executor. The MetalRuntime CRD's metadata.name rule lists the
+// same names.
+var ReservedRuntimeNames = append(slices.Clone(BuiltInRuntimes), RuntimeLlamaServer)
 
 // InferenceService and Model lifecycle phase strings written to
 // status.phase by both the operator (internal/controller) and the

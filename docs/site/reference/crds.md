@@ -15,6 +15,7 @@ Field tables go 3 levels below `spec` and `status` (`spec.a.b.c` is the deepest 
 | [InferenceService](#inferenceservice) | `inference.llmkube.dev` | Namespaced | `isvc` |
 | [LoRAAdapter](#loraadapter) | `inference.llmkube.dev` | Namespaced | `lora` |
 | [MetalNode](#metalnode) | `inference.llmkube.dev` | Namespaced | `mn` |
+| [MetalRuntime](#metalruntime) | `inference.llmkube.dev` | Namespaced | `mrt` |
 | [Model](#model) | `inference.llmkube.dev` | Namespaced | `mdl` |
 | [ModelPool](#modelpool) | `inference.llmkube.dev` | Namespaced | `mpool` |
 | [ModelRouter](#modelrouter) | `inference.llmkube.dev` | Namespaced | `mr` |
@@ -835,6 +836,118 @@ MetalNodeStatus is written only by the controller.
 | `status.verification.lastCheckTime` | string (date-time) |  |  |  | LastCheckTime is when the last completed check finished. |
 | `status.verification.lastStartTime` | string (date-time) |  |  |  | LastStartTime is when the controller last started a verifier pod. Starts are at least 30 seconds apart, whatever the Mac reports. |
 | `status.verification.podUID` | string |  |  |  | PodUID is the UID of the verifier pod the controller last created. Only that pod's results are read. |
+
+### MetalRuntime
+
+| Property | Value |
+| --- | --- |
+| Kind | `MetalRuntime` |
+| API versions | `inference.llmkube.dev/v1alpha1` |
+| Scope | Namespaced |
+| Plural | `metalruntimes` |
+| Short names | `mrt` |
+| Schema | [`config/crd/bases/inference.llmkube.dev_metalruntimes.yaml`](https://github.com/defilantech/LLMKube/blob/main/config/crd/bases/inference.llmkube.dev_metalruntimes.yaml) |
+
+#### MetalRuntime printer columns
+
+Priority 0 columns show in `kubectl get`; the others only with `-o wide`.
+
+| Name | Type | JSONPath | Priority | Description |
+| --- | --- | --- | --- | --- |
+| Binary | `string` | `.spec.binary` | 0 |  |
+| Daemon Port | `integer` | `.spec.daemon.port` | 0 |  |
+| Age | `date` | `.metadata.creationTimestamp` | 0 |  |
+
+#### MetalRuntime spec
+
+spec defines how hosts run the engine
+
+| Field | Type | Required | Default | Validation | Description |
+| --- | --- | --- | --- | --- | --- |
+| `spec.args` | array of string |  |  | max items 256 | Args is the argument template binary is started with: each element is one argument, with these placeholders replaced by the value for the InferenceService: - `{modelPath}`: the path of the Model's file on the host; - `{port}`: the port the engine serves on, which the agent chooses for a binary and is daemon.port for a daemon; - `{bindHost}`: the address the agent binds engines to, 127.0.0.1 by default; - `{contextSize}`: the InferenceService's spec.contextSize; - `{servedModel}`: the model id clients request, the InferenceService's spec.modelRef; for a daemon, the daemon's own id for the Model; - `{memoryMiB}`: the charge memory admission took, in MiB; - `{name}` and `{namespace}`: the InferenceService's name and namespace. |
+| `spec.binary` | string |  |  | pattern `^[A-Za-z0-9_][A-Za-z0-9._+-]*$`; min length 1; max length 255 | Binary is the engine's program: a bare name, with no directory, that each host looks up on its own $PATH. |
+| `spec.daemon` | object |  |  |  | Daemon is a server the operator runs, which serves every model loaded into it. The agent starts no process for it: lifecycle.postStart loads each InferenceService's model and lifecycle.preStop unloads it. |
+| `spec.daemon.apiPrefix` | string |  | `"/v1"` | pattern `^(/[A-Za-z0-9._~-]+)+$`; min length 2; max length 128 | APIPrefix is the path the daemon serves its OpenAI-compatible routes under. The agent's ingress forwards each allowed /v1/&lt;route&gt; to &lt;apiPrefix&gt;/&lt;route&gt;, so clients and the router keep using /v1. |
+| `spec.daemon.port` | integer (int32) | yes |  | min 1; max 65535 | Port is the daemon's port on 127.0.0.1. |
+| `spec.env` | map of string |  |  | max properties 64 | Env is added to the environment the engine, exec lifecycle handlers and exec probes run with. Values are literal. |
+| `spec.lifecycle` | object |  |  |  | Lifecycle holds the hooks the agent runs, as the kubelet runs a container's. With binary, postStart runs once the engine process has started, alongside the startup probe, and a failure stops the engine and fails the start; preStop runs before SIGTERM. With daemon, both are required: postStart loads the InferenceService's model into the daemon and preStop unloads it. Handlers are exec, httpGet (GET on 127.0.0.1; no port means the engine's or the daemon's) and sleep. |
+| `spec.lifecycle.postStart` | object |  |  |  | PostStart runs once a binary has started, or loads a model into a daemon. |
+| `spec.lifecycle.postStart.exec` | object |  |  |  | Exec runs a command on the host, which must exit 0. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1, which must answer 200-399. Has 7 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.sleep` | object |  |  |  | Sleep waits. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.postStart.tcpSocket` | object |  |  |  | TCPSocket is not supported: Kubernetes deprecated it for lifecycle hooks. Has 2 nested fields; see the YAML. |
+| `spec.lifecycle.preStop` | object |  |  |  | PreStop runs before a binary is stopped, or unloads a model from a daemon. |
+| `spec.lifecycle.preStop.exec` | object |  |  |  | Exec runs a command on the host, which must exit 0. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1, which must answer 200-399. Has 7 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.sleep` | object |  |  |  | Sleep waits. Has 1 nested fields; see the YAML. |
+| `spec.lifecycle.preStop.tcpSocket` | object |  |  |  | TCPSocket is not supported: Kubernetes deprecated it for lifecycle hooks. Has 2 nested fields; see the YAML. |
+| `spec.livenessProbe` | object |  |  |  | LivenessProbe restarts the engine, on the agent's restart backoff, when it fails failureThreshold times in a row; for a daemon, it runs preStop and then postStart. |
+| `spec.livenessProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.livenessProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.livenessProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.livenessProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.livenessProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.livenessProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.livenessProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.livenessProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.livenessProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.livenessProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.livenessProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.livenessProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.livenessProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.livenessProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.livenessProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.livenessProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.livenessProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.livenessProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.livenessProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.livenessProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.memory` | object | yes |  |  | Memory is what memory admission charges each InferenceService. |
+| `spec.memory.modelFileFraction` | string |  |  | pattern `^([0-9]+(\.[0-9]*)?\|\.[0-9]+)$`; max length 32 | ModelFileFraction charges this fraction of the model file's size, plus the agent's fixed 512 MiB engine overhead, for example "0.25". |
+| `spec.memory.residentBytes` | int or string |  |  | pattern `^(\+\|-)?(([0-9]+(\.[0-9]*)?)\|(\.[0-9]+))(([KMGTPE]i)\|[numkMGTPE]\|([eE](\+\|-)?(([0-9]+(\.[0-9]*)?)\|(\.[0-9]+))))?$` | ResidentBytes is a fixed charge, for example 14Gi. |
+| `spec.readinessProbe` | object |  |  |  | ReadinessProbe withdraws the host's endpoint while it fails, without a restart or a load, and restores it when it passes again. |
+| `spec.readinessProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.readinessProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.readinessProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.readinessProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.readinessProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.readinessProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.readinessProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.readinessProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.readinessProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.readinessProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.readinessProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.readinessProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.readinessProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.readinessProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.readinessProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.readinessProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.readinessProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.readinessProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.readinessProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.readinessProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.startupProbe` | object |  |  |  | StartupProbe holds back the other probes until it passes, as the kubelet does; failureThreshold x periodSeconds is the startup budget. With no probe set the agent probes GET /health: a startup probe every 2s for up to 10 minutes, and a readiness probe with the kubelet's defaults. A probe with no port probes the engine's port, or the daemon's. |
+| `spec.startupProbe.exec` | object |  |  |  | Exec runs a command on the host; exit status 0 passes. |
+| `spec.startupProbe.exec.command` | array of string |  |  |  | Command is the command line to execute inside the container, the working directory for the command is root ('/') in the container's filesystem. The command is simply exec'd, it is not run inside a shell, so traditional shell instructions ('\|', etc) won't work. To use a shell, you need to explicitly call out to that shell. Exit status of 0 is treated as live/healthy and non-zero is unhealthy. |
+| `spec.startupProbe.failureThreshold` | integer (int32) |  |  | min 0 | FailureThreshold is how many failures in a row count as failing. Default 3. |
+| `spec.startupProbe.grpc` | object |  |  |  | GRPC is not supported for a MetalRuntime. |
+| `spec.startupProbe.grpc.mode` | string |  |  |  | mode specifies the connection mode for the gRPC health probe. Set to "TLS" to use TLS without certificate verification. Set to "Plaintext" to use a plaintext (insecure) connection explicitly. If not specified, the probe uses a plaintext (insecure) connection. |
+| `spec.startupProbe.grpc.port` | integer (int32) | yes |  |  | Port number of the gRPC service. Number must be in the range 1 to 65535. |
+| `spec.startupProbe.grpc.service` | string |  | `""` |  | Service is the name of the service to place in the gRPC HealthCheckRequest (see `https://github.com/grpc/grpc/blob/master/doc/health-checking.md`). |
+| `spec.startupProbe.httpGet` | object |  |  |  | HTTPGet sends a GET to 127.0.0.1; a status of 200-399 passes. |
+| `spec.startupProbe.httpGet.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.startupProbe.httpGet.httpHeaders` | array of object |  |  |  | HTTPHeaders are sent with the request. Has 2 nested fields; see the YAML. |
+| `spec.startupProbe.httpGet.path` | string |  |  |  | Path is the request path. |
+| `spec.startupProbe.httpGet.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.startupProbe.httpGet.scheme` | string |  |  |  | Scheme must be HTTP or empty. |
+| `spec.startupProbe.initialDelaySeconds` | integer (int32) |  |  | min 0 | InitialDelaySeconds is how long after the start the probe first runs. |
+| `spec.startupProbe.periodSeconds` | integer (int32) |  |  | min 0 | PeriodSeconds is how often the probe runs. Default 10. |
+| `spec.startupProbe.successThreshold` | integer (int32) |  |  | min 0 | SuccessThreshold is how many passes in a row count as passing after a failure. Default 1; must be 1 for startup and liveness probes. |
+| `spec.startupProbe.tcpSocket` | object |  |  |  | TCPSocket connects to 127.0.0.1; a connection passes. |
+| `spec.startupProbe.tcpSocket.host` | string |  |  |  | Host must be empty: the agent reaches engines on 127.0.0.1. |
+| `spec.startupProbe.tcpSocket.port` | int or string |  |  |  | Port is the port on 127.0.0.1; unset, 0 or a name is the engine's port, or the daemon's. |
+| `spec.startupProbe.timeoutSeconds` | integer (int32) |  |  | min 0 | TimeoutSeconds bounds one probe. Default 1. |
+| `spec.terminationGracePeriodSeconds` | integer (int64) |  | `10` | min 1; max 3600 | TerminationGracePeriodSeconds bounds a stop, as on a Pod: preStop and then, for binary, the wait between SIGTERM and SIGKILL share it. |
 
 ### Model
 
