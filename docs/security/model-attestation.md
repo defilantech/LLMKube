@@ -220,6 +220,8 @@ Each refusal names its reason on the Model's `Degraded` and
 
 - no `spec.attestation`, or no `spec.sha256` (single-file);
 - an explicit URL or `spec.fileDestinations` rename on a multi-file Model;
+- an `oci://`, `pvc://` or local source on a multi-file Model: its files are
+  mounted as they are, and nothing compares them with the attested digests;
 - a glob in `spec.files` that matches no attested file;
 - the attestation ConfigMap or key is missing;
 - no valid signature by a trusted key (including one altered bit);

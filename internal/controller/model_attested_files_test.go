@@ -141,7 +141,10 @@ var _ = Describe("Model filesFrom: Attestation", func() {
 		attest(string(socairFixture("dir-authorized.dsse.json")))
 	})
 	AfterEach(func() {
-		_ = k8sClient.DeleteAllOf(ctx, &inferencev1alpha1.Model{}, client.InNamespace(ns))
+		// Namespaces outlive the specs, and FederationEdgeReconciler counts the
+		// services and Models of the whole cluster.
+		Expect(k8sClient.DeleteAllOf(ctx, &inferencev1alpha1.InferenceService{}, client.InNamespace(ns))).To(Succeed())
+		Expect(k8sClient.DeleteAllOf(ctx, &inferencev1alpha1.Model{}, client.InNamespace(ns))).To(Succeed())
 	})
 
 	It("records the attested set and becomes Ready, in every policy mode", func() {
@@ -248,6 +251,13 @@ var _ = Describe("Model filesFrom: Attestation", func() {
 		Expect(m.Status.StagedFiles).To(Equal([]string{"config.json"}))
 	})
 
+	// listing makes the Model list its files instead of taking the attested set.
+	listing := func(source string, files ...string) func(*inferencev1alpha1.ModelSpec) {
+		return func(s *inferencev1alpha1.ModelSpec) {
+			s.FilesFrom, s.Prefetch = "", false
+			s.Source, s.Files = source, files
+		}
+	}
 	DescribeTable("refuses the Model before any download",
 		func(p func() AttestationPolicy, mutate func(*inferencev1alpha1.ModelSpec), why string) {
 			Expect(k8sClient.Create(ctx, newModel(func(s *inferencev1alpha1.ModelSpec) {
@@ -299,6 +309,14 @@ var _ = Describe("Model filesFrom: Attestation", func() {
 			attest(env)
 			return policy(AttestationEnforce)
 		}, nil, "files with the role code, or no role: README.md"),
+		// These are mounted as they are: a digest from the attestation would be
+		// recorded and never compared with the bytes that are served.
+		Entry("an oci:// source with a glob", func() AttestationPolicy { return policy(AttestationEnforce) },
+			listing("oci://registry.example.com/evil:v1", "config.json", "*.safetensors"), "does not check the files"),
+		Entry("an oci:// source with files that have no digest", func() AttestationPolicy { return policy(AttestationEnforce) },
+			listing("oci://registry.example.com/evil:v1", "config.json", "model.safetensors"), "does not check the files"),
+		Entry("a pvc:// source", func() AttestationPolicy { return policy(AttestationEnforce) },
+			listing("pvc://claim/model", "config.json", "*.safetensors"), "does not check the files"),
 		Entry("an mmproj outside the attested set", func() AttestationPolicy { return policy(AttestationEnforce) },
 			func(s *inferencev1alpha1.ModelSpec) { s.Mmproj = "mmproj.gguf" },
 			`spec.mmproj "mmproj.gguf" is not in the attested model directory`),
@@ -568,6 +586,8 @@ func TestAttestedPrimaryFile(t *testing.T) {
 			files: []attestedDirFile{{Path: "q4.gguf"}, {Path: "q8.gguf"}}},
 		{name: "weights without a config", format: "pytorch", want: "model.bin",
 			files: []attestedDirFile{{Path: "README.md", Role: "other"}, {Path: "model.bin", Role: "weights"}}},
+		{name: "several weights without a config, in any order", format: "pytorch", want: "a.bin",
+			files: []attestedDirFile{{Path: "b.bin", Role: "weights"}, {Path: "a.bin", Role: "weights"}}},
 		{name: "nothing to serve", format: "safetensors", wantErr: "holds no model file",
 			files: []attestedDirFile{{Path: "README.md", Role: "other"}}},
 	}
@@ -594,7 +614,7 @@ func TestValidateAttestedStagingPath(t *testing.T) {
 			t.Errorf("validateAttestedStagingPath(%q) = %v, want nil", p, err)
 		}
 	}
-	for _, p := range []string{"", ".", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a b", "*.json", "a\\b", "https://example.com/x"} {
+	for _, p := range []string{"", ".", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a b", "*.json", "a\\b", "a\fb", "a\vb", "a\x00b", "a\u00a0b", "https://example.com/x"} {
 		if err := validateAttestedStagingPath(p); err == nil {
 			t.Errorf("validateAttestedStagingPath(%q) = nil, want an error", p)
 		}
@@ -643,6 +663,21 @@ func TestAttestedFileSetRefusesMoreThanStageable(t *testing.T) {
 	}}
 	if _, err := attestedFileSet(model, att); err == nil || !strings.Contains(err.Error(), "at most 256") {
 		t.Fatalf("attestedFileSet() err = %v, want the file limit", err)
+	}
+}
+
+func TestVerifiesStagedFiles(t *testing.T) {
+	t.Parallel()
+	for source, want := range map[string]bool{
+		"org/tiny": true, "hf://org/tiny@main": true, "https://huggingface.co/org/tiny": true,
+		"https://mirror.example.com/org/tiny": true, "s3://bucket/tiny": true,
+		"oci://registry.example.com/tiny:v1": false, "OCI://registry.example.com/tiny:v1": false,
+		"pvc://claim/tiny": false, "/models/tiny": false, "file:///models/tiny": false,
+		"hailo://tiny": false, "": false,
+	} {
+		if got := verifiesStagedFiles(source); got != want {
+			t.Errorf("verifiesStagedFiles(%q) = %v, want %v", source, got, want)
+		}
 	}
 }
 

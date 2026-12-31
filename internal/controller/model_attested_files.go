@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	verify "github.com/defilantech/socair-verify"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -339,7 +340,11 @@ func validateAttestedStagingPath(p string) error {
 	if err := validateRepoRelativePath(p); err != nil {
 		return fmt.Errorf("attested file cannot be staged: %w", err)
 	}
-	if path.Clean(p) != p || p == "." || hasGlob(p) || strings.ContainsAny(p, "\\ ") || strings.Contains(p, "://") {
+	// The shell downloader refuses digest keys that start or end with
+	// [[:space:]], which includes \f and \v. IsPrint is false for all of that
+	// class but the plain space, and for control characters.
+	unprintable := strings.ContainsFunc(p, func(r rune) bool { return !unicode.IsPrint(r) })
+	if path.Clean(p) != p || p == "." || hasGlob(p) || unprintable || strings.ContainsAny(p, "\\ ") || strings.Contains(p, "://") {
 		return fmt.Errorf("attested file cannot be staged: %q is not a plain repo-relative path", p)
 	}
 	return nil
@@ -351,6 +356,8 @@ func validateAttestedStagingPath(p string) error {
 // list its files. For the formats a runtime loads as a directory it is the
 // root config.json, which places the runtime at the root of the staged set.
 func attestedPrimaryFile(files []attestedDirFile, format, mmproj string) (string, error) {
+	// By path, so the order of the report's JSON array decides nothing.
+	files = slices.SortedFunc(slices.Values(files), func(a, b attestedDirFile) int { return strings.Compare(a.Path, b.Path) })
 	if format == "" || format == "gguf" {
 		var models []string
 		for _, f := range files {

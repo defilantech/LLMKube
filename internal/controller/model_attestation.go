@@ -270,6 +270,9 @@ func (r *ModelReconciler) loadAttestation(ctx context.Context, model *inferencev
 // repo-relative paths or globs, and no destination renaming (Socair classifies
 // and checks files by path and extension). It returns the entries to bind.
 func validateMultiFileAttestationSpec(model *inferencev1alpha1.Model) ([]string, error) {
+	if !verifiesStagedFiles(model.Spec.Source) {
+		return nil, fmt.Errorf("the operator does not check the files of spec.source %q against their digests, so an attestation cannot vouch for them: use a Hugging Face repository, its HF_ENDPOINT mirror or an s3:// source", model.Spec.Source)
+	}
 	if len(model.Spec.Files) == 0 {
 		return nil, fmt.Errorf("the attestation policy requires spec.files when spec.mmproj is set, so every staged file is matched to an attested one")
 	}
@@ -296,6 +299,15 @@ func validateMultiFileAttestationSpec(model *inferencev1alpha1.Model) ([]string,
 		}
 	}
 	return entries, nil
+}
+
+// verifiesStagedFiles reports whether the operator downloads a multi-file
+// Model's files from source one by one, comparing each with its digest. An
+// oci://, pvc:// or local source is mounted as it is, so a digest adopted from
+// an attestation would never be compared with the bytes that are served. It
+// lists the sources that qualify, so that a new kind is refused until it does.
+func verifiesStagedFiles(source string) bool {
+	return isHFRepoSource(source) || isS3Source(source) || isRemoteHTTPSource(source)
 }
 
 // specPinsEveryFile reports whether spec.files and spec.fileSha256 alone say
