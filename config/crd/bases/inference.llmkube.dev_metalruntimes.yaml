@@ -541,17 +541,27 @@ spec:
                   modelFileFraction:
                     description: |-
                       ModelFileFraction charges this fraction of the model file's size, plus
-                      the agent's fixed 512 MiB engine overhead, for example "0.25".
+                      the agent's fixed 512 MiB engine overhead, for example "0.25". It must
+                      be greater than 0.
                     maxLength: 32
                     pattern: ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$
                     type: string
+                    x-kubernetes-validations:
+                    - message: modelFileFraction must be greater than 0
+                      rule: '!self.matches(''^([0-9]+([.][0-9]*)?|[.][0-9]+)$'') ||
+                        double(self) > 0.0'
                   residentBytes:
                     anyOf:
                     - type: integer
                     - type: string
-                    description: ResidentBytes is a fixed charge, for example 14Gi.
+                    description: |-
+                      ResidentBytes is a fixed charge, for example 14Gi. It must be
+                      positive.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: residentBytes must be a positive quantity
+                      rule: isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))
                 type: object
                 x-kubernetes-validations:
                 - message: set exactly one of residentBytes and modelFileFraction

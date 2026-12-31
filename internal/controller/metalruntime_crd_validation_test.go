@@ -141,6 +141,31 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, newMetalRuntime("http-scheme-host", binarySpec()))).To(Succeed())
 	})
 
+	for _, tc := range []struct {
+		name   string
+		memory map[string]any
+	}{
+		{"memory-resident-integer", map[string]any{"residentBytes": int64(1073741824)}},
+		{"memory-fraction-leading-dot", map[string]any{"modelFileFraction": ".25"}},
+		{"memory-fraction-over-one", map[string]any{"modelFileFraction": "1.5"}},
+	} {
+		It("admits the memory charge "+tc.name, func() {
+			spec := unstructuredBinarySpec()
+			spec["memory"] = tc.memory
+			Expect(createUnstructuredMetalRuntime(tc.name, spec)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, newMetalRuntime(tc.name, binarySpec()))).To(Succeed())
+		})
+	}
+
+	It("refuses a fraction that is not a number by its pattern alone", func() {
+		spec := binarySpec()
+		spec.Memory = inferencev1alpha1.MetalRuntimeMemory{ModelFileFraction: "a quarter"}
+		err := k8sClient.Create(ctx, newMetalRuntime("mr-fraction-words", spec))
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.memory.modelFileFraction in body should match"))
+		Expect(err.Error()).NotTo(ContainSubstring("evaluating rule"))
+	})
+
 	It("defaults a daemon's apiPrefix to /v1", func() {
 		spec := daemonSpec()
 		spec.Daemon.APIPrefix = ""
@@ -192,6 +217,20 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		{"a fraction that is not a number", "mr-memory-fraction", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ModelFileFraction: "a quarter"}
 		}, "spec.memory.modelFileFraction"},
+		{"a zero residentBytes", "mr-resident-zero", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			zero := resource.MustParse("0")
+			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ResidentBytes: &zero}
+		}, "residentBytes must be a positive quantity"},
+		{"a negative residentBytes", "mr-resident-negative", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			negative := resource.MustParse("-10Gi")
+			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ResidentBytes: &negative}
+		}, "residentBytes must be a positive quantity"},
+		{"a zero fraction", "mr-fraction-zero", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ModelFileFraction: "0"}
+		}, "modelFileFraction must be greater than 0"},
+		{"a zero fraction with decimals", "mr-fraction-zero-decimal", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Memory = inferencev1alpha1.MetalRuntimeMemory{ModelFileFraction: "0.0"}
+		}, "modelFileFraction must be greater than 0"},
 		{"a grpc probe", "mr-grpc", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{GRPC: &corev1.GRPCAction{Port: 50051}}
 		}, "grpc probes are not supported for a MetalRuntime"},

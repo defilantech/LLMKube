@@ -144,14 +144,18 @@ type MetalRuntimeDaemon struct {
 // InferenceService. Exactly one field is set.
 // +kubebuilder:validation:XValidation:rule="has(self.residentBytes) != has(self.modelFileFraction)",message="set exactly one of residentBytes and modelFileFraction"
 type MetalRuntimeMemory struct {
-	// ResidentBytes is a fixed charge, for example 14Gi.
+	// ResidentBytes is a fixed charge, for example 14Gi. It must be
+	// positive.
+	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))",message="residentBytes must be a positive quantity"
 	// +optional
 	ResidentBytes *resource.Quantity `json:"residentBytes,omitempty"`
 
 	// ModelFileFraction charges this fraction of the model file's size, plus
-	// the agent's fixed 512 MiB engine overhead, for example "0.25".
+	// the agent's fixed 512 MiB engine overhead, for example "0.25". It must
+	// be greater than 0.
 	// +kubebuilder:validation:MaxLength=32
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]*)?|\.[0-9]+)$`
+	// +kubebuilder:validation:XValidation:rule="!self.matches('^([0-9]+([.][0-9]*)?|[.][0-9]+)$') || double(self) > 0.0",message="modelFileFraction must be greater than 0"
 	// +optional
 	ModelFileFraction string `json:"modelFileFraction,omitempty"`
 }
