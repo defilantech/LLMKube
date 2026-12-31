@@ -151,13 +151,8 @@ var _ = Describe("multiNode member cache claims (#1752)", func() {
 		p.Status.Phase = corev1.ClaimBound
 		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
 	}
-	// deleteClaim plays a user deleting a claim: pvc-protection does not run here.
-	deleteClaim := func(name string) {
-		p := pvc(name)
-		p.Finalizers = nil
-		Expect(k8sClient.Update(ctx, p)).To(Succeed())
-		Expect(k8sClient.Delete(ctx, p)).To(Succeed())
-	}
+	// deleteClaim plays a user deleting a claim no pod uses.
+	deleteClaim := func(name string) { removeCachePVC(ctx, ns, name) }
 	pinnedNode := func(spec *corev1.PodSpec) string {
 		Expect(spec.Affinity).NotTo(BeNil())
 		terms := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
@@ -229,6 +224,20 @@ var _ = Describe("multiNode member cache claims (#1752)", func() {
 		})).To(Succeed())
 	})
 
+	// Load-bearing: federation_edge_controller.go lists Models and
+	// InferenceServices across all namespaces of the shared envtest API server,
+	// and its spec asserts absolute counts.
+	AfterEach(func() {
+		Expect(k8sClient.DeleteAllOf(ctx, &inferencev1alpha1.InferenceService{}, client.InNamespace(ns))).To(Succeed())
+		Expect(k8sClient.DeleteAllOf(ctx, &inferencev1alpha1.Model{}, client.InNamespace(ns))).To(Succeed())
+		var services inferencev1alpha1.InferenceServiceList
+		Expect(k8sClient.List(ctx, &services, client.InNamespace(ns))).To(Succeed())
+		Expect(services.Items).To(BeEmpty())
+		var left inferencev1alpha1.ModelList
+		Expect(k8sClient.List(ctx, &left, client.InNamespace(ns))).To(Succeed())
+		Expect(left.Items).To(BeEmpty())
+	})
+
 	It("creates a claim per member, binds each on its node, then starts the group", func() {
 		res := reconcileService()
 
@@ -254,6 +263,7 @@ var _ = Describe("multiNode member cache claims (#1752)", func() {
 			Expect(podMountsClaim(&b.Spec, want[0])).To(BeTrue())
 			Expect(b.Spec.NodeName).To(BeEmpty(), "a binder must go through the scheduler")
 			Expect(pinnedNode(&b.Spec)).To(Equal(want[1]))
+			Expect(b.Spec.Containers[0].SecurityContext.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
 		}
 		cond := meta.FindStatusCondition(service().Status.Conditions, ConditionMultiNodeGroupReady)
 		Expect(cond.Reason).To(Equal(multiNodeReasonBindingClaims))
@@ -450,6 +460,56 @@ var _ = Describe("multiNode member cache claims (#1752)", func() {
 			Expect(findPrefetchStatus(model(), claim0).Phase).To(Equal(inferencev1alpha1.PrefetchPhaseSucceeded), "rank 0 did not move")
 		})
 
+		It("starts no Job on the old claim of a rank that moved, until that claim is replaced", func() {
+			old := jobs()[claim1] // still downloading on node-b
+			updateService(func(s *inferencev1alpha1.InferenceService) { s.Spec.MultiNode.Members[1].Node = "node-c" })
+			reconcileModel()
+			finishJobDeletion(ctx, types.NamespacedName{Name: old.Name, Namespace: ns})
+			reconcileModel()
+			reconcileModel()
+			Expect(jobs()).NotTo(HaveKey(claim1), "a Job here would hold the claim the user has to delete")
+			Expect(jobs()).To(HaveKey(claim0), "rank 0 did not move")
+			entry := findPrefetchStatus(model(), claim1)
+			Expect(entry.Phase).To(Equal(inferencev1alpha1.PrefetchPhasePending))
+			Expect(entry.Message).To(And(ContainSubstring(`"node-b"`), ContainSubstring(`"node-c"`)))
+
+			// The documented remedy, with the claim deleted before the resume.
+			updateService(func(s *inferencev1alpha1.InferenceService) { s.Spec.Suspend = true })
+			reconcileService()
+			reconcileModel()
+			Expect(jobs()).NotTo(HaveKey(claim1))
+			deleteClaim(claim1)
+			updateService(func(s *inferencev1alpha1.InferenceService) { s.Spec.Suspend = false })
+			reconcileService()
+			reconcileModel()
+			job, ok := jobs()[claim1]
+			Expect(ok).To(BeTrue())
+			Expect(pinnedNode(&job.Spec.Template.Spec)).To(Equal("node-c"))
+		})
+
+		It("gets its unfinished Job off a claim that is being deleted, and starts no other", func() {
+			completeJob(claim0)
+			reconcileModel()
+			// pvc-protection keeps a claim while a scheduled pod mounts it.
+			Expect(k8sClient.Delete(ctx, pvc(claim0))).To(Succeed())
+			Expect(k8sClient.Delete(ctx, pvc(claim1))).To(Succeed())
+			Expect(pvc(claim1).DeletionTimestamp).NotTo(BeNil())
+			running := jobs()[claim1]
+			reconcileModel()
+			finishJobDeletion(ctx, types.NamespacedName{Name: running.Name, Namespace: ns})
+			reconcileModel()
+			Expect(jobs()).NotTo(HaveKey(claim1), "the claim could never finish deleting")
+			entry := findPrefetchStatus(model(), claim1)
+			Expect(entry.Phase).To(Equal(inferencev1alpha1.PrefetchPhasePending))
+			Expect(entry.Message).To(ContainSubstring("being deleted"))
+			Expect(jobs()).To(HaveKey(claim0), "a finished Job holds nothing")
+
+			removeCachePVC(ctx, ns, claim1) // pvc-protection lets go
+			reconcileService()
+			reconcileModel()
+			Expect(jobs()).To(HaveKey(claim1))
+		})
+
 		It("does not take an expired Job's record for a recreated claim", func() {
 			completeJob(claim0)
 			completeJob(claim1)
@@ -465,6 +525,18 @@ var _ = Describe("multiNode member cache claims (#1752)", func() {
 			Expect(job.Annotations).NotTo(HaveKey(annotationPrefetchReverify))
 			Expect(findPrefetchStatus(model(), claim1).Phase).To(Equal(inferencev1alpha1.PrefetchPhaseRunning))
 		})
+	})
+
+	It("starts no prefetch Job on a user's claim that is being deleted", func() {
+		createCachePVC(ctx, ns, "user-claim")
+		updateService(func(s *inferencev1alpha1.InferenceService) {
+			s.Spec.ModelCache = &inferencev1alpha1.ModelCacheSpec{ClaimName: "user-claim", Prefetch: true}
+		})
+		Expect(k8sClient.Delete(ctx, pvc("user-claim"))).To(Succeed())
+		Expect(pvc("user-claim").DeletionTimestamp).NotTo(BeNil())
+		reconcileModel()
+		Expect(jobs()).To(BeEmpty())
+		Expect(findPrefetchStatus(model(), "user-claim").Message).To(ContainSubstring("being deleted"))
 	})
 
 	It("names every member claim a prefetched Model was not staged into", func() {

@@ -265,6 +265,8 @@ func (r *InferenceServiceReconciler) claimBinderPod(isvc *inferencev1alpha1.Infe
 	if image == "" {
 		image = defaultPrefetchImage
 	}
+	security := restrictedPrefetchSecurityContext(resolveInitContainerUser(r.InitContainerUser))
+	security.ReadOnlyRootFilesystem = boolPtr(true)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        memberPodName(isvc, rank) + "-bind",
@@ -284,7 +286,7 @@ func (r *InferenceServiceReconciler) claimBinderPod(isvc *inferencev1alpha1.Infe
 				Name:            "bind",
 				Image:           image,
 				Command:         []string{"sh", "-c", "true"},
-				SecurityContext: restrictedPrefetchSecurityContext(resolveInitContainerUser(r.InitContainerUser)),
+				SecurityContext: security,
 				Resources: corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("10m"),

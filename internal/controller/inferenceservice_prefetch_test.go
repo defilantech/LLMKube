@@ -157,7 +157,23 @@ func createCachePVC(ctx context.Context, ns, name string) {
 		},
 	}
 	Expect(client.IgnoreAlreadyExists(k8sClient.Create(ctx, pvc))).To(Succeed())
-	DeferCleanup(func() { _ = k8sClient.Delete(ctx, pvc) })
+	DeferCleanup(func() { removeCachePVC(ctx, ns, name) })
+}
+
+// removeCachePVC deletes a claim for good. The API server puts the
+// pvc-protection finalizer on every claim and envtest runs no controller that
+// takes it off, so a plain delete leaves the claim terminating, and a later
+// spec that creates the same name would get that one.
+func removeCachePVC(ctx context.Context, ns, name string) {
+	pvc := &corev1.PersistentVolumeClaim{}
+	err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, pvc)
+	if apierrors.IsNotFound(err) {
+		return
+	}
+	Expect(err).NotTo(HaveOccurred())
+	pvc.Finalizers = nil
+	Expect(client.IgnoreNotFound(k8sClient.Update(ctx, pvc))).To(Succeed())
+	Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pvc))).To(Succeed())
 }
 
 // markJobComplete marks a Job Complete. k8s >=1.31 validates the Job status

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -101,6 +102,9 @@ const (
 	ReasonSourceNotPrefetchable = "SourceNotPrefetchable"
 	ReasonPrefetchClaimMismatch = "ClaimMismatch"
 	ReasonPrefetchClaimNotFound = "PrefetchClaimNotFound"
+	// ReasonPrefetchClaimNotUsable: the target claim exists but must not be
+	// staged into: it is being deleted, or was made for another member node.
+	ReasonPrefetchClaimNotUsable = "PrefetchClaimNotUsable"
 	// ReasonPrefetchListingFailed: the InferenceService listing failed and no
 	// own target is on record, so the Model holds rather than guess the
 	// shared cache.
@@ -825,7 +829,7 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	// see the claim, so the Job's lifetime bounds how long a wiped claim can
 	// pass as prefetched.
 	staged := entry.Phase == inferencev1alpha1.PrefetchPhaseSucceeded && entry.Fingerprint == fingerprint
-	claimCreated, err := r.memberClaimCreated(ctx, model.Namespace, t)
+	claimCreated, claimHold, err := r.memberClaimState(ctx, model.Namespace, t)
 	if err != nil {
 		return prefetchTargetOutcome{}, err
 	}
@@ -898,14 +902,14 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 	// running or already finished: replace it. A Job without the annotations
 	// predates them and is adopted as current, so an upgrade never kills a
 	// download in flight.
-	if prefetchJobStale(job, t, fingerprint, claimCreated) {
+	if prefetchJobStale(job, t, fingerprint, claimCreated, claimHold) {
 		logger.Info("Prefetch job was built for an earlier spec or another claim; replacing it", "job", job.Name, "claim", t.claim, "builtInto", job.Annotations[annotationPrefetchClaim])
 		if err := deletePrefetchJob(ctx, r.Client, job); err != nil {
 			return prefetchTargetOutcome{}, fmt.Errorf("deleting stale prefetch job: %w", err)
 		}
 		entry.JobName = job.Name
 		setPrefetchPhase(entry, inferencev1alpha1.PrefetchPhasePending,
-			fmt.Sprintf("replacing prefetch job %q, which was built for an earlier spec", job.Name))
+			cmp.Or(claimHold, fmt.Sprintf("replacing prefetch job %q, which was built for an earlier spec", job.Name)))
 		return prefetchTargetOutcome{requeue: prefetchRetryInterval, reason: ReasonPrefetchRunning}, nil
 	}
 
@@ -972,30 +976,53 @@ func (r *ModelReconciler) reconcilePrefetchTarget(ctx context.Context, model, jo
 
 // prefetchJobStale reports whether a Job stages something other than what the
 // target now asks for. A member's Job is also stale when it was pinned to
-// another node, or when its claim is newer than it is (memberClaimCreated).
-func prefetchJobStale(job *batchv1.Job, t prefetchTarget, fingerprint string, claimCreated metav1.Time) bool {
+// another node, or when its claim is newer than it is (memberClaimState).
+// So is an unfinished one on a claim that must not be staged into (claimHold):
+// its pod would keep a claim being deleted from going away. A finished one
+// holds nothing, and its record stands until the claim is created again.
+func prefetchJobStale(job *batchv1.Job, t prefetchTarget, fingerprint string, claimCreated metav1.Time, claimHold string) bool {
+	if claimHold != "" && !jobSucceeded(job) && !jobFailed(job) {
+		return true
+	}
 	builtFor, hasFingerprint := job.Annotations[annotationPrefetchFingerprint]
 	builtInto, hasClaim := job.Annotations[annotationPrefetchClaim]
 	return (hasFingerprint && builtFor != fingerprint) || (hasClaim && builtInto != t.claim) ||
 		job.Annotations[annotationMemberClaimNode] != t.node || job.CreationTimestamp.Before(&claimCreated)
 }
 
-// memberClaimCreated returns when the claim of a multiNode member was created,
-// zero for any other target or a claim that does not exist. Moving a rank to
-// another node recreates its claim, empty, under the same name, and neither
-// the entry nor a Job from before that says anything about it.
-func (r *ModelReconciler) memberClaimCreated(ctx context.Context, namespace string, t prefetchTarget) (metav1.Time, error) {
+// memberClaimState returns when the claim of a multiNode member was created
+// and why it must not be staged into (prefetchClaimHold), zero values for any
+// other target or a claim that does not exist. Moving a rank to another node
+// recreates its claim, empty, under the same name, and neither the entry nor a
+// Job from before that says anything about it.
+func (r *ModelReconciler) memberClaimState(ctx context.Context, namespace string, t prefetchTarget) (created metav1.Time, hold string, err error) {
 	if t.node == "" {
-		return metav1.Time{}, nil
+		return metav1.Time{}, "", nil
 	}
 	pvc := &corev1.PersistentVolumeClaim{}
 	if err := r.Get(ctx, types.NamespacedName{Name: t.claim, Namespace: namespace}, pvc); err != nil {
 		if apierrors.IsNotFound(err) {
-			return metav1.Time{}, nil
+			return metav1.Time{}, "", nil
 		}
-		return metav1.Time{}, fmt.Errorf("checking prefetch cache claim %q: %w", t.claim, err)
+		return metav1.Time{}, "", fmt.Errorf("checking prefetch cache claim %q: %w", t.claim, err)
 	}
-	return pvc.CreationTimestamp, nil
+	return pvc.CreationTimestamp, prefetchClaimHold(pvc, t), nil
+}
+
+// prefetchClaimHold returns why no Job may stage into an existing claim, or "".
+// It mirrors what bindMemberClaims and ensureMemberCachePVCs refuse on the
+// service side: a pod scheduled onto a claim that has to be deleted keeps
+// pvc-protection from letting it go, so the documented way to move a rank
+// (suspend, delete the claim, resume) would hang on the prefetch.
+func prefetchClaimHold(pvc *corev1.PersistentVolumeClaim, t prefetchTarget) string {
+	if pvc.DeletionTimestamp != nil {
+		return fmt.Sprintf("cache claim %q is being deleted; the prefetch job starts once it has been created again", t.claim)
+	}
+	if made := pvc.Annotations[annotationMemberClaimNode]; t.node != "" && made != "" && made != t.node {
+		return fmt.Sprintf("cache claim %q was created for node %q, but its rank is now on node %q; the prefetch job starts once "+
+			"the claim is deleted and created again (suspend the service, delete the claim, resume)", t.claim, made, t.node)
+	}
+	return ""
 }
 
 // prefetchSharedCacheClass is the class the shared claim gets when the Job
@@ -1158,6 +1185,10 @@ func (r *ModelReconciler) startPrefetchTarget(ctx context.Context, model, jobMod
 			setPrefetchPhase(entry, inferencev1alpha1.PrefetchPhasePending,
 				fmt.Sprintf("cache claim %q does not exist in namespace %q; the prefetch job starts once it does", t.claim, model.Namespace))
 			return prefetchTargetOutcome{requeue: prefetchClaimWait, reason: ReasonPrefetchClaimNotFound}, nil
+		}
+		if hold := prefetchClaimHold(pvc, t); hold != "" {
+			setPrefetchPhase(entry, inferencev1alpha1.PrefetchPhasePending, hold)
+			return prefetchTargetOutcome{requeue: prefetchClaimWait, reason: ReasonPrefetchClaimNotUsable}, nil
 		}
 	}
 

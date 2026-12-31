@@ -33,7 +33,7 @@ affinity but does not affect external provisioner helper pods (see below).
 
 A `multiNode` group gets one such claim per member instead,
 `<inferenceservice>-mn-<rank>-model-cache`, bound on that member's node; see
-[Multi-node inference](multi-node-inference.md#storage).
+[Multi-node inference](multi-node-inference#storage).
 
 ### Per-service storage class
 
@@ -730,7 +730,7 @@ The serving container then gets two environment variables. Kubernetes expands
 `$(VAR)` in `args`, so point your server at them:
 
 | Variable | Value |
-|---|---|
+| --- | --- |
 | `LLMKUBE_MODEL_PATH` | The Model's primary file (the first entry of `spec.files`, or the single file). |
 | `LLMKUBE_MODEL_DIR` | The staged directory of a multi-file Model, with `spec.files` paths preserved below it; for a single file, that file's directory. |
 
