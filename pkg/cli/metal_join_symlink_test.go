@@ -53,7 +53,7 @@ func TestMetalJoinPreservesLaunchAgentPlistSymlink(t *testing.T) {
 		"--namespace", ns,
 		"--node-name", "mac-a",
 		"--model-store", "/Volumes/FastSSD/models",
-	}, mac.home, paths.Log)
+	}, mac.home, paths.Log, "")
 	if err != nil {
 		t.Fatal(err)
 	}

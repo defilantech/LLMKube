@@ -179,13 +179,15 @@ func parseAgentArgs(args []string) ([]agentArg, error) {
 			continue
 		}
 		kind, known := metalAgentFlags[name]
-		next := i+1 < len(args)
-		takesValue := known && kind != agentFlagBool || !known && next && !strings.HasPrefix(args[i+1], "-")
+		takesValue := known && kind != agentFlagBool
+		if !known && i+1 < len(args) {
+			takesValue = !strings.HasPrefix(args[i+1], "-")
+		}
 		if !takesValue {
 			out = append(out, agentArg{name: name})
 			continue
 		}
-		if !next {
+		if i+1 >= len(args) {
 			return nil, fmt.Errorf("--%s has no value", name)
 		}
 		out = append(out, agentArg{name: name, value: args[i+1], hasValue: true})
