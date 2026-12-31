@@ -170,6 +170,10 @@ spec:
                             description: 'Host must be empty: the agent reaches engines
                               on 127.0.0.1.'
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'httpGet.host must be empty: the agent sends
+                                the GET to 127.0.0.1'
+                              rule: self == ''
                           httpHeaders:
                             description: HTTPHeaders are sent with the request.
                             items:
@@ -204,6 +208,10 @@ spec:
                           scheme:
                             description: Scheme must be HTTP or empty.
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'httpGet.scheme must be HTTP or empty: the
+                                agent sends the GET over plain HTTP to 127.0.0.1'
+                              rule: self == '' || self == 'HTTP'
                         type: object
                       sleep:
                         description: Sleep waits.
@@ -224,6 +232,10 @@ spec:
                             description: 'Host must be empty: the agent reaches engines
                               on 127.0.0.1.'
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'tcpSocket.host must be empty: the agent connects
+                                to 127.0.0.1'
+                              rule: self == ''
                           port:
                             anyOf:
                             - type: integer
@@ -276,6 +288,10 @@ spec:
                             description: 'Host must be empty: the agent reaches engines
                               on 127.0.0.1.'
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'httpGet.host must be empty: the agent sends
+                                the GET to 127.0.0.1'
+                              rule: self == ''
                           httpHeaders:
                             description: HTTPHeaders are sent with the request.
                             items:
@@ -310,6 +326,10 @@ spec:
                           scheme:
                             description: Scheme must be HTTP or empty.
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'httpGet.scheme must be HTTP or empty: the
+                                agent sends the GET over plain HTTP to 127.0.0.1'
+                              rule: self == '' || self == 'HTTP'
                         type: object
                       sleep:
                         description: Sleep waits.
@@ -330,6 +350,10 @@ spec:
                             description: 'Host must be empty: the agent reaches engines
                               on 127.0.0.1.'
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'tcpSocket.host must be empty: the agent connects
+                                to 127.0.0.1'
+                              rule: self == ''
                           port:
                             anyOf:
                             - type: integer
@@ -416,6 +440,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.host must be empty: the agent sends the
+                            GET to 127.0.0.1'
+                          rule: self == ''
                       httpHeaders:
                         description: HTTPHeaders are sent with the request.
                         items:
@@ -450,6 +478,10 @@ spec:
                       scheme:
                         description: Scheme must be HTTP or empty.
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.scheme must be HTTP or empty: the agent
+                            sends the GET over plain HTTP to 127.0.0.1'
+                          rule: self == '' || self == 'HTTP'
                     type: object
                   initialDelaySeconds:
                     description: InitialDelaySeconds is how long after the start the
@@ -477,6 +509,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'tcpSocket.host must be empty: the agent connects
+                            to 127.0.0.1'
+                          rule: self == ''
                       port:
                         anyOf:
                         - type: integer
@@ -585,6 +621,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.host must be empty: the agent sends the
+                            GET to 127.0.0.1'
+                          rule: self == ''
                       httpHeaders:
                         description: HTTPHeaders are sent with the request.
                         items:
@@ -619,6 +659,10 @@ spec:
                       scheme:
                         description: Scheme must be HTTP or empty.
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.scheme must be HTTP or empty: the agent
+                            sends the GET over plain HTTP to 127.0.0.1'
+                          rule: self == '' || self == 'HTTP'
                     type: object
                   initialDelaySeconds:
                     description: InitialDelaySeconds is how long after the start the
@@ -646,6 +690,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'tcpSocket.host must be empty: the agent connects
+                            to 127.0.0.1'
+                          rule: self == ''
                       port:
                         anyOf:
                         - type: integer
@@ -737,6 +785,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.host must be empty: the agent sends the
+                            GET to 127.0.0.1'
+                          rule: self == ''
                       httpHeaders:
                         description: HTTPHeaders are sent with the request.
                         items:
@@ -771,6 +823,10 @@ spec:
                       scheme:
                         description: Scheme must be HTTP or empty.
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'httpGet.scheme must be HTTP or empty: the agent
+                            sends the GET over plain HTTP to 127.0.0.1'
+                          rule: self == '' || self == 'HTTP'
                     type: object
                   initialDelaySeconds:
                     description: InitialDelaySeconds is how long after the start the
@@ -798,6 +854,10 @@ spec:
                         description: 'Host must be empty: the agent reaches engines
                           on 127.0.0.1.'
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'tcpSocket.host must be empty: the agent connects
+                            to 127.0.0.1'
+                          rule: self == ''
                       port:
                         anyOf:
                         - type: integer

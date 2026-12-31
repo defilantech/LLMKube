@@ -132,6 +132,15 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		})
 	}
 
+	It("admits an httpGet with scheme HTTP and an explicitly empty host", func() {
+		spec := unstructuredBinarySpec()
+		spec["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/health", "host": "", "scheme": "HTTP"}}
+		spec["lifecycle"] = map[string]any{"postStart": map[string]any{
+			"httpGet": map[string]any{"path": "/warm", "host": "", "scheme": "HTTP"}}}
+		Expect(createUnstructuredMetalRuntime("http-scheme-host", spec)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, newMetalRuntime("http-scheme-host", binarySpec()))).To(Succeed())
+	})
+
 	It("defaults a daemon's apiPrefix to /v1", func() {
 		spec := daemonSpec()
 		spec.Daemon.APIPrefix = ""
@@ -239,6 +248,26 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		{"an exec hook with an empty program", "mr-hook-exec-blank", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: execHandler("", "load")}
 		}, "exec needs a command whose first element, the program, is not empty"},
+		{"an httpGet probe with a host", "mr-probe-http-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
+				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/health", Host: "169.254.169.254"}}
+		}, "httpGet.host must be empty"},
+		{"an httpGet probe over HTTPS", "mr-probe-http-https", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.ReadinessProbe = &inferencev1alpha1.MetalRuntimeProbe{
+				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/health", Scheme: corev1.URISchemeHTTPS}}
+		}, "httpGet.scheme must be HTTP or empty"},
+		{"an httpGet hook with a host", "mr-hook-http-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PostStart: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
+				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/warm", Host: "example.com"}}}
+		}, "httpGet.host must be empty"},
+		{"an httpGet hook over HTTPS", "mr-hook-http-https", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Lifecycle = &inferencev1alpha1.MetalRuntimeLifecycle{PreStop: &inferencev1alpha1.MetalRuntimeLifecycleHandler{
+				HTTPGet: &inferencev1alpha1.MetalRuntimeHTTPGetAction{Path: "/unload", Scheme: corev1.URISchemeHTTPS}}}
+		}, "httpGet.scheme must be HTTP or empty"},
+		{"a tcpSocket probe with a host", "mr-probe-tcp-host", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.StartupProbe = &inferencev1alpha1.MetalRuntimeProbe{
+				TCPSocket: &inferencev1alpha1.MetalRuntimeTCPSocketAction{Host: "10.0.0.1"}}
+		}, "tcpSocket.host must be empty"},
 		{"a zero grace period", "mr-grace-zero", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			zero := int64(0)
 			s.TerminationGracePeriodSeconds = &zero

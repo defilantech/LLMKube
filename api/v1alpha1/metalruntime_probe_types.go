@@ -86,10 +86,12 @@ type MetalRuntimeHTTPGetAction struct {
 	Port *intstr.IntOrString `json:"port,omitempty"`
 
 	// Host must be empty: the agent reaches engines on 127.0.0.1.
+	// +kubebuilder:validation:XValidation:rule="self == ''",message="httpGet.host must be empty: the agent sends the GET to 127.0.0.1"
 	// +optional
 	Host string `json:"host,omitempty"`
 
 	// Scheme must be HTTP or empty.
+	// +kubebuilder:validation:XValidation:rule="self == '' || self == 'HTTP'",message="httpGet.scheme must be HTTP or empty: the agent sends the GET over plain HTTP to 127.0.0.1"
 	// +optional
 	Scheme corev1.URIScheme `json:"scheme,omitempty"`
 
@@ -108,6 +110,7 @@ type MetalRuntimeTCPSocketAction struct {
 	Port *intstr.IntOrString `json:"port,omitempty"`
 
 	// Host must be empty: the agent reaches engines on 127.0.0.1.
+	// +kubebuilder:validation:XValidation:rule="self == ''",message="tcpSocket.host must be empty: the agent connects to 127.0.0.1"
 	// +optional
 	Host string `json:"host,omitempty"`
 }
