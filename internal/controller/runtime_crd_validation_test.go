@@ -73,8 +73,8 @@ var _ = Describe("InferenceService spec.runtime CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
 	})
 
-	It("still rejects a runtime outside the enum", func() {
-		err := k8sClient.Create(ctx, newISvc("rt-bogus", "llama-server"))
+	It("still rejects a runtime that is not a DNS label", func() {
+		err := k8sClient.Create(ctx, newISvc("rt-bogus", "llama_server"))
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.runtime"))
 	})

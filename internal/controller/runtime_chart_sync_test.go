@@ -3,6 +3,7 @@ package controller
 import (
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -10,45 +11,7 @@ import (
 	inferencev1alpha1 "github.com/defilantech/llmkube/api/v1alpha1"
 )
 
-const (
-	runtimeTypesPath  = "../../api/v1alpha1/inferenceservice_types.go"
-	prometheusRuleTpl = "../../charts/llmkube/templates/prometheusrule.yaml"
-)
-
-// runtimeEnumValues returns the runtimes the CRD accepts. The kubebuilder Enum
-// marker is the one place a new runtime must be declared for the API to accept
-// it, so it is the source of truth for "every runtime that can exist".
-func runtimeEnumValues(t *testing.T) []string {
-	t.Helper()
-
-	src, err := os.ReadFile(runtimeTypesPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", runtimeTypesPath, err)
-	}
-
-	lines := strings.Split(string(src), "\n")
-	field := -1
-	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "Runtime string ") {
-			field = i
-			break
-		}
-	}
-	if field < 0 {
-		t.Fatalf("no `Runtime string` field in %s", runtimeTypesPath)
-	}
-
-	// Nearest marker above the field: the file holds several Enums.
-	const marker = "// +kubebuilder:validation:Enum="
-	for i := field; i >= 0; i-- {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, marker) {
-			return strings.Split(strings.TrimPrefix(trimmed, marker), ";")
-		}
-	}
-	t.Fatalf("no Enum marker above the Runtime field in %s", runtimeTypesPath)
-	return nil
-}
+const prometheusRuleTpl = "../../charts/llmkube/templates/prometheusrule.yaml"
 
 // chartRestartRuleContainers returns the container names the chart's
 // llmkube:inference:restarts:rate5m recording rule selects.
@@ -75,7 +38,9 @@ func chartRestartRuleContainers(t *testing.T) []string {
 func TestChartRestartRuleCoversEveryBackend(t *testing.T) {
 	// "" is a valid spec.Runtime and resolves to llamacpp.
 	want := map[string]bool{}
-	for _, runtime := range append(runtimeEnumValues(t), "") {
+	// BuiltInRuntimes is every runtime with a backend; any other name is a
+	// MetalRuntime, which never produces a pod.
+	for _, runtime := range append(slices.Clone(inferencev1alpha1.BuiltInRuntimes), "") {
 		// Metal-agent-only runtimes never produce a pod (validateRuntimePlacement
 		// refuses them off Metal), so they have no container to select.
 		if inferencev1alpha1.IsMetalOnlyRuntime(runtime) {

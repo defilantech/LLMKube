@@ -121,8 +121,8 @@ func TestBuildExecutors_RegistersLlamaCppAlias(t *testing.T) {
 }
 
 // TestMetalAgentServesCRDLlamaCppRuntime is a producer->consumer contract test
-// for the #784 regression. The InferenceService CRD accepts "llamacpp" in its
-// spec.runtime enum (api/v1alpha1/inferenceservice_types.go), and CRs written
+// for the #784 regression. The InferenceService CRD accepts "llamacpp" in
+// spec.runtime (api/v1alpha1/inferenceservice_types.go), and CRs written
 // before the #525 fix carry it persisted from the old CRD default. The
 // in-cluster controller treats it as the canonical llama.cpp runtime
 // (resolveBackend's default). A
@@ -135,7 +135,7 @@ func TestBuildExecutors_RegistersLlamaCppAlias(t *testing.T) {
 // (the exact failure mode of #784, where the agent keyed on "llama-server"
 // while every CR used "llamacpp").
 func TestMetalAgentServesCRDLlamaCppRuntime(t *testing.T) {
-	const crdDefaultRuntime = "llamacpp" // the CRD enum's canonical llama.cpp value
+	const crdDefaultRuntime = "llamacpp" // the CRD's canonical llama.cpp value
 
 	scheme := newTestScheme()
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).Build()

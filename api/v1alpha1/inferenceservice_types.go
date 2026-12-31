@@ -701,9 +701,14 @@ type InferenceServiceSpec struct {
 	// "mlx-server", "omlx", "vllm-swift", "ollama", "tensorfold" (TensorFold,
 	// exact speculative decoding on MLX; serves an MLX model directory). The
 	// agent must have the matching binary configured.
+	// Any other name selects the MetalRuntime of that name in the
+	// InferenceService's namespace, which only a Metal Model can use; it is
+	// refused on any other Model. "llama-server", the metal-agent's own name
+	// for llamacpp, is reserved and is refused off Metal.
 	// No schema default: an unset value must reach the metal-agent as empty so
 	// its --runtime flag applies (#525).
-	// +kubebuilder:validation:Enum=llamacpp;llamacpp-router;personaplex;vllm;tgi;sglang;radiance;generic;mlx-server;omlx;vllm-swift;ollama;tensorfold;dluth
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +optional
 	Runtime string `json:"runtime,omitempty"`
 
