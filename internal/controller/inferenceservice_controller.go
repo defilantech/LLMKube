@@ -1411,6 +1411,19 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 			return nil, replicaCounts{}, nil, nil, err
 		}
 	}
+	if sglangNeedsManagedAdminKey(isvc) {
+		if err := r.ensureSGLangAdminKeySecret(ctx, isvc); err != nil {
+			var unmanaged *sglangAdminKeySecretNotManagedError
+			if errors.As(err, &unmanaged) {
+				log.Info("SGLang admin key Secret was not created by the controller; refusing to use it", "secret", unmanaged.key.String())
+				res, updateErr := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseCreating, modelReady, 0, isvc.Status.Replicas, desiredReplicas, isvc.Status.Endpoint, "",
+					&SchedulingInfo{Status: ReasonSGLangAdminKeySecretNotManaged, Message: unmanaged.Error()})
+				res.RequeueAfter = earliestPositive(res.RequeueAfter, sglangAdminKeySecretNotManagedRequeueAfter)
+				return nil, replicaCounts{}, nil, &res, updateErr
+			}
+			return nil, replicaCounts{}, nil, nil, err
+		}
+	}
 
 	caMissing, err := r.reconcileCACertConfigMap(ctx, isvc, &deployment.Spec.Template.Spec)
 	if err != nil {

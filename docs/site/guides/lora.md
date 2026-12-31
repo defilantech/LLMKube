@@ -92,10 +92,27 @@ hash.
 
 ## SGLang
 
-SGLang keeps its existing behavior: `LoRAAdapter` calls the Service URL's
-`/load_lora_adapter` and `/unload_lora_adapter`, refuses keyed backends with
-`APIKeyUnsupported`, and startup adapters stay available through
+`LoRAAdapter` calls the Service URL's `/load_lora_adapter` and
+`/unload_lora_adapter` endpoints, and startup adapters stay available through
 `spec.sglangConfig.loraAdapters` or `--lora-paths`.
+
+Starting in SGLang v1.0.0, admin routes (including `/load_lora_adapter` and
+`/unload_lora_adapter`) return `403` unless the server has an admin API key
+(`SGLANG_ADMIN_API_KEY` or `--admin-api-key`), independent of `--api-key`:
+
+- When an SGLang `InferenceService` enables LoRA (via `spec.sglangConfig` LoRA
+  fields or `--enable-lora` / `--lora-paths` in `spec.extraArgs`) and does not
+  supply its own admin key, LLMKube creates an owned per-service Secret
+  (`<name>-sglang-admin-key`) with a random token, injects it as
+  `SGLANG_ADMIN_API_KEY`, and uses it in `LoRAAdapter` requests.
+- Non-LoRA SGLang services receive no admin key, keeping SGLang's admin routes
+  disabled (`403`) by default.
+- If you supply `SGLANG_ADMIN_API_KEY` in `spec.env` (literal or
+  `secretKeyRef`) or a literal `--admin-api-key` in `spec.extraArgs`, the
+  controller uses that key (including on services that also set
+  `spec.endpoint.apiKeySecretRef`).
+- A keyed SGLang `InferenceService` with no admin key configured is refused
+  with `APIKeyUnsupported`.
 
 ## ModelRouter adapter-aware placement
 

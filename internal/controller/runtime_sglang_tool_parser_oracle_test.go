@@ -103,7 +103,7 @@ func loadSGLangRegisteredParsers(t *testing.T, release string) map[string]bool {
 	}
 	// Guard the fixture: a truncated capture would make every value look
 	// unregistered, which reads as a code bug rather than a fixture bug.
-	for _, must := range []string{"hermes", "llama3", "qwen25"} {
+	for _, must := range []string{"hermes", "llama3", "qwen"} {
 		if !parsers[must] {
 			t.Fatalf("%s is missing %q; it is not a valid capture of SGLang's tool-call parser registry", path, must)
 		}
@@ -132,6 +132,7 @@ func TestSGLangToolCallParserRegistryMatchesCRDEnum(t *testing.T) {
 		if err := json.Unmarshal(value.Raw, &parser); err != nil {
 			t.Fatalf("decode enum value %s: %v", string(value.Raw), err)
 		}
+		resolved := sglangResolveToolCallParser(parser)
 		reason, message := ValidateSGLangConfig(&inferencev1alpha1.InferenceService{
 			Spec: inferencev1alpha1.InferenceServiceSpec{
 				Runtime:      RuntimeSGLANG,
@@ -140,10 +141,31 @@ func TestSGLangToolCallParserRegistryMatchesCRDEnum(t *testing.T) {
 		})
 		reported := reason == "ToolCallParserUnsupported"
 		switch {
-		case registered[parser] && reported:
-			t.Errorf("%s is registered in SGLang %s but reported as unsupported: %q", parser, sglangRelease, message)
-		case !registered[parser] && !reported:
-			t.Errorf("%s is not registered in SGLang %s but not reported (reason=%q); SGLang exits at startup on it", parser, sglangRelease, reason)
+		case registered[resolved] && reported:
+			t.Errorf("%s (resolved %s) is registered in SGLang %s but reported as unsupported: %q", parser, resolved, sglangRelease, message)
+		case !registered[resolved] && !reported:
+			t.Errorf("%s (resolved %s) is not registered in SGLang %s but not reported (reason=%q); SGLang exits at startup on it", parser, resolved, sglangRelease, reason)
+		}
+	}
+}
+
+// TestSGLangToolCallParserAliasesRegisteredAcrossReleases pins the backward
+// compatibility translation (#2776): every removed alias remaps to a canonical
+// parser that v1.0.1 and the older pinned releases all register, so existing
+// CRs keep booting on default and pinned images alike.
+func TestSGLangToolCallParserAliasesRegisteredAcrossReleases(t *testing.T) {
+	for _, release := range []string{"v0.5.15.post1", "v0.5.22", sglangRelease} {
+		registered := loadSGLangRegisteredParsers(t, release)
+		for alias, canonical := range sglangRemovedToolCallParserAliases {
+			if !registered[canonical] {
+				t.Errorf("%s does not register canonical target %q for alias %q", release, canonical, alias)
+			}
+		}
+	}
+	current := loadSGLangRegisteredParsers(t, sglangRelease)
+	for alias := range sglangRemovedToolCallParserAliases {
+		if current[alias] {
+			t.Errorf("%s still registers %q; alias map entry is stale", sglangRelease, alias)
 		}
 	}
 }
@@ -154,7 +176,7 @@ func TestSGLangToolCallParserRegistryMatchesCRDEnum(t *testing.T) {
 // the advice names parsers the pinned one does register. An image bump needs no
 // handling here; the fixture filename already fails to open.
 func TestSGLangToolCallParserAdviceMatchesPinnedRelease(t *testing.T) {
-	for _, release := range []string{"v0.5.15.post1", sglangRelease} {
+	for _, release := range []string{"v0.5.15.post1", "v0.5.22", sglangRelease} {
 		registered := loadSGLangRegisteredParsers(t, release)
 		for _, parser := range []string{"qwen3", "functionary"} {
 			if registered[parser] {
@@ -163,7 +185,7 @@ func TestSGLangToolCallParserAdviceMatchesPinnedRelease(t *testing.T) {
 		}
 	}
 	registered := loadSGLangRegisteredParsers(t, sglangRelease)
-	for _, parser := range []string{"qwen25", "qwen3_coder"} {
+	for _, parser := range []string{"qwen", "qwen3_coder"} {
 		if !registered[parser] {
 			t.Errorf("%s does not register %s, which the qwen3 advice names", sglangRelease, parser)
 		}
@@ -176,12 +198,12 @@ func TestSGLangToolCallParserMessage(t *testing.T) {
 	// Literal on purpose. The message is formatted from sglangRelease, so
 	// comparing its release token to sglangRelease moves both sides together
 	// on a bump and the check could never fail.
-	const wantRelease = "v0.5.22"
+	const wantRelease = "v1.0.1"
 	cases := []struct {
 		parser string
 		wants  []string
 	}{
-		{parser: "qwen3", wants: []string{"qwen3", "qwen25", "qwen3_coder", "Qwen3.5"}},
+		{parser: "qwen3", wants: []string{"qwen3", "Use qwen ", "qwen3_coder", "Qwen3.5"}},
 		{parser: "functionary", wants: []string{"functionary", "Leave it unset"}},
 	}
 	for _, tc := range cases {

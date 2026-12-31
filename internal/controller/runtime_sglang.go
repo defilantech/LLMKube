@@ -48,16 +48,33 @@ const ConditionSGLangSpecValid = "SGLangSpecValid"
 
 // sglangInvalidAttentionBackend is a value the attentionBackend enum admits
 // that SGLang rejects: it is not among SGLang's --attention-backend choices in
-// any release checked (v0.4.6, v0.5.0, v0.5.12, v0.5.15, v0.5.22).
+// any release checked (v0.4.6, v0.5.0, v0.5.12, v0.5.15, v0.5.22, v1.0.1).
 const sglangInvalidAttentionBackend = "flash_attn"
 
-// sglangRemovedAttentionBackends are enum values SGLang accepted through
-// v0.5.19 and removed from its --attention-backend choices in v0.5.20, so the
-// default image rejects them while an older pinned image still runs them
-// (#2213). The value maps to a replacement worth naming in the condition.
-var sglangRemovedAttentionBackends = map[string]string{
-	"cutlass_mla":           "trtllm_mla, cutedsl_mla or flashmla on Blackwell",
-	"dual_chunk_flash_attn": "leave it unset to let SGLang choose",
+type sglangRemovedAttentionBackend struct {
+	removedIn string
+	olderNote string
+	instead   string
+}
+
+// sglangRemovedAttentionBackends are enum values earlier SGLang releases
+// accepted and later releases removed from --attention-backend choices, so the
+// default image rejects them (#2213, #2776).
+var sglangRemovedAttentionBackends = map[string]sglangRemovedAttentionBackend{
+	"cutlass_mla": {
+		removedIn: "v0.5.20",
+		olderNote: "It still runs on an image at v0.5.19 or older, such as lmsysorg/sglang:v0.5.19-cu129 set in spec.image; otherwise use ",
+		instead:   "trtllm_mla, cutedsl_mla or flashmla on Blackwell",
+	},
+	"dual_chunk_flash_attn": {
+		removedIn: "v0.5.20",
+		olderNote: "It still runs on an image at v0.5.19 or older, such as lmsysorg/sglang:v0.5.19-cu129 set in spec.image; otherwise use ",
+		instead:   "leave it unset to let SGLang choose",
+	},
+	"tokenspeed_mla": {
+		removedIn: "v1.0.0",
+		instead:   "cutedsl_mla (with --kv-cache-dtype fp8_e4m3), or leave it unset to let SGLang choose",
+	},
 }
 
 // sglangRelease is the release both default images pin. The tool-call parser
@@ -65,35 +82,38 @@ var sglangRemovedAttentionBackends = map[string]string{
 // constant, and the parser fixture is named after it, so a bump that forgets to
 // regenerate the fixture fails to open its oracle instead of shipping a stale
 // claim (#2219).
-const sglangRelease = "v0.5.22"
+const sglangRelease = "v1.0.1"
 
 // sglangUnsupportedToolCallParsers are toolCallParser values no release checked
 // registers, so --tool-call-parser exits at argument parsing with an
 // invalid-choice error. They stay in the enum so objects written against
 // earlier LLMKube releases remain valid, and SGLangSpecValid reports them. The
 // value is the advice the message gives. The captures behind the check are
-// testdata/sglang-tool-call-parsers-v0.5.15.post1.txt and
-// testdata/sglang-tool-call-parsers-v0.5.22.txt; the values are also absent from
+// testdata/sglang-tool-call-parsers-v0.5.15.post1.txt,
+// testdata/sglang-tool-call-parsers-v0.5.22.txt, and
+// testdata/sglang-tool-call-parsers-v1.0.1.txt; the values are also absent from
 // v0.4.9, v0.5.5.post1, v0.5.12, v0.5.19 and v0.5.20, checked by hand.
 var sglangUnsupportedToolCallParsers = map[string]string{
-	"qwen3":       "Use qwen25 for Qwen3 models, or qwen3_coder for Qwen3-Coder and for Qwen3.5 or newer",
+	"qwen3":       "Use qwen for Qwen3 models, or qwen3_coder for Qwen3-Coder and for Qwen3.5 or newer",
 	"functionary": "Leave it unset, or name the tool-call parser SGLang registers for your model family",
 }
 
 // sglangCUDAImage pins the newest stable SGLang CUDA image (verified
-// 2026-10-24 via github.com/sgl-project/sglang/releases and Docker Hub,
-// published for amd64 and arm64). It is a CUDA 13 build, so it needs the
-// R580 driver branch or newer, the same floor as the vLLM default. SGLang
-// stopped publishing -cu129 images at v0.5.20, and R570 reached end of life
-// in February 2026; nodes still on R570 can pin
-// lmsysorg/sglang:v0.5.19-cu129 via runtimeImages.sglang or spec.image
-// (#2213). Blackwell is a first-class SGLang target (SM100 CuteDSL kernels
-// since v0.5.14, Blackwell MLA backend since v0.5.12).
-const sglangCUDAImage = "lmsysorg/sglang:" + sglangRelease + "-cu130"
+// 2026-12-31 via github.com/sgl-project/sglang/releases and Docker Hub,
+// published for amd64 and arm64). v1.0.0+ fixes CVE-2026-15978 (unauthenticated
+// distributed weight-transfer endpoints) and CVE-2026-15977 (/server_info API
+// key disclosure) (#2776). v1.0.1 ships PyTorch 2.15 for CUDA 13.4 under the
+// bare version tag; hosts still on CUDA 13.0 / R580 drivers can pin
+// lmsysorg/sglang:v1.0.0-cu130 via runtimeImages.sglang or spec.image while
+// keeping both security fixes. Blackwell is a first-class SGLang target (SM100
+// CuteDSL kernels since v0.5.14, Blackwell MLA backend since v0.5.12).
+const sglangCUDAImage = "lmsysorg/sglang:" + sglangRelease
 
 // sglangROCmImage is the AMD ROCm variant. Selected by resolveRuntimeImage
-// when model.Spec.Hardware.GPU.Vendor == "amd".
-const sglangROCmImage = "lmsysorg/sglang:" + sglangRelease + "-rocm720-mi30x"
+// when model.Spec.Hardware.GPU.Vendor == "amd". SGLang moved AMD images from
+// lmsysorg/sglang to lmsysorg/sglang-rocm in v1.0.1; keeping -rocm720-mi30x
+// preserves the ROCm 7.2.0 host baseline (#2776).
+const sglangROCmImage = "lmsysorg/sglang-rocm:" + sglangRelease + "-rocm720-mi30x"
 
 // SGLangBackend generates container configuration for the SGLang inference
 // server (https://github.com/sgl-project/sglang).
@@ -258,11 +278,16 @@ func ValidateSGLangConfig(isvc *inferencev1alpha1.InferenceService) (reason, mes
 			"spec.sglangConfig.attentionBackend flash_attn is not an SGLang attention backend; SGLang exits at startup with an invalid-choice error. Use fa3 on Hopper, trtllm_mha or flashinfer on Blackwell, or leave it unset to let SGLang choose"
 	}
 	// Informational like the rest of this condition: the flag still renders,
-	// because a service pinned to an image at v0.5.19 or older runs it fine.
-	if instead, removed := sglangRemovedAttentionBackends[cfg.AttentionBackend]; removed {
+	// because a service pinned to an older image may still accept it.
+	if info, removed := sglangRemovedAttentionBackends[cfg.AttentionBackend]; removed {
+		if info.olderNote != "" {
+			return "AttentionBackendRemoved",
+				fmt.Sprintf("spec.sglangConfig.attentionBackend %s was removed in SGLang %s; the default image exits at startup with an invalid-choice error. %s%s",
+					cfg.AttentionBackend, info.removedIn, info.olderNote, info.instead)
+		}
 		return "AttentionBackendRemoved",
-			fmt.Sprintf("spec.sglangConfig.attentionBackend %s was removed in SGLang v0.5.20; the default image exits at startup with an invalid-choice error. It still runs on an image at v0.5.19 or older, such as lmsysorg/sglang:v0.5.19-cu129 set in spec.image; otherwise use %s",
-				cfg.AttentionBackend, instead)
+			fmt.Sprintf("spec.sglangConfig.attentionBackend %s was removed in SGLang %s; the default image exits at startup with an invalid-choice error. Use %s",
+				cfg.AttentionBackend, info.removedIn, info.instead)
 	}
 	// The ordering invariant: a value that keeps the pod from starting outranks
 	// one that only skips flags, so this sits after the attention-backend
@@ -368,11 +393,12 @@ func (b *SGLangBackend) IdleProbe(_ *inferencev1alpha1.InferenceService, client 
 	}
 }
 
-// BuildEnv returns HF_TOKEN from SGLangConfig.HFTokenSecretRef when set, plus
-// the endpoint API key under sglangAPIKeyEnv (SGLang reads HF_TOKEN from the
+// BuildEnv returns HF_TOKEN from SGLangConfig.HFTokenSecretRef when set, the
+// endpoint API key under sglangAPIKeyEnv (SGLang reads HF_TOKEN from the
 // environment to authenticate gated-model downloads from HuggingFace Hub; the
 // API key has no SGLang-native env var, so the launcher writes it to a config
-// file before replacing itself with SGLang).
+// file before replacing itself with SGLang), and the managed SGLANG_ADMIN_API_KEY
+// Secret when LoRA is enabled without a user-provided admin key.
 func (b *SGLangBackend) BuildEnv(isvc *inferencev1alpha1.InferenceService) []corev1.EnvVar {
 	var env []corev1.EnvVar
 	cfg := isvc.Spec.SGLangConfig
@@ -384,6 +410,12 @@ func (b *SGLangBackend) BuildEnv(isvc *inferencev1alpha1.InferenceService) []cor
 	}
 	if ref := endpointAPIKeyRef(isvc); ref != nil {
 		env = append(env, apiKeyEnvVar(sglangAPIKeyEnv, ref))
+	}
+	if sglangNeedsManagedAdminKey(isvc) {
+		env = append(env, apiKeyEnvVar(sglangAdminAPIKeyEnv, &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: sglangAdminKeySecretName(isvc.Name)},
+			Key:                  sglangAdminAPIKeySecretKey,
+		}))
 	}
 	return env
 }

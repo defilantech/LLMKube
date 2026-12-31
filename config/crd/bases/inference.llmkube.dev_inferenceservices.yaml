@@ -6222,9 +6222,9 @@ spec:
                       v0.5.19. flash_attn is not one (SGLang exits with an invalid-choice
                       error); it stays accepted so existing objects remain valid, and the
                       SGLangSpecValid condition reports it. SGLang v0.5.20 removed cutlass_mla
-                      and dual_chunk_flash_attn: the default image rejects them, they stay
-                      accepted for a service pinned to an older image, and the same condition
-                      reports them. Maps to SGLang --attention-backend flag.
+                      and dual_chunk_flash_attn, and v1.0.0 removed tokenspeed_mla: the default
+                      image rejects them, they stay accepted for existing objects, and the same
+                      condition reports them. Maps to SGLang --attention-backend flag.
                     enum:
                     - triton
                     - torch_native
@@ -6579,16 +6579,19 @@ spec:
                       ToolCallParser selects the tool-call extraction format. For agentic
                       tool-loop workloads. Maps to SGLang --tool-call-parser flag.
 
-                      glm and glm45 both select the GLM-4.5/4.7 MoE detector; SGLang
-                      v0.5.15.post1 also logs a deprecation warning for a passed glm45 and
-                      rewrites it to glm (server_args.py), so either spelling works. qwen3 and
-                      functionary are kept for objects written against earlier LLMKube
-                      releases: no SGLang release checked registers either, so the server
-                      exits at startup with an invalid-choice error, and SGLangSpecValid
-                      reports them with reason ToolCallParserUnsupported. qwen25 covers Qwen3
-                      models; qwen3_coder covers Qwen3-Coder and Qwen3.5 or newer.
+                      qwen covers Qwen2.5 and Qwen3 models; glm covers GLM-4.5/4.7 MoE models.
+                      SGLang v1.0.0 removed the deprecated qwen25 and glm45 aliases; LLMKube
+                      keeps them in the enum so existing objects stay valid and translates them
+                      to qwen and glm when rendering --tool-call-parser (both canonical names
+                      also work on v0.5.15.post1 and v0.5.22). qwen3 and functionary are kept
+                      for objects written against earlier LLMKube releases: no SGLang release
+                      checked registers either, so the server exits at startup with an
+                      invalid-choice error, and SGLangSpecValid reports them with reason
+                      ToolCallParserUnsupported. For Qwen3-Coder and Qwen3.5 or newer, pass
+                      --tool-call-parser qwen3_coder via spec.extraArgs.
                     enum:
                     - llama3
+                    - qwen
                     - qwen3
                     - qwen25
                     - hermes
