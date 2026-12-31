@@ -78,8 +78,8 @@ brew install defilantech/tap/llmkube defilantech/tap/llmkube-metal-agent
 ```
 
 This installs the signed `llmkube-metal-agent`, the `llmkube` CLI and
-`llama.cpp`. Name both: the agent cask does not depend on the CLI formula. The
-cask does not start the agent; joining does. Homebrew installs the latest
+`llama.cpp`. Name both: the agent formula does not depend on the CLI formula.
+Installing does not start the agent; joining does. Homebrew installs the latest
 release, and `helm repo update` above makes the operator the latest too; check
 with `llmkube-metal-agent --version` and `helm list -n llmkube-system`.
 
@@ -240,13 +240,15 @@ still exist.
 kubectl delete -f phi-4-mini.yaml       # the agent stops the engine
 llmkube metal leave                     # stops the agent, removes its plist and credentials
 llmkube metal remove mac -n metal       # revokes the Mac in the cluster
-brew uninstall --zap --cask llmkube-metal-agent
-brew uninstall llmkube
+brew uninstall llmkube-metal-agent llmkube
+rm -rf ~/Library/Application\ Support/llmkube/metal-agent ~/Library/Logs/llmkube
 container cluster delete --name llmkube
 ```
 
-`brew uninstall --zap` on its own leaves running engines behind with their
-models in memory. Downloaded models stay in
+Deleting the agent's state before `leave` leaves running engines behind with
+their models in memory. With the cask instead of the formula,
+`brew uninstall --zap --cask llmkube-metal-agent` deletes the binary, the
+state and the logs. Downloaded models stay in
 `~/Library/Application Support/llmkube/models`; delete that folder to get the
 space back.
 
