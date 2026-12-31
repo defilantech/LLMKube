@@ -99,11 +99,17 @@ spec:
                     description: |-
                       APIPrefix is the path the daemon serves its OpenAI-compatible routes
                       under. The agent's ingress forwards each allowed /v1/<route> to
-                      <apiPrefix>/<route>, so clients and the router keep using /v1.
+                      <apiPrefix>/<route>, so clients and the router keep using /v1. Its
+                      segments cannot be . or .. (the current or the parent directory).
                     maxLength: 128
                     minLength: 2
                     pattern: ^(/[A-Za-z0-9._~-]+)+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: 'apiPrefix cannot have . or .. segments: a dirty prefix
+                        would forward requests somewhere other than what admission
+                        checked'
+                      rule: '!self.split(''/'').exists(s, s == ''.'' || s == ''..'')'
                   port:
                     description: Port is the daemon's port on 127.0.0.1.
                     format: int32

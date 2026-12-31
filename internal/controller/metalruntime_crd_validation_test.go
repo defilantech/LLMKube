@@ -118,6 +118,20 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
 	})
 
+	for _, tc := range []struct{ name, apiPrefix string }{
+		{"daemon-prefix-v1", "/v1"},
+		{"daemon-prefix-dotted-name", "/api.v2"},
+		{"daemon-prefix-dots-in-name", "/v1/..x/x.."},
+	} {
+		It("admits the apiPrefix "+tc.apiPrefix, func() {
+			spec := daemonSpec()
+			spec.Daemon.APIPrefix = tc.apiPrefix
+			mr := newMetalRuntime(tc.name, spec)
+			Expect(k8sClient.Create(ctx, mr)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, mr)).To(Succeed())
+		})
+	}
+
 	It("defaults a daemon's apiPrefix to /v1", func() {
 		spec := daemonSpec()
 		spec.Daemon.APIPrefix = ""
@@ -272,6 +286,15 @@ var _ = Describe("MetalRuntime CRD validation", func() {
 		{"an apiPrefix ending in /", "daemon-prefix-slash", func(s *inferencev1alpha1.MetalRuntimeSpec) {
 			s.Daemon.APIPrefix = "/inference/v1/"
 		}, "spec.daemon.apiPrefix"},
+		{"an apiPrefix of /..", "daemon-prefix-dotdot", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Daemon.APIPrefix = "/.."
+		}, "apiPrefix cannot have . or .. segments"},
+		{"an apiPrefix with a .. segment", "daemon-prefix-dotdot-mid", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Daemon.APIPrefix = "/v1/../x"
+		}, "apiPrefix cannot have . or .. segments"},
+		{"an apiPrefix with a . segment", "daemon-prefix-dot", func(s *inferencev1alpha1.MetalRuntimeSpec) {
+			s.Daemon.APIPrefix = "/v1/./x"
+		}, "apiPrefix cannot have . or .. segments"},
 	} {
 		It("rejects "+tc.desc, func() {
 			spec := daemonSpec()

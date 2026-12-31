@@ -129,11 +129,13 @@ type MetalRuntimeDaemon struct {
 
 	// APIPrefix is the path the daemon serves its OpenAI-compatible routes
 	// under. The agent's ingress forwards each allowed /v1/<route> to
-	// <apiPrefix>/<route>, so clients and the router keep using /v1.
+	// <apiPrefix>/<route>, so clients and the router keep using /v1. Its
+	// segments cannot be . or .. (the current or the parent directory).
 	// +kubebuilder:default="/v1"
 	// +kubebuilder:validation:MinLength=2
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^(/[A-Za-z0-9._~-]+)+$`
+	// +kubebuilder:validation:XValidation:rule="!self.split('/').exists(s, s == '.' || s == '..')",message="apiPrefix cannot have . or .. segments: a dirty prefix would forward requests somewhere other than what admission checked"
 	// +optional
 	APIPrefix string `json:"apiPrefix,omitempty"`
 }
