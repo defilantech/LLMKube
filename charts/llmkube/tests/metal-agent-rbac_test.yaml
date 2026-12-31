@@ -90,7 +90,7 @@ tests:
         documentIndex: 5
       # The foreground audit grants: InferenceService get/list, its status, the
       # referenced Model, Service/EndpointSlice publication, legacy Endpoints
-      # reaping, Events, the relay token Secret.
+      # reaping, Events, the relay token Secret, MetalRuntime list.
       - contains:
           path: rules
           content:
@@ -105,9 +105,16 @@ tests:
             resources: ["secrets"]
             verbs: ["get"]
         documentIndex: 1
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["inference.llmkube.dev"]
+            resources: ["metalruntimes"]
+            verbs: ["list"]
+        documentIndex: 1
       - lengthEqual:
           path: rules
-          count: 8
+          count: 9
         documentIndex: 1
 
   - it: installs the identity into every occurrence of a namespace only once
@@ -199,9 +206,16 @@ tests:
               name: llmkube-metal-agent
               namespace: llmkube-system
         documentIndex: 2
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["inference.llmkube.dev"]
+            resources: ["metalruntimes"]
+            verbs: ["list"]
+        documentIndex: 1
       - lengthEqual:
           path: rules
-          count: 8
+          count: 9
         documentIndex: 1
 
   # create: false must not render a ServiceAccount in either scope, and must
