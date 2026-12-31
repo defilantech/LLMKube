@@ -126,9 +126,26 @@ func sglangAppendEnablePrefixCaching(args []string, enabled *bool, extraArgs []s
 	return args
 }
 
+// sglangRemovedToolCallParserAliases maps --tool-call-parser aliases SGLang
+// v1.0.0 removed onto the canonical names it registers (#2776). Both canonical
+// names were already aliases for the same detectors in v0.5.15.post1 and
+// v0.5.22, so translating them keeps existing CRs booting on v1.0.1 and on
+// older pinned images alike.
+var sglangRemovedToolCallParserAliases = map[string]string{
+	"qwen25": "qwen",
+	"glm45":  "glm",
+}
+
+func sglangResolveToolCallParser(parser string) string {
+	if canonical, ok := sglangRemovedToolCallParserAliases[parser]; ok {
+		return canonical
+	}
+	return parser
+}
+
 func sglangAppendToolCallParser(args []string, parser string) []string {
 	if parser != "" {
-		return append(args, "--tool-call-parser", parser)
+		return append(args, "--tool-call-parser", sglangResolveToolCallParser(parser))
 	}
 	return args
 }

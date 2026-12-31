@@ -148,13 +148,12 @@ How LLMKube wires the key:
   appears in neither the pod spec nor the OS process arguments. An existing
   `--config` in `extraArgs` is merged, with this Secret supplying `api-key`
   and explicit CLI flags retaining precedence. Images must support SGLang's
-  YAML `--config` option (checked in the pinned v0.5.15.post1 and v0.5.22).
-  **The startup log remains sensitive:** SGLang 0.5.19 prints the parsed
-  `api_key` among its server arguments even when loaded from a config file.
-  Treat pod logs and downstream copies (Loki, SIEM, backups) as credentials.
-  Upstream must redact both `api_key` and `admin_api_key` to close that
-  exposure; remaining work is tracked in
-  [LLMKube #2054](https://github.com/defilantech/LLMKube/issues/2054).
+  YAML `--config` option (checked in v0.5.15.post1, v0.5.22, and the pinned
+  v1.0.1). SGLang v1.0.0+ redacts `api_key` and `admin_api_key` from
+  `/server_info`, startup logs, and `launch_command` (CVE-2026-15977); if you
+  pin an older SGLang image below v1.0.0, treat pod logs, `/server_info`, and
+  downstream log copies (Loki, SIEM, backups) as credentials and rotate keys
+  previously exposed.
   vLLM does not have this command-line/log exposure. After upgrading LLMKube,
   keyed SGLang pods restart to adopt the config-file launch path; rotate keys
   previously passed on the command line or shipped to log storage.
@@ -1175,14 +1174,19 @@ LLMKube:
 - `apiKeySecretRef` cannot be combined with `spec.endpoint.gateway.enabled`;
   admission rejects it. The Envoy AI Gateway resources LLMKube generates do
   not forward the key, so every request through the gateway would get 401.
-- **LoRAAdapter refuses keyed SGLang backends.** SGLang guards its adapter load and
-  unload endpoints with the key, and the LoRAAdapter controller does not send it
-  to SGLang. A LoRAAdapter that targets a keyed SGLang InferenceService reports
-  `Loaded=False` with reason `APIKeyUnsupported` and never calls SGLang. Load
-  adapters at startup instead (SGLang `--lora-paths` in `spec.extraArgs`), or
-  remove the key. vLLM adapter requests do send the bearer key: the controller
-  resolves it from `spec.endpoint.apiKeySecretRef`, a literal or Secret-backed
-  `VLLM_API_KEY` in `spec.env`, or a literal `--api-key` in `spec.extraArgs`.
+- **LoRAAdapter authentication on SGLang.** On SGLang v1.0.0+, `/load_lora_adapter`
+  and `/unload_lora_adapter` require an admin key (`SGLANG_ADMIN_API_KEY` or
+  `--admin-api-key`), independent of `--api-key`. When an SGLang
+  InferenceService enables LoRA without a user-provided admin key, LLMKube
+  generates an owned per-service Secret (`<name>-sglang-admin-key`) and injects
+  it as `SGLANG_ADMIN_API_KEY`; the LoRAAdapter controller sends that admin key
+  (or a user-configured `SGLANG_ADMIN_API_KEY` / `--admin-api-key`) as a bearer
+  token even when `spec.endpoint.apiKeySecretRef` is also set. A keyed SGLang
+  InferenceService with no admin key configured is still refused with
+  `Loaded=False` and reason `APIKeyUnsupported`. vLLM adapter requests send the
+  endpoint bearer key, resolved from `spec.endpoint.apiKeySecretRef`, a literal
+  or Secret-backed `VLLM_API_KEY` in `spec.env`, or a literal `--api-key` in
+  `spec.extraArgs`.
 - **ModelRouter does not forward the key yet.** A
   [ModelRouter](../concepts/model-router) with a backend whose InferenceService
   requires an API key reports reason `BackendAPIKeyUnsupported`, naming the

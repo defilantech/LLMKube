@@ -70,13 +70,15 @@ spec:
     attentionBackend: flashinfer
 ```
 
-**On a 580-branch (or newer) driver, also use the CUDA 13 image and FlashInfer
+**On a CUDA 13 driver, also use the CUDA 13 image and FlashInfer
 linear-attention prefill.** FlashInfer's linear-attention prefill kernel on
-Blackwell needs CUDA 13. LLMKube's default SGLang image has been the CUDA 13
-`v0.5.22-cu130` build since #2213, so on a current release only the attention
-flags are needed. On an older release whose default is `-cu129`, also set a
-`-cu130` image fleet-wide with the chart value `runtimeImages.sglang`, or per
-service:
+Blackwell needs CUDA 13. LLMKube's default SGLang image is `lmsysorg/sglang:v1.0.1`
+(CUDA 13.4; hosts on CUDA 13.0 / R580 drivers can pin
+`lmsysorg/sglang:v1.0.0-cu130` via `runtimeImages.sglang` or `spec.image` while
+keeping the CVE-2026-15978 and CVE-2026-15977 fixes), so on a current release
+only the attention flags are needed. On an older release whose default is
+`-cu129`, also set a CUDA 13 image fleet-wide with the chart value
+`runtimeImages.sglang`, or per service:
 
 ```yaml
 spec:
@@ -91,9 +93,9 @@ spec:
 
 `attentionBackend` accepts SGLang's `--attention-backend` choices, including
 the Blackwell-native `trtllm_mha`, `trtllm_mla`, `cutedsl_mla` and `fa4`.
-`cutlass_mla` was removed in SGLang v0.5.20, so the default image rejects it;
-it still runs on an image at v0.5.19 or older, and the `SGLangSpecValid`
-condition says so.
+`cutlass_mla` was removed in SGLang v0.5.20 and `tokenspeed_mla` was removed in
+SGLang v1.0.0, so the default image rejects them; the `SGLangSpecValid`
+condition reports removed choices.
 
 ## Not yet measured
 

@@ -87,14 +87,14 @@ const loraAdapterFinalizer = "loraadapter.inference.llmkube.dev/finalizer"
 
 // SGLangAdapterClient is the surface LoRAAdapterReconciler uses to talk
 // to SGLang's /load_lora_adapter and /unload_lora_adapter HTTP
-// endpoints (no /v1 prefix, singular `lora_adapter`, as of SGLang
-// v0.5.15 — see
-// https://github.com/sgl-project/sglang/blob/v0.5.15/python/sglang/srt/entrypoints/http_server.py).
+// endpoints (no /v1 prefix, singular `lora_adapter`). Requests carry
+// `Authorization: Bearer <adminKey>` when adminKey is non-empty, which
+// SGLang v1.0.0+ requires for admin routes (#2776).
 // The production wiring builds one with NewSGLangAdapterClient over an
 // http.Client; tests inject a fake in package-internal _test.go files.
 type SGLangAdapterClient interface {
-	LoadAdapter(ctx context.Context, baseURL, name, path string) error
-	UnloadAdapter(ctx context.Context, baseURL, name string) error
+	LoadAdapter(ctx context.Context, baseURL, adminKey, name, path string) error
+	UnloadAdapter(ctx context.Context, baseURL, adminKey, name string) error
 }
 
 // sglangAdapterClient is the default HTTP-backed implementation. It is
@@ -110,17 +110,17 @@ func NewSGLangAdapterClient(c *http.Client) SGLangAdapterClient {
 	return &sglangAdapterClient{httpClient: c}
 }
 
-func (c *sglangAdapterClient) LoadAdapter(ctx context.Context, baseURL, name, path string) error {
-	return c.postJSON(ctx, baseURL+"/load_lora_adapter",
+func (c *sglangAdapterClient) LoadAdapter(ctx context.Context, baseURL, adminKey, name, path string) error {
+	return c.postJSON(ctx, baseURL+"/load_lora_adapter", adminKey,
 		map[string]string{"lora_name": name, "lora_path": path})
 }
 
-func (c *sglangAdapterClient) UnloadAdapter(ctx context.Context, baseURL, name string) error {
-	return c.postJSON(ctx, baseURL+"/unload_lora_adapter",
+func (c *sglangAdapterClient) UnloadAdapter(ctx context.Context, baseURL, adminKey, name string) error {
+	return c.postJSON(ctx, baseURL+"/unload_lora_adapter", adminKey,
 		map[string]string{"lora_name": name})
 }
 
-func (c *sglangAdapterClient) postJSON(ctx context.Context, url string, body map[string]string) error {
+func (c *sglangAdapterClient) postJSON(ctx context.Context, url, adminKey string, body map[string]string) error {
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal request: %w", err)
@@ -130,6 +130,9 @@ func (c *sglangAdapterClient) postJSON(ctx context.Context, url string, body map
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if adminKey != "" {
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("post %s: %w", url, err)
@@ -331,12 +334,25 @@ func (r *LoRAAdapterReconciler) reconcileLoad(ctx context.Context, logc ctrlLog,
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, adapter)
 	}
 
-	// SGLang guards /load_lora_adapter with the API key and this controller
-	// sends none, so the call could only get 401. Refuse instead of retrying.
-	if inferenceServiceRequiresAPIKey(isvc) {
+	// SGLang v1.0.0+ gates /load_lora_adapter on --admin-api-key (independent
+	// of --api-key). Pre-1.0 SGLang guarded it with --api-key and this
+	// controller sends no endpoint key, so refuse keyed services that have no
+	// admin key configured instead of retrying 401s.
+	adminKey, adminKeyConfigured, adminErr := resolveSGLangAdminKey(ctx, r.Client, isvc)
+	if adminErr != nil {
+		msg := fmt.Sprintf("cannot authenticate to InferenceService/%s/%s: %v", isvc.Namespace, isvc.Name, adminErr)
+		r.setCondition(adapter, LoRAConditionAvailable, metav1.ConditionFalse,
+			LoRAReasonAPIKeyUnsupported, msg)
+		r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
+			LoRAReasonAPIKeyUnsupported, msg)
+		r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
+			LoRAReasonAPIKeyUnsupported, msg)
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, adapter)
+	}
+	if !adminKeyConfigured && inferenceServiceRequiresAPIKey(isvc) {
 		msg := fmt.Sprintf("referenced InferenceService/%s/%s requires an API key and the LoRAAdapter "+
-			"controller does not send one, so SGLang would answer 401; load the adapter at startup "+
-			"(SGLang --lora-paths in extraArgs) or remove the key", isvc.Namespace, isvc.Name)
+			"controller does not send one, so SGLang would answer 401; configure SGLANG_ADMIN_API_KEY "+
+			"(on SGLang v1.0.0+), load the adapter at startup (SGLang --lora-paths in extraArgs), or remove the key", isvc.Namespace, isvc.Name)
 		r.setCondition(adapter, LoRAConditionAvailable, metav1.ConditionFalse,
 			LoRAReasonAPIKeyUnsupported, msg)
 		r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
@@ -372,7 +388,7 @@ func (r *LoRAAdapterReconciler) reconcileLoad(ctx context.Context, logc ctrlLog,
 		return ctrl.Result{}, r.Status().Update(ctx, adapter)
 	}
 
-	if err := r.AdapterClient.LoadAdapter(ctx, baseURL, adapter.Spec.Name, adapter.Spec.Path); err != nil {
+	if err := r.AdapterClient.LoadAdapter(ctx, baseURL, adminKey, adapter.Spec.Name, adapter.Spec.Path); err != nil {
 		logc.Error(err, "sglang /load_lora_adapter failed")
 		r.setCondition(adapter, LoRAConditionAvailable, metav1.ConditionTrue,
 			LoRAReasonReconcileSuccess, "InferenceService exists and is sglang")
@@ -414,22 +430,29 @@ func (r *LoRAAdapterReconciler) reconcileDelete(ctx context.Context, logc ctrlLo
 		return ctrl.Result{}, fmt.Errorf("get InferenceService: %w", err)
 	}
 
-	// A keyed SGLang guards /unload_lora_adapter too, and the load path refuses
-	// keyed backends, so this controller has loaded nothing there to unload.
+	// A keyed SGLang without an admin key guards /unload_lora_adapter too, and
+	// the load path refuses such backends, so this controller has loaded
+	// nothing there to unload. When an admin key is configured, send it.
 	switch loraAdapterRuntime(isvc) {
 	case RuntimeSGLANG:
-		if isvc.Status.Endpoint != "" && !inferenceServiceRequiresAPIKey(isvc) {
-			baseURL, err := r.URLResolver(ctx, r.Client, isvc)
-			if err == nil {
-				if unloadErr := r.AdapterClient.UnloadAdapter(ctx, baseURL, adapter.Spec.Name); unloadErr != nil {
-					// best-effort: log and drop the finalizer anyway.
-					logc.Error(unloadErr, "sglang /unload_lora_adapter failed; dropping finalizer",
-						"loraAdapter", adapter.Name)
-					r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
-						LoRAReasonUnloadUnsuccessful, unloadErr.Error())
-					r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
-						LoRAReasonUnloadUnsuccessful, unloadErr.Error())
-					_ = r.Status().Update(ctx, adapter)
+		if isvc.Status.Endpoint != "" {
+			adminKey, adminKeyConfigured, adminErr := resolveSGLangAdminKey(ctx, r.Client, isvc)
+			if adminErr != nil {
+				logc.Error(adminErr, "cannot resolve SGLang admin key for unload; skipping",
+					"loraAdapter", adapter.Name)
+			} else if adminKeyConfigured || !inferenceServiceRequiresAPIKey(isvc) {
+				baseURL, err := r.URLResolver(ctx, r.Client, isvc)
+				if err == nil {
+					if unloadErr := r.AdapterClient.UnloadAdapter(ctx, baseURL, adminKey, adapter.Spec.Name); unloadErr != nil {
+						// best-effort: log and drop the finalizer anyway.
+						logc.Error(unloadErr, "sglang /unload_lora_adapter failed; dropping finalizer",
+							"loraAdapter", adapter.Name)
+						r.setCondition(adapter, LoRAConditionLoaded, metav1.ConditionFalse,
+							LoRAReasonUnloadUnsuccessful, unloadErr.Error())
+						r.setCondition(adapter, LoRAConditionError, metav1.ConditionTrue,
+							LoRAReasonUnloadUnsuccessful, unloadErr.Error())
+						_ = r.Status().Update(ctx, adapter)
+					}
 				}
 			}
 		}

@@ -56,6 +56,12 @@ func TestSGLangBackendDefaults(t *testing.T) {
 	if got := b.DefaultImage(); got != sglangCUDAImage {
 		t.Errorf("DefaultImage() = %q, want %q", got, sglangCUDAImage)
 	}
+	if sglangCUDAImage != "lmsysorg/sglang:v1.0.1" {
+		t.Errorf("sglangCUDAImage = %q, want lmsysorg/sglang:v1.0.1", sglangCUDAImage)
+	}
+	if sglangROCmImage != "lmsysorg/sglang-rocm:v1.0.1-rocm720-mi30x" {
+		t.Errorf("sglangROCmImage = %q, want lmsysorg/sglang-rocm:v1.0.1-rocm720-mi30x", sglangROCmImage)
+	}
 	if got := b.DefaultPort(); got != 30000 {
 		t.Errorf("DefaultPort() = %d, want 30000", got)
 	}
@@ -410,6 +416,35 @@ func TestSGLangBuildArgs(t *testing.T) {
 				SGLangConfig: &inferencev1alpha1.SGLangConfig{ToolCallParser: "llama3"},
 			},
 			contains: []FlagCheck{{"--tool-call-parser", "llama3"}},
+		},
+		{
+			model: &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m"}},
+			name:  "toolCallParser=qwen emits --tool-call-parser qwen",
+			spec: &inferencev1alpha1.InferenceServiceSpec{
+				Runtime:      "sglang",
+				SGLangConfig: &inferencev1alpha1.SGLangConfig{ToolCallParser: "qwen"},
+			},
+			contains: []FlagCheck{{"--tool-call-parser", "qwen"}},
+		},
+		{
+			model: &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m"}},
+			name:  "toolCallParser=qwen25 translates to --tool-call-parser qwen for SGLang v1.0+ (#2776)",
+			spec: &inferencev1alpha1.InferenceServiceSpec{
+				Runtime:      "sglang",
+				SGLangConfig: &inferencev1alpha1.SGLangConfig{ToolCallParser: "qwen25"},
+			},
+			contains:    []FlagCheck{{"--tool-call-parser", "qwen"}},
+			notContains: []string{"qwen25"},
+		},
+		{
+			model: &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m"}},
+			name:  "toolCallParser=glm45 translates to --tool-call-parser glm for SGLang v1.0+ (#2776)",
+			spec: &inferencev1alpha1.InferenceServiceSpec{
+				Runtime:      "sglang",
+				SGLangConfig: &inferencev1alpha1.SGLangConfig{ToolCallParser: "glm45"},
+			},
+			contains:    []FlagCheck{{"--tool-call-parser", "glm"}},
+			notContains: []string{"glm45"},
 		},
 		{
 			model: &inferencev1alpha1.Model{ObjectMeta: metav1.ObjectMeta{Name: "m"}},
@@ -1066,17 +1101,20 @@ func TestValidateSGLangConfig(t *testing.T) {
 }
 
 // TestValidateSGLangConfigRemovedBackendMessage pins what a user with a
-// removed backend needs to act (#2213): which value, which release dropped
-// it, and the older image that still accepts it.
+// removed backend needs to act (#2213, #2776): which value, which release
+// dropped it, and what to use instead.
 func TestValidateSGLangConfigRemovedBackendMessage(t *testing.T) {
 	for _, backend := range []string{"cutlass_mla", "dual_chunk_flash_attn"} {
 		t.Run(backend, func(t *testing.T) {
-			_, message := ValidateSGLangConfig(&inferencev1alpha1.InferenceService{
+			reason, message := ValidateSGLangConfig(&inferencev1alpha1.InferenceService{
 				Spec: inferencev1alpha1.InferenceServiceSpec{
 					Runtime:      "sglang",
 					SGLangConfig: &inferencev1alpha1.SGLangConfig{AttentionBackend: backend},
 				},
 			})
+			if reason != "AttentionBackendRemoved" {
+				t.Fatalf("reason = %q, want AttentionBackendRemoved", reason)
+			}
 			for _, want := range []string{backend, "v0.5.20", "lmsysorg/sglang:v0.5.19-cu129"} {
 				if !strings.Contains(message, want) {
 					t.Errorf("message %q does not mention %q", message, want)
@@ -1084,6 +1122,25 @@ func TestValidateSGLangConfigRemovedBackendMessage(t *testing.T) {
 			}
 		})
 	}
+	t.Run("tokenspeed_mla", func(t *testing.T) {
+		reason, message := ValidateSGLangConfig(&inferencev1alpha1.InferenceService{
+			Spec: inferencev1alpha1.InferenceServiceSpec{
+				Runtime:      "sglang",
+				SGLangConfig: &inferencev1alpha1.SGLangConfig{AttentionBackend: "tokenspeed_mla"},
+			},
+		})
+		if reason != "AttentionBackendRemoved" {
+			t.Fatalf("reason = %q, want AttentionBackendRemoved", reason)
+		}
+		for _, want := range []string{"tokenspeed_mla", "v1.0.0", "cutedsl_mla"} {
+			if !strings.Contains(message, want) {
+				t.Errorf("message %q does not mention %q", message, want)
+			}
+		}
+		if strings.Contains(message, "v0.5.") {
+			t.Errorf("tokenspeed_mla message %q should not suggest downgrading below v1.0.0", message)
+		}
+	})
 }
 
 func TestReconcileSGLangSpecCondition(t *testing.T) {

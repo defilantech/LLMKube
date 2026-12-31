@@ -86,15 +86,16 @@ type fakeAdapterClient struct {
 }
 
 type adapterCall struct {
-	URL    string
-	Name   string
-	Path   string // empty for unload
-	Body   string
-	Method string
+	URL      string
+	AdminKey string
+	Name     string
+	Path     string // empty for unload
+	Body     string
+	Method   string
 }
 
-func (f *fakeAdapterClient) LoadAdapter(_ context.Context, baseURL, name, path string) error {
-	f.loadCalls = append(f.loadCalls, adapterCall{URL: baseURL, Name: name, Path: path, Method: http.MethodPost})
+func (f *fakeAdapterClient) LoadAdapter(_ context.Context, baseURL, adminKey, name, path string) error {
+	f.loadCalls = append(f.loadCalls, adapterCall{URL: baseURL, AdminKey: adminKey, Name: name, Path: path, Method: http.MethodPost})
 	if f.loadErr != nil {
 		return f.loadErr
 	}
@@ -107,8 +108,8 @@ func (f *fakeAdapterClient) LoadAdapter(_ context.Context, baseURL, name, path s
 	return nil
 }
 
-func (f *fakeAdapterClient) UnloadAdapter(_ context.Context, baseURL, name string) error {
-	f.unloadCalls = append(f.unloadCalls, adapterCall{URL: baseURL, Name: name, Method: http.MethodPost})
+func (f *fakeAdapterClient) UnloadAdapter(_ context.Context, baseURL, adminKey, name string) error {
+	f.unloadCalls = append(f.unloadCalls, adapterCall{URL: baseURL, AdminKey: adminKey, Name: name, Method: http.MethodPost})
 	if f.unloadErr != nil {
 		return f.unloadErr
 	}
@@ -134,8 +135,10 @@ func (e *fakeHTTPError) Error() string {
 type recordingSGLang struct {
 	*httptest.Server
 
-	loadReqs   []string
-	unloadReqs []string
+	loadReqs    []string
+	unloadReqs  []string
+	loadAuths   []string
+	unloadAuths []string
 }
 
 type sglangStatuses struct {
@@ -153,13 +156,13 @@ func newRecordingSGLang(t *testing.T, statuses sglangStatuses) *recordingSGLang 
 	t.Helper()
 	r := &recordingSGLang{}
 	mux := http.NewServeMux()
-	// SGLang v0.5.15 routes: POST /load_lora_adapter and
+	// SGLang routes: POST /load_lora_adapter and
 	// POST /unload_lora_adapter (singular `lora_adapter`, no /v1
-	// prefix). See
-	// https://github.com/sgl-project/sglang/blob/v0.5.15/python/sglang/srt/entrypoints/http_server.py
+	// prefix).
 	mux.HandleFunc("/load_lora_adapter", func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
 		r.loadReqs = append(r.loadReqs, string(body))
+		r.loadAuths = append(r.loadAuths, req.Header.Get("Authorization"))
 		if statuses.load >= 400 {
 			http.Error(w, "sglang boom", statuses.load)
 			return
@@ -169,6 +172,7 @@ func newRecordingSGLang(t *testing.T, statuses sglangStatuses) *recordingSGLang 
 	mux.HandleFunc("/unload_lora_adapter", func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
 		r.unloadReqs = append(r.unloadReqs, string(body))
+		r.unloadAuths = append(r.unloadAuths, req.Header.Get("Authorization"))
 		if statuses.unload >= 400 {
 			http.Error(w, "sglang unload boom", statuses.unload)
 			return
@@ -743,18 +747,24 @@ func TestLoRAAdapterController_AdoptsOnFirstReconcile(t *testing.T) {
 func TestSGLangAdapterClient_RealWire(t *testing.T) {
 	sg := newRecordingSGLang(t, sglangStatuses{})
 	c := NewSGLangAdapterClient(sg.Client())
-	if err := c.LoadAdapter(context.Background(), sg.URL, "loraA", "/loras/a"); err != nil {
+	if err := c.LoadAdapter(context.Background(), sg.URL, "adm-tok", "loraA", "/loras/a"); err != nil {
 		t.Fatalf("LoadAdapter: %v", err)
 	}
-	if err := c.UnloadAdapter(context.Background(), sg.URL, "loraA"); err != nil {
+	if err := c.UnloadAdapter(context.Background(), sg.URL, "adm-tok", "loraA"); err != nil {
 		t.Fatalf("UnloadAdapter: %v", err)
 	}
 
 	if len(sg.loadReqs) != 1 || !strings.Contains(sg.loadReqs[0], "\"lora_name\":\"loraA\"") {
 		t.Errorf("loadReqs[0] = %q, want lora_name=loraA", sg.loadReqs)
 	}
+	if len(sg.loadAuths) != 1 || sg.loadAuths[0] != "Bearer adm-tok" {
+		t.Errorf("loadAuths = %v, want [Bearer adm-tok]", sg.loadAuths)
+	}
 	if len(sg.unloadReqs) != 1 || !strings.Contains(sg.unloadReqs[0], "\"lora_name\":\"loraA\"") {
 		t.Errorf("unloadReqs[0] = %q, want lora_name=loraA", sg.unloadReqs)
+	}
+	if len(sg.unloadAuths) != 1 || sg.unloadAuths[0] != "Bearer adm-tok" {
+		t.Errorf("unloadAuths = %v, want [Bearer adm-tok]", sg.unloadAuths)
 	}
 }
 
@@ -764,7 +774,7 @@ func TestSGLangAdapterClient_RealWire(t *testing.T) {
 func TestSGLangAdapterClient_Non2xxIsError(t *testing.T) {
 	sg := newRecordingSGLang(t, sglangStatuses{load: http.StatusBadRequest})
 	c := NewSGLangAdapterClient(sg.Client())
-	err := c.LoadAdapter(context.Background(), sg.URL, "loraA", "/loras/a")
+	err := c.LoadAdapter(context.Background(), sg.URL, "", "loraA", "/loras/a")
 	if err == nil {
 		t.Fatal("expected error on 400 response")
 	}
@@ -789,7 +799,7 @@ func TestSGLangAdapterClient_JSONContentType(t *testing.T) {
 	defer srv.Close()
 
 	c := NewSGLangAdapterClient(srv.Client())
-	if err := c.LoadAdapter(context.Background(), srv.URL, "loraA", "/loras/a"); err != nil {
+	if err := c.LoadAdapter(context.Background(), srv.URL, "", "loraA", "/loras/a"); err != nil {
 		t.Fatalf("LoadAdapter: %v", err)
 	}
 	if seenContentType != "application/json" {
@@ -799,7 +809,7 @@ func TestSGLangAdapterClient_JSONContentType(t *testing.T) {
 	// Also confirm the body is well-formed JSON; a debugging aid for
 	// future serializer changes.
 	seenContentType = ""
-	if err := c.LoadAdapter(context.Background(), srv.URL, "loraA", "/loras/a"); err != nil {
+	if err := c.LoadAdapter(context.Background(), srv.URL, "", "loraA", "/loras/a"); err != nil {
 		t.Fatalf("LoadAdapter (round 2): %v", err)
 	}
 	if !bytes.HasPrefix([]byte(seenContentType), []byte{}) {
@@ -1208,7 +1218,7 @@ func TestSGLangAdapterClient_BadURLError(t *testing.T) {
 	c := NewSGLangAdapterClient(http.DefaultClient)
 	// Control characters are invalid in URL paths and trip
 	// url.Parse / NewRequestWithContext.
-	err := c.LoadAdapter(context.Background(), "http://bad\x00host/load_lora_adapter", "loraA", "/loras/a")
+	err := c.LoadAdapter(context.Background(), "http://bad\x00host/load_lora_adapter", "", "loraA", "/loras/a")
 	if err == nil {
 		t.Fatal("expected error for URL with control character")
 	}
@@ -1445,6 +1455,233 @@ func TestLoRAAdapterController_DeleteSkipsUnloadOnKeyedBackend(t *testing.T) {
 			err := cl.Get(context.Background(), types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}, &got)
 			if !apierrors.IsNotFound(err) {
 				t.Errorf("expected NotFound once the finalizer drops, got err=%v adapter=%+v", err, got)
+			}
+		})
+	}
+}
+
+// TestLoRAAdapterController_SGLangAdminKeyAuth verifies SGLang v1.0.0+ admin
+// key authentication on both load and unload (#2776): operator-managed Secret,
+// user SecretKeyRef, user literal env, --admin-api-key flag, and combined with
+// spec.endpoint.apiKeySecretRef (where admin_api_key unlocks ADMIN_FORCE routes
+// independently of api_key).
+func TestLoRAAdapterController_SGLangAdminKeyAuth(t *testing.T) {
+	isvcUID := types.UID("uid-sglang-admin-1")
+	isCtrl := true
+	managedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      sglangAdminKeySecretName("isvc-sglang"),
+			Namespace: "default",
+			Labels: map[string]string{
+				inferencev1alpha1.LabelManagedBy: inferencev1alpha1.ManagedByController,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: inferencev1alpha1.GroupVersion.String(),
+				Kind:       "InferenceService",
+				Name:       "isvc-sglang",
+				UID:        isvcUID,
+				Controller: &isCtrl,
+			}},
+		},
+		Data: map[string][]byte{sglangAdminAPIKeySecretKey: []byte("managed-admin-token")},
+	}
+	userSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-sglang-admin", Namespace: "default"},
+		Data:       map[string][]byte{"token": []byte("user-secret-admin-token")},
+	}
+	endpointKeyRef := &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "endpoint-key"},
+		Key:                  "key",
+	}
+
+	cases := []struct {
+		name      string
+		mutate    func(*inferencev1alpha1.InferenceService)
+		secrets   []client.Object
+		wantToken string
+	}{
+		{
+			name: "managed secret for LoRA-enabled sglang",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.ExtraArgs = []string{"--enable-lora"}
+			},
+			secrets:   []client.Object{managedSecret},
+			wantToken: "managed-admin-token",
+		},
+		{
+			name: "managed secret works alongside endpoint apiKeySecretRef",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.ExtraArgs = []string{"--enable-lora"}
+				isvc.Spec.Endpoint.APIKeySecretRef = endpointKeyRef
+			},
+			secrets:   []client.Object{managedSecret},
+			wantToken: "managed-admin-token",
+		},
+		{
+			name: "user SGLANG_ADMIN_API_KEY secretKeyRef with endpoint apiKeySecretRef",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.Endpoint.APIKeySecretRef = endpointKeyRef
+				isvc.Spec.Env = []corev1.EnvVar{{
+					Name: sglangAdminAPIKeyEnv,
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "my-sglang-admin"},
+						Key:                  "token",
+					}},
+				}}
+			},
+			secrets:   []client.Object{userSecret},
+			wantToken: "user-secret-admin-token",
+		},
+		{
+			name: "user SGLANG_ADMIN_API_KEY literal env",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.Env = []corev1.EnvVar{{Name: sglangAdminAPIKeyEnv, Value: "literal-admin-token"}}
+			},
+			wantToken: "literal-admin-token",
+		},
+		{
+			name: "user --admin-api-key in extraArgs",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.ExtraArgs = []string{"--admin-api-key=flag-admin-token"}
+			},
+			wantToken: "flag-admin-token",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sg := newRecordingSGLang(t, sglangStatuses{})
+			scheme := newLoRARecnScheme(t)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "isvc-sglang", Namespace: "default", UID: isvcUID},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					Runtime:  RuntimeSGLANG,
+					ModelRef: "m",
+					Endpoint: &inferencev1alpha1.EndpointSpec{Port: 30000},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{Endpoint: "http://placeholder:30000"},
+			}
+			tc.mutate(isvc)
+
+			// 1. Load path sends Authorization: Bearer <wantToken>
+			adapter := &inferencev1alpha1.LoRAAdapter{
+				ObjectMeta: metav1.ObjectMeta{Name: "adapter-a", Namespace: "default", Generation: 1, Finalizers: []string{loraAdapterFinalizer}},
+				Spec: inferencev1alpha1.LoRAAdapterSpec{
+					InferenceServiceRef: inferencev1alpha1.LocalInferenceServiceReference{Name: "isvc-sglang"},
+					Name:                "loraA",
+					Path:                "/loras/a",
+				},
+			}
+			objs := append([]client.Object{isvc, adapter}, tc.secrets...)
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithStatusSubresource(&inferencev1alpha1.LoRAAdapter{}).Build()
+			r := &LoRAAdapterReconciler{
+				Client:        cl,
+				Scheme:        scheme,
+				AdapterClient: NewSGLangAdapterClient(sg.Client()),
+				URLResolver: func(_ context.Context, _ client.Client, _ *inferencev1alpha1.InferenceService) (string, error) {
+					return sg.URL, nil
+				},
+				Now: func() time.Time { return time.Unix(1700000000, 0).UTC() },
+			}
+
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}}); err != nil {
+				t.Fatalf("load Reconcile: %v", err)
+			}
+			wantHeader := "Bearer " + tc.wantToken
+			if len(sg.loadAuths) != 1 || sg.loadAuths[0] != wantHeader {
+				t.Fatalf("load Authorization = %v, want [%s]", sg.loadAuths, wantHeader)
+			}
+
+			// 2. Delete/unload path also sends Authorization: Bearer <wantToken>
+			now := metav1.NewTime(time.Unix(1700000001, 0).UTC())
+			var deleting inferencev1alpha1.LoRAAdapter
+			if err := cl.Get(context.Background(), types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}, &deleting); err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			deleting.DeletionTimestamp = &now
+			clDel := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{isvc, &deleting}, tc.secrets...)...).WithStatusSubresource(&inferencev1alpha1.LoRAAdapter{}).Build()
+			r.Client = clDel
+
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}}); err != nil {
+				t.Fatalf("delete Reconcile: %v", err)
+			}
+			if len(sg.unloadAuths) != 1 || sg.unloadAuths[0] != wantHeader {
+				t.Fatalf("unload Authorization = %v, want [%s]", sg.unloadAuths, wantHeader)
+			}
+		})
+	}
+}
+
+func TestLoRAAdapterController_SGLangAdminKeyUnresolvableErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*inferencev1alpha1.InferenceService)
+		want   string
+	}{
+		{
+			name: "missing managed secret requeues instead of sending unauthenticated call",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.ExtraArgs = []string{"--enable-lora"}
+			},
+			want: "not found yet",
+		},
+		{
+			name: "templated --admin-api-key cannot be resolved",
+			mutate: func(isvc *inferencev1alpha1.InferenceService) {
+				isvc.Spec.ExtraArgs = []string{"--admin-api-key", "$(ADMIN_KEY)"}
+			},
+			want: "$(VAR)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sg := newRecordingSGLang(t, sglangStatuses{})
+			scheme := newLoRARecnScheme(t)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "isvc-sglang", Namespace: "default", UID: types.UID("uid-sglang-err")},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					Runtime:  RuntimeSGLANG,
+					ModelRef: "m",
+					Endpoint: &inferencev1alpha1.EndpointSpec{Port: 30000},
+				},
+			}
+			tc.mutate(isvc)
+			adapter := &inferencev1alpha1.LoRAAdapter{
+				ObjectMeta: metav1.ObjectMeta{Name: "adapter-a", Namespace: "default", Generation: 1, Finalizers: []string{loraAdapterFinalizer}},
+				Spec: inferencev1alpha1.LoRAAdapterSpec{
+					InferenceServiceRef: inferencev1alpha1.LocalInferenceServiceReference{Name: "isvc-sglang"},
+					Name:                "loraA",
+					Path:                "/loras/a",
+				},
+			}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(isvc, adapter).WithStatusSubresource(&inferencev1alpha1.LoRAAdapter{}).Build()
+			r := &LoRAAdapterReconciler{
+				Client:        cl,
+				Scheme:        scheme,
+				AdapterClient: NewSGLangAdapterClient(sg.Client()),
+				URLResolver: func(_ context.Context, _ client.Client, _ *inferencev1alpha1.InferenceService) (string, error) {
+					return sg.URL, nil
+				},
+				Now: func() time.Time { return time.Unix(1700000000, 0).UTC() },
+			}
+
+			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}})
+			if err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			if len(sg.loadReqs) != 0 {
+				t.Errorf("expected 0 load requests when admin key cannot be resolved, got %d", len(sg.loadReqs))
+			}
+			if res.RequeueAfter != 30*time.Second {
+				t.Errorf("RequeueAfter = %v, want 30s", res.RequeueAfter)
+			}
+			var got inferencev1alpha1.LoRAAdapter
+			if err := cl.Get(context.Background(), types.NamespacedName{Name: adapter.Name, Namespace: adapter.Namespace}, &got); err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			loaded := findCondition(got.Status.Conditions, LoRAConditionLoaded)
+			if loaded == nil || loaded.Status != metav1.ConditionFalse || loaded.Reason != LoRAReasonAPIKeyUnsupported || !strings.Contains(loaded.Message, tc.want) {
+				t.Fatalf("Loaded = %+v, want False/%s mentioning %q", loaded, LoRAReasonAPIKeyUnsupported, tc.want)
 			}
 		})
 	}
