@@ -64,16 +64,31 @@ func (r *InferenceServiceReconciler) renderGIDNodes(ctx context.Context, isvc *i
 	if err := r.List(ctx, nodes); err != nil {
 		return nil, fmt.Errorf("list nodes for the DRI render GID: %w", err)
 	}
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		value, labeled := node.Labels[inferencev1alpha1.LabelDRIRenderGID]
-		if _, ok := nodeRenderGID(node); labeled && !ok && r.Recorder != nil {
+	return nodes.Items, nil
+}
+
+// reportInvalidRenderGIDLabels emits a Warning Event on isvc for each node whose
+// unusable label would otherwise have given one of its pods a group. A bad label
+// anywhere else in the cluster is not this service's problem.
+func (r *InferenceServiceReconciler) reportInvalidRenderGIDLabels(isvc *inferencev1alpha1.InferenceService, nodes []corev1.Node, specs ...*corev1.PodSpec) {
+	if r.Recorder == nil {
+		return
+	}
+	reported := map[string]struct{}{}
+	for _, spec := range specs {
+		for _, node := range renderGIDCandidates(spec, nodes) {
+			value, labeled := node.Labels[inferencev1alpha1.LabelDRIRenderGID]
+			_, valid := nodeRenderGID(node)
+			_, done := reported[node.Name]
+			if !labeled || valid || done {
+				continue
+			}
+			reported[node.Name] = struct{}{}
 			r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonInvalidDRIRenderGIDLabel, "Reconcile",
 				"Ignoring label %s=%q on node %s: want a GID between 1 and %d (stat -c '%%g' /dev/dri/renderD128). "+
 					"The node is treated as unlabeled.", inferencev1alpha1.LabelDRIRenderGID, value, node.Name, math.MaxInt32)
 		}
 	}
-	return nodes.Items, nil
 }
 
 // nodeRenderGID reads the node's render GID label. GID 0 is refused along with
@@ -92,39 +107,58 @@ func advertisesRenderNode(node *corev1.Node) bool {
 	return ok
 }
 
+// renderGIDCandidates returns the nodes whose render group a pod with this spec
+// can need: those its nodeSelector and required affinity allow and that
+// advertise the render device. Taints are not evaluated.
+//
+// The device is required because a kubelet can set this label on its own Node
+// (NodeRestriction does not cover llmkube.dev/*). Without it any node of the
+// cluster, CPU-only ones included, could choose a group for pods that run on
+// other nodes, or restart them by changing its label.
+//
+// A pod pinned with nodeName runs on that node and no other, so its label only
+// affects its own pods and counts before the device plugin has registered.
+func renderGIDCandidates(spec *corev1.PodSpec, nodes []corev1.Node) []*corev1.Node {
+	required := nodeaffinity.GetRequiredNodeAffinity(&corev1.Pod{Spec: *spec})
+	var candidates []*corev1.Node
+	for i := range nodes {
+		node := &nodes[i]
+		if spec.NodeName != "" {
+			if node.Name == spec.NodeName {
+				candidates = append(candidates, node)
+			}
+			continue
+		}
+		// An unparseable term matches no node for the scheduler either.
+		if ok, err := required.Match(node); err == nil && ok && advertisesRenderNode(node) {
+			candidates = append(candidates, node)
+		}
+	}
+	return candidates
+}
+
 // applyNodeRenderGIDs replaces the --dri-render-gid group the builder rendered
-// into spec with the groups of the nodes the pod can run on (#1572).
+// into spec with the groups of the nodes the pod can run on (#1572), as
+// renderGIDCandidates picks them.
 //
 // supplementalGroups is fixed when the pod is created and the node is chosen
 // after that, so a pod several nodes qualify for carries the group of each of
 // them. A nodeSelector or required affinity narrows the set, and a pod pinned
-// with nodeName gets exactly its node's group. Taints are not evaluated; the
-// cost is at most a group the pod does not need.
+// with nodeName gets exactly its node's group.
 //
-// fallback (--dri-render-gid) stands in for every qualifying node that
-// advertises the render device but carries no label, and for the whole fleet
-// when no qualifying node is labeled. A cluster that labels nothing therefore
-// renders exactly what the builder did.
+// fallback (--dri-render-gid) stands in for every qualifying node that carries
+// no label, and for the whole fleet when no qualifying node is labeled. A
+// cluster that labels nothing therefore renders exactly what the builder did.
 func applyNodeRenderGIDs(spec *corev1.PodSpec, nodes []corev1.Node, fallback int64) {
 	if spec.SecurityContext == nil {
 		return
 	}
-	required := nodeaffinity.GetRequiredNodeAffinity(&corev1.Pod{Spec: *spec})
 	gids := map[int64]struct{}{}
 	unlabeled := false
-	for i := range nodes {
-		node := &nodes[i]
-		if spec.NodeName != "" {
-			if node.Name != spec.NodeName {
-				continue
-			}
-		} else if ok, err := required.Match(node); err != nil || !ok {
-			// An unparseable term matches no node for the scheduler either.
-			continue
-		}
+	for _, node := range renderGIDCandidates(spec, nodes) {
 		if gid, ok := nodeRenderGID(node); ok {
 			gids[gid] = struct{}{}
-		} else if advertisesRenderNode(node) {
+		} else {
 			unlabeled = true
 		}
 	}

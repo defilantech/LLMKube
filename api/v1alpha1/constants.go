@@ -103,6 +103,8 @@ const (
 	// /dev/dri/renderD128 there (stat -c '%g' /dev/dri/renderD128). The group is
 	// allocated per host, so a mixed fleet has no single right value for the
 	// operator's --dri-render-gid, which is the fallback for unlabeled nodes.
+	// It counts only on a node that advertises devic.es/dri-render, or that a
+	// pod is pinned to by name.
 	LabelDRIRenderGID = "llmkube.dev/dri-render-gid"
 
 	// LabelManagedBy marks objects by writer.

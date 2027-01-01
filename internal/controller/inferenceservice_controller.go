@@ -1400,6 +1400,7 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 	if err != nil {
 		return nil, replicaCounts{}, nil, nil, err
 	}
+	r.reportInvalidRenderGIDLabels(isvc, nodes, &deployment.Spec.Template.Spec)
 	applyNodeRenderGIDs(&deployment.Spec.Template.Spec, nodes, r.DRIRenderGID)
 	if err := setControllerReferenceUnblocked(isvc, deployment, r.Scheme); err != nil {
 		log.Error(err, "Failed to set controller reference for Deployment")

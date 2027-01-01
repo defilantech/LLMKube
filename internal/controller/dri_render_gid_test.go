@@ -123,7 +123,9 @@ func TestApplyNodeRenderGIDs(t *testing.T) {
 		{name: "nodeName is exact", nodes: mixed, spec: corev1.PodSpec{NodeName: "b"}, fallback: flag, want: []int64{109}},
 		{name: "an unlabeled render node keeps the flag beside the labels", nodes: []*corev1.Node{mixed[0], renderGIDNode("c", "", true, nil)}, fallback: flag, want: []int64{flag, 991}},
 		{name: "an unlabeled node without the device adds nothing", nodes: []*corev1.Node{mixed[0], renderGIDNode("cpu", "", false, nil)}, fallback: flag, want: []int64{991}},
-		{name: "a label counts before the device plugin registers", nodes: []*corev1.Node{renderGIDNode("a", "991", false, nil)}, want: []int64{991}},
+		{name: "a label on a node without the device is ignored", nodes: []*corev1.Node{mixed[0], renderGIDNode("cpu", "1234", false, strix)}, spec: corev1.PodSpec{NodeSelector: strix}, fallback: flag, want: []int64{991}},
+		{name: "a label on a node without the device does not replace the flag", nodes: []*corev1.Node{renderGIDNode("cpu", "1234", false, nil)}, fallback: flag, want: []int64{flag}},
+		{name: "a pinned node's label counts before the device plugin registers", nodes: []*corev1.Node{mixed[0], renderGIDNode("c", "109", false, nil)}, spec: corev1.PodSpec{NodeName: "c"}, fallback: flag, want: []int64{109}},
 		{name: "a malformed label counts as unlabeled", nodes: []*corev1.Node{mixed[0], renderGIDNode("c", "render", true, nil)}, fallback: flag, want: []int64{flag, 991}},
 		{name: "the root group is refused", nodes: []*corev1.Node{renderGIDNode("a", "0", true, nil)}, fallback: flag, want: []int64{flag}},
 		{name: "a GID past the Kubernetes maximum is refused", nodes: []*corev1.Node{renderGIDNode("a", "2147483648", true, nil)}, fallback: flag, want: []int64{flag}},
@@ -180,14 +182,28 @@ func (e *renderGIDEnv) must(err error) {
 	}
 }
 
-// addNode creates a pool node. Nodes are cluster-scoped and the server is
-// shared, so each is deleted when the test ends.
+// addNode creates a pool node that advertises the render device. Nodes are
+// cluster-scoped and the server is shared, so each is deleted when the test ends.
 func (e *renderGIDEnv) addNode(suffix, gid string) *corev1.Node {
+	e.t.Helper()
+	n := e.addNodeWithoutDevice(suffix, gid)
+	e.registerDevice(n)
+	return n
+}
+
+func (e *renderGIDEnv) addNodeWithoutDevice(suffix, gid string) *corev1.Node {
 	e.t.Helper()
 	n := renderGIDNode(e.ns+"-"+suffix, gid, false, e.pool)
 	e.must(e.c.Create(context.Background(), n))
 	e.t.Cleanup(func() { _ = e.c.Delete(context.Background(), n) })
 	return n
+}
+
+// registerDevice is what the device plugin coming up does to the Node.
+func (e *renderGIDEnv) registerDevice(n *corev1.Node) {
+	e.t.Helper()
+	n.Status.Allocatable = corev1.ResourceList{vulkanDRIResourceName: resource.MustParse("1")}
+	e.must(e.c.Status().Update(context.Background(), n))
 }
 
 func (e *renderGIDEnv) reconcile(isvc *inferencev1alpha1.InferenceService) {
@@ -252,6 +268,28 @@ func TestNodeRenderGIDsOnTheDeployment(t *testing.T) {
 	e.wantGroups("after the label was corrected", 992)
 }
 
+// A node that matches the service's placement but has no render device must not
+// choose a group for the pods on the other nodes, nor restart them by changing
+// its label: a kubelet can label its own Node.
+func TestLabelOnNodeWithoutTheDeviceDoesNotReachTheDeployment(t *testing.T) {
+	ctx := context.Background()
+	e := newRenderGIDEnv(t, 0)
+	e.addNode("gpu", "991")
+	cpu := e.addNodeWithoutDevice("cpu", "1234")
+	isvc := renderGIDService(e.ns, e.pool)
+	e.must(e.c.Create(ctx, isvc))
+
+	e.reconcile(isvc)
+	created := e.wantGroups("create", 991)
+
+	cpu.Labels[inferencev1alpha1.LabelDRIRenderGID] = "1235"
+	e.must(e.c.Update(ctx, cpu))
+	e.reconcile(isvc)
+	if after := e.wantGroups("after the label changed", 991); after.Generation != created.Generation {
+		t.Errorf("a label on a node without the device changed the Deployment spec (generation %d -> %d): every pod restarts", created.Generation, after.Generation)
+	}
+}
+
 // Holding back a dropped group is only for groups that came from a node.
 // Turning the flag off, and a user narrowing their own podSecurityContext, must
 // both take effect: on OpenShift the SCC rejects the pod otherwise.
@@ -289,9 +327,6 @@ func TestNodeRenderGIDLabelReachesRunningService(t *testing.T) {
 	ctx := context.Background()
 	e := newRenderGIDEnv(t, 0)
 	node := e.addNode("a", "")
-	// The device plugin registered, so labeling it is an Update of a render node.
-	node.Status.Allocatable = corev1.ResourceList{vulkanDRIResourceName: resource.MustParse("1")}
-	e.must(e.c.Status().Update(ctx, node))
 	isvc := renderGIDService(e.ns, e.pool)
 	e.must(e.c.Create(ctx, isvc))
 
@@ -340,28 +375,45 @@ func TestNodeRenderGIDLabelReachesRunningService(t *testing.T) {
 	node.Labels[inferencev1alpha1.LabelDRIRenderGID] = "991"
 	e.must(e.c.Update(ctx, node))
 	waitFor("labeled node", []int64{991})
+
+	// A node labeled before its device plugin is up counts from the moment the
+	// plugin registers, which only a status update announces.
+	joining := e.addNodeWithoutDevice("b", "109")
+	time.Sleep(500 * time.Millisecond)
+	waitFor("labeled node without the device", []int64{991})
+	e.registerDevice(joining)
+	waitFor("device registered on the labeled node", []int64{109, 991})
 }
 
-// Each member is pinned to a node, so it carries that node's group and not the
-// other's, and the group hash follows a label change so the members recreate.
-func TestMultiNodeMembersCarryTheirOwnNodesRenderGID(t *testing.T) {
-	ctx := context.Background()
+// multiNodeRenderGIDFixture is the two-member group on dgx3 and dgx1, requesting
+// the render device, with a reconciler over a fake client that holds nodes.
+func multiNodeRenderGIDFixture(nodes ...*corev1.Node) (*inferencev1alpha1.InferenceService, *inferencev1alpha1.Model, *InferenceServiceReconciler) {
 	isvc, model := multiNodeFixture()
 	isvc.UID = "ring-uid"
 	model.Spec.Hardware = &inferencev1alpha1.HardwareSpec{
 		Accelerator: "rocm",
 		GPU:         &inferencev1alpha1.GPUSpec{Enabled: true, Count: 1, Vendor: "amd", Runtime: "rocm"},
 	}
-	claim := func(name string) *corev1.PersistentVolumeClaim {
-		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: isvc.Namespace}}
+	objs := make([]client.Object, 0, 4+len(nodes))
+	objs = append(objs, isvc, model)
+	for _, name := range []string{"shared-claim", "dgx1-claim"} {
+		objs = append(objs, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: isvc.Namespace}})
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).
-		WithObjects(isvc, model, claim("shared-claim"), claim("dgx1-claim"),
-			renderGIDNode("dgx3", "991", true, nil), renderGIDNode("dgx1", "109", true, nil)).
+	for _, n := range nodes {
+		objs = append(objs, n)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).
 		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).Build()
-	r := &InferenceServiceReconciler{
+	return isvc, model, &InferenceServiceReconciler{
 		Client: c, Scheme: scheme.Scheme, ModelCachePath: "/models", ModelCacheMode: ModelCacheModePerService, DRIRenderGID: 500,
 	}
+}
+
+// Each member is pinned to a node, so it carries that node's group and not the
+// other's, and the group hash follows a label change so the members recreate.
+func TestMultiNodeMembersCarryTheirOwnNodesRenderGID(t *testing.T) {
+	ctx := context.Background()
+	isvc, model, r := multiNodeRenderGIDFixture(renderGIDNode("dgx3", "991", true, nil), renderGIDNode("dgx1", "109", true, nil))
 	mCache := resolveEffectiveModelCache(isvc, model)
 	plan := r.runtimeCachePlan(isvc, model, mCache, resolveBackend(isvc))
 	if _, _, err := r.reconcileMultiNodeGroup(ctx, isvc, mCache, model, nil, 1, true, plan); err != nil {
@@ -369,7 +421,7 @@ func TestMultiNodeMembersCarryTheirOwnNodesRenderGID(t *testing.T) {
 	}
 
 	pods := &corev1.PodList{}
-	if err := c.List(ctx, pods, client.MatchingLabels{LabelMultiNodeGroup: isvc.Name}); err != nil {
+	if err := r.List(ctx, pods, client.MatchingLabels{LabelMultiNodeGroup: isvc.Name}); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string][]int64{"dgx3": {991}, "dgx1": {109}}
@@ -394,22 +446,55 @@ func TestMultiNodeMembersCarryTheirOwnNodesRenderGID(t *testing.T) {
 	}
 }
 
-// A typo in the label would otherwise be the silent CPU fallback of #1560.
-func TestInvalidRenderGIDLabelIsReported(t *testing.T) {
-	c := fake.NewClientBuilder().WithScheme(scheme.Scheme).
-		WithObjects(renderGIDNode("good", "991", true, nil), renderGIDNode("typo", "render", true, nil)).Build()
-	rec := events.NewFakeRecorder(4)
-	r := &InferenceServiceReconciler{Client: c, Recorder: rec}
-	if _, err := r.renderGIDNodes(context.Background(), renderGIDService("default", nil), renderGIDModel("default")); err != nil {
-		t.Fatal(err)
-	}
+// invalidRenderGIDEvents drains rec and returns its InvalidDRIRenderGIDLabel events.
+func invalidRenderGIDEvents(rec *events.FakeRecorder) []string {
 	close(rec.Events)
 	var got []string
 	for e := range rec.Events {
-		got = append(got, e)
+		if strings.Contains(e, ReasonInvalidDRIRenderGIDLabel) {
+			got = append(got, e)
+		}
 	}
-	if len(got) != 1 || !strings.Contains(got[0], ReasonInvalidDRIRenderGIDLabel) || !strings.Contains(got[0], "node typo") {
-		t.Errorf("events = %q, want one %s naming node typo", got, ReasonInvalidDRIRenderGIDLabel)
+	return got
+}
+
+// A typo in the label would otherwise be the silent CPU fallback of #1560. Only
+// the services whose pods could take a group from that node hear about it.
+func TestInvalidRenderGIDLabelIsReported(t *testing.T) {
+	ctx := context.Background()
+	e := newRenderGIDEnv(t, 0)
+	rec := events.NewFakeRecorder(100)
+	e.r.Recorder = rec
+	e.addNode("good", "991")
+	typo := e.addNode("typo", "render")
+	e.addNodeWithoutDevice("cpu", "render")
+	pool := e.pool
+	e.pool = map[string]string{"test.llmkube.dev/pool": "not-" + e.ns}
+	e.addNode("other-pool", "render")
+	isvc := renderGIDService(e.ns, pool)
+	e.must(e.c.Create(ctx, isvc))
+
+	e.reconcile(isvc)
+	got := invalidRenderGIDEvents(rec)
+	if len(got) != 1 || !strings.Contains(got[0], "node "+typo.Name+":") {
+		t.Errorf("events = %q, want one %s naming node %s", got, ReasonInvalidDRIRenderGIDLabel, typo.Name)
+	}
+}
+
+// A multi-node service hears about its members' nodes and no others.
+func TestInvalidRenderGIDLabelIsReportedForMemberNodes(t *testing.T) {
+	isvc, model, r := multiNodeRenderGIDFixture(
+		renderGIDNode("dgx3", "991", true, nil), renderGIDNode("dgx1", "render", true, nil), renderGIDNode("dgx2", "render", true, nil))
+	rec := events.NewFakeRecorder(100)
+	r.Recorder = rec
+	mCache := resolveEffectiveModelCache(isvc, model)
+	plan := r.runtimeCachePlan(isvc, model, mCache, resolveBackend(isvc))
+	if _, _, err := r.reconcileMultiNodeGroup(context.Background(), isvc, mCache, model, nil, 1, true, plan); err != nil {
+		t.Fatalf("reconcileMultiNodeGroup: %v", err)
+	}
+	got := invalidRenderGIDEvents(rec)
+	if len(got) != 1 || !strings.Contains(got[0], "node dgx1:") {
+		t.Errorf("events = %q, want one %s naming node dgx1", got, ReasonInvalidDRIRenderGIDLabel)
 	}
 }
 

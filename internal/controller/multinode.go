@@ -549,6 +549,14 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	return pods, hash, nil
 }
 
+func podSpecs(pods []*corev1.Pod) []*corev1.PodSpec {
+	specs := make([]*corev1.PodSpec, 0, len(pods))
+	for _, pod := range pods {
+		specs = append(specs, &pod.Spec)
+	}
+	return specs
+}
+
 // memberPodFromTemplate specialises the shared template for one rank.
 func memberPodFromTemplate(
 	tmpl corev1.PodTemplateSpec,
@@ -1280,6 +1288,7 @@ func (r *InferenceServiceReconciler) reconcileMultiNodeGroup(
 			fmt.Sprintf("Invalid multiNode: %v", err), nil)
 		return 0, &result, updateErr
 	}
+	r.reportInvalidRenderGIDLabels(isvc, nodes, podSpecs(desired)...)
 
 	var existing corev1.PodList
 	if err := r.List(ctx, &existing, client.InNamespace(isvc.Namespace), client.MatchingLabels{LabelMultiNodeGroup: isvc.Name}); err != nil {

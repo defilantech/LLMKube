@@ -368,6 +368,11 @@ kubectl label node <node> llmkube.dev/dri-render-gid=991
 
 - **The label wins over `driRenderGID`**, which then only covers the render
   nodes that carry no label. With every GPU node labeled you can leave it at `0`.
+- **The label counts once the node advertises `devic.es/dri-render`.** On a node
+  without the device it is ignored, so a CPU-only node cannot add a group to
+  Vulkan pods. You can label a node before its device plugin is up; the GID is
+  picked up when the plugin registers. A `spec.multiNode` member is the
+  exception: it is pinned to its node, so that node's label always counts.
 - **A pod gets the GID of every node it could be scheduled on.** The groups are
   fixed when the pod is created, before a node is picked. Narrow the set with
   `spec.nodeSelector` or a required `spec.affinity`. A `spec.multiNode` member
@@ -378,11 +383,24 @@ kubectl label node <node> llmkube.dev/dri-render-gid=991
   its group stays until the next change to the pod template, so the services on
   the other nodes keep running.
 - **An unusable value is ignored** (not a number, or `0`, the root group) and
-  the service gets an `InvalidDRIRenderGIDLabel` Warning event.
+  the service gets an `InvalidDRIRenderGIDLabel` Warning event. Only nodes the
+  service's pods could take a GID from are reported.
 
 The label applies where `driRenderGID` does: to pods that request
 `devic.es/dri-render`. A service that sets `spec.podSecurityContext` owns its
 `supplementalGroups`, and neither the label nor the chart value is added.
+
+**Trust boundary.** Whoever can label a render node chooses a supplemental group
+for the Vulkan pods that could be scheduled there, and can restart them by
+changing it. That includes the node itself: the Kubernetes `NodeRestriction`
+admission plugin does not restrict `llmkube.dev/*` labels, and a kubelet also
+reports its own `devic.es/dri-render` capacity, so a compromised node can pass
+the device check. On a multi-tenant cluster, do one of these:
+
+- Scope Vulkan workloads to trusted nodes with `spec.nodeSelector`. Select on a
+  label under `node-restriction.kubernetes.io/`, which `NodeRestriction` stops a
+  kubelet from setting on itself. It could give itself any ordinary pool label.
+- Add an admission policy that limits who may set `llmkube.dev/dri-render-gid`.
 
 ### Insufficient amd.com/gpu
 
