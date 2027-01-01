@@ -16,7 +16,10 @@ limitations under the License.
 
 package v1alpha1
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	// AnnotationAgentHeartbeat is stamped (RFC3339) on agent-managed Endpoints
@@ -138,7 +141,7 @@ const (
 // (#525). They have no in-cluster backend, so the controller refuses them on
 // a Model whose hardware.accelerator is not "metal". Shared here because the
 // metal-agent keys its executors on the same strings and pkg/agent cannot
-// import internal/controller. The values are CRD-visible (spec.runtime enum)
+// import internal/controller. The values are CRD-visible (spec.runtime values)
 // and must not change without an API bump.
 const (
 	RuntimeMLXServer  = "mlx-server"
@@ -172,6 +175,30 @@ func IsMetalOnlyRuntime(runtime string) bool {
 	default:
 		return false
 	}
+}
+
+// RuntimeLlamaServer is the metal-agent's own name for the llamacpp runtime,
+// its --runtime default.
+const RuntimeLlamaServer = "llama-server"
+
+// BuiltInRuntimes are the spec.runtime values LLMKube serves itself, with a
+// controller backend, a metal-agent executor or both. Any other spec.runtime
+// but RuntimeLlamaServer names a MetalRuntime.
+var BuiltInRuntimes = []string{
+	"llamacpp", "llamacpp-router", "personaplex", "vllm", "tgi", "sglang", "radiance", "generic",
+	RuntimeMLXServer, RuntimeOMLX, RuntimeVLLMSwift, RuntimeOllama, RuntimeTensorFold, "dluth",
+}
+
+// ReservedRuntimeNames are the names no MetalRuntime may take: the built-in
+// runtimes and RuntimeLlamaServer, which the metal-agent resolves to its
+// llama.cpp executor. The MetalRuntime CRD's metadata.name rule lists the
+// same names.
+var ReservedRuntimeNames = append(slices.Clone(BuiltInRuntimes), RuntimeLlamaServer)
+
+// IsMetalRuntimeName reports whether spec.runtime names a MetalRuntime: it is
+// set and is none of ReservedRuntimeNames.
+func IsMetalRuntimeName(runtime string) bool {
+	return runtime != "" && !slices.Contains(ReservedRuntimeNames, runtime)
 }
 
 // InferenceService and Model lifecycle phase strings written to

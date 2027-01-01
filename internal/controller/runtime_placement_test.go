@@ -93,6 +93,15 @@ func TestValidateRuntimePlacement(t *testing.T) {
 		{name: "ollama on a hailo source", runtime: "ollama", model: hailoModel("m")},
 		{name: "empty runtime on a hailo source", runtime: "", model: hailoModel("m")},
 		{name: "llamacpp on a hailo source", runtime: "llamacpp", model: hailoModel("m"), wantErrPart: "hailo://"},
+		{name: "MetalRuntime on metal", runtime: "strata", model: placementModel("m", "metal")},
+		{name: "MetalRuntime on cuda", runtime: "strata", model: placementModel("m", "cuda"),
+			wantErrPart: `spec.runtime "strata" is not a built-in runtime, so it names a MetalRuntime`},
+		{name: "MetalRuntime with no hardware block", runtime: "strata", model: placementModel("m", ""),
+			wantErrPart: "accelerator unset"},
+		{name: "MetalRuntime with an unknown model is undecidable", runtime: "strata", model: nil},
+		{name: "llama-server on metal", runtime: "llama-server", model: placementModel("m", "metal")},
+		{name: "llama-server on cuda", runtime: "llama-server", model: placementModel("m", "cuda"),
+			wantErrPart: "set spec.runtime to llamacpp"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -125,6 +134,16 @@ func TestQuotaWebhookRejectsMetalOnlyRuntimeOffMetal(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "mlx-server") || !strings.Contains(err.Error(), "metal") {
 			t.Fatalf("denial must name the runtime and the Metal requirement, got: %v", err)
+		}
+	})
+
+	t.Run("a MetalRuntime name on a CUDA Model is denied", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(ns, placementModel("gpu-model", "cuda")).Build()
+		v := &InferenceServiceQuotaValidator{Client: c}
+		_, err := v.ValidateCreate(ctx, placementISvc("svc", "gpu-model", "strata"))
+		if err == nil || !strings.Contains(err.Error(), "names a MetalRuntime") {
+			t.Fatalf("denial must say the runtime names a MetalRuntime, got: %v", err)
 		}
 	})
 
@@ -264,5 +283,86 @@ func TestReconcileTensorFoldOnCUDAModelRendersDeployment(t *testing.T) {
 	}
 	if len(ct.Args) == 0 || ct.Args[0] != "serve" {
 		t.Errorf("args = %q, want them to start with serve", ct.Args)
+	}
+}
+
+// TestReconcileDeploymentRefusesMetalRuntimeOffMetal: a runtime that names a
+// MetalRuntime has no in-cluster backend, so off Metal the reconciler renders
+// no Deployment and fails the service with a status that names the runtime
+// and the MetalRuntime.
+func TestReconcileDeploymentRefusesMetalRuntimeOffMetal(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("gpu-model", "cuda")
+	isvc := placementISvc("strata-on-gpu", "gpu-model", "strata")
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	cache := resolveEffectiveModelCache(isvc, model)
+	dep, _, _, result, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, false,
+		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	if err != nil {
+		t.Fatalf("reconcileDeployment() error = %v", err)
+	}
+	if dep != nil || result == nil {
+		t.Fatalf("reconcileDeployment() must stop with a result and no Deployment, got dep=%v result=%v",
+			dep != nil, result)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no Deployment may be created for a MetalRuntime off Metal, Get err = %v", err)
+	}
+
+	stored := &inferencev1alpha1.InferenceService{}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, stored); err != nil {
+		t.Fatalf("get InferenceService: %v", err)
+	}
+	if stored.Status.Phase != PhaseFailed {
+		t.Errorf("status.phase = %q, want %q", stored.Status.Phase, PhaseFailed)
+	}
+	degraded := meta.FindStatusCondition(stored.Status.Conditions, ConditionDegraded)
+	if degraded == nil || !strings.Contains(degraded.Message, `spec.runtime "strata"`) ||
+		!strings.Contains(degraded.Message, "MetalRuntime") {
+		t.Errorf("Degraded condition = %+v, want a message naming the runtime and the MetalRuntime", degraded)
+	}
+}
+
+// TestReconcileMetalRuntimeOnMetalModelRendersNoDeployment: a runtime that
+// names a MetalRuntime on a Metal Model goes to the agent, with no
+// spec.image, so no Deployment and no pod may be rendered for it.
+func TestReconcileMetalRuntimeOnMetalModelRendersNoDeployment(t *testing.T) {
+	ctx := context.Background()
+	scheme := builderTestScheme(t)
+	model := placementModel("mac-model", "metal")
+	isvc := placementISvc("strata-on-mac", "mac-model", "strata")
+	isvc.Spec.Image = ""
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(model, isvc).
+		WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+		Build()
+	r := &InferenceServiceReconciler{Client: c, Scheme: scheme, InitContainerImage: "docker.io/curlimages/curl:8.18.0"}
+
+	if err := validateRuntimePlacement(isvc, model); err != nil {
+		t.Fatalf("validateRuntimePlacement() = %v, want a MetalRuntime valid on a Metal Model", err)
+	}
+	cache := resolveEffectiveModelCache(isvc, model)
+	dep, _, _, _, err := r.reconcileDeployment(ctx, isvc, cache, model, nil, nil, 1, true, isMetalModel(model),
+		r.runtimeCachePlan(isvc, model, cache, resolveBackend(isvc)))
+	if err != nil {
+		t.Fatalf("reconcileDeployment() error = %v", err)
+	}
+	if dep != nil {
+		t.Fatalf("reconcileDeployment() returned a Deployment for a MetalRuntime on a Metal Model")
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: testBuilderNs}, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no Deployment may be created for a MetalRuntime on a Metal Model, Get err = %v", err)
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods); err != nil || len(pods.Items) != 0 {
+		t.Fatalf("pods = %d (%v), want none for a MetalRuntime on a Metal Model", len(pods.Items), err)
 	}
 }

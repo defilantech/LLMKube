@@ -262,8 +262,8 @@ func TestReadManifest(t *testing.T) {
 	if sa != "llmkube-metal-agent" {
 		t.Fatalf("ServiceAccount name %q, want llmkube-metal-agent", sa)
 	}
-	if len(rules) != 8 {
-		t.Fatalf("manifest has %d rules, want 8; update this and the chart if the audited set changed", len(rules))
+	if len(rules) != 9 {
+		t.Fatalf("manifest has %d rules, want 9; update this and the chart if the audited set changed", len(rules))
 	}
 }
 

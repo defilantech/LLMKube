@@ -56,10 +56,10 @@ import (
 // runtimeLlamaServer ("llama-server") is the metal-agent's historical
 // key and the global --runtime default. Both map to the same llama.cpp
 // executor (#784) so CRs authored with either value resolve correctly.
-// Only "llamacpp" and the Metal-only runtimes are accepted by the CRD enum;
-// "llama-server" is reachable only through the --runtime flag. The
-// Metal-only names come from the API package so the controller's placement
-// check and the agent's executor keys cannot drift apart.
+// spec.runtime may also be "llama-server" on a Metal Model (placement refuses
+// it elsewhere); it is a reserved name, never a MetalRuntime's. The Metal-only names come from
+// the API package so the controller's placement check and the agent's
+// executor keys cannot drift apart.
 const (
 	runtimeLlamaServer = "llama-server"
 	runtimeLlamaCPP    = "llamacpp"

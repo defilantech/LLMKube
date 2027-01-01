@@ -127,6 +127,9 @@ var metalAgentSharedCalls = []rbacCall{
 	// watcher.go shouldWatch, agent.go reconcileProcess fetch the
 	// referenced Model.
 	{"get Models", "inference.llmkube.dev", "models", "get"},
+	// spec.runtime may name a MetalRuntime in the service's namespace; the
+	// agent lists them to resolve it. The call lands with #2762.
+	{"list MetalRuntimes", "inference.llmkube.dev", "metalruntimes", "list"},
 	// registry.go upsertEndpoint/checkEndpointOwnership/WithdrawOwnedEndpoints/
 	// ReconcileOrphanEndpoints/RemoveRelayRegistrations, ingress_wiring.go
 	// relay-adoption check.

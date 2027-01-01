@@ -205,7 +205,9 @@ func directoryOrientedRuntime(runtime string) bool {
 // whose executor drives hailo-ollama; an empty runtime is left to the agent's
 // --runtime. Such a Model is on the metal path, which the reconciler handles
 // before this check, so only the webhook applies that rule and the agent
-// refuses the rest.
+// refuses the rest. A runtime that is not built in names a MetalRuntime, which
+// only the metal-agent runs, so it is rejected on a Model the agent does not
+// pick up, and so is llama-server, the agent's own name for llamacpp.
 func validateRuntimePlacement(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) error {
 	runtime := isvc.Spec.Runtime
 	if runtime != "" {
@@ -213,19 +215,35 @@ func validateRuntimePlacement(isvc *inferencev1alpha1.InferenceService, model *i
 			return err
 		}
 	}
-	if !inferencev1alpha1.IsMetalOnlyRuntime(runtime) || inferencev1alpha1.HasInClusterBackend(runtime) || model == nil || isMetalModel(model) {
+	if model == nil || isMetalModel(model) {
 		return nil
 	}
 	accel := "accelerator unset"
 	if model.Spec.Hardware != nil && model.Spec.Hardware.Accelerator != "" {
 		accel = fmt.Sprintf("accelerator %q", model.Spec.Hardware.Accelerator)
 	}
+	if inferencev1alpha1.IsMetalRuntimeName(runtime) {
+		return fmt.Errorf(
+			"spec.runtime %q is not a built-in runtime, so it names a MetalRuntime, which only the metal-agent "+
+				"runs, but Model %q has hardware.%s; set the Model's hardware.accelerator to metal, or choose a "+
+				"built-in in-cluster runtime (%s)", runtime, model.Name, accel, inClusterRuntimeList)
+	}
+	if runtime == inferencev1alpha1.RuntimeLlamaServer {
+		return fmt.Errorf("spec.runtime %q is the metal-agent's name for llamacpp, and Model %q has hardware.%s; "+
+			"set spec.runtime to llamacpp", runtime, model.Name, accel)
+	}
+	if !inferencev1alpha1.IsMetalOnlyRuntime(runtime) || inferencev1alpha1.HasInClusterBackend(runtime) {
+		return nil
+	}
 	return fmt.Errorf(
 		"spec.runtime %q is served only by the metal-agent, but Model %q has "+
 			"hardware.%s; set the Model's hardware.accelerator to metal, or choose an in-cluster "+
-			"runtime (llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic, tensorfold, radiance, dluth)",
-		runtime, model.Name, accel)
+			"runtime (%s)", runtime, model.Name, accel, inClusterRuntimeList)
 }
+
+// inClusterRuntimeList names the runtimes the controller runs as pods.
+const inClusterRuntimeList = "llamacpp, llamacpp-router, vllm, sglang, tgi, personaplex, generic, tensorfold, " +
+	"radiance, dluth"
 
 // runtimeNameLabel returns a stable, lowercase identifier for the runtime
 // selected by isvc.Spec.Runtime. The returned value is used as the
