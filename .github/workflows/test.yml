@@ -83,6 +83,13 @@ jobs:
           make test-envtest GINKGO_SEED=22 GO_TEST_FLAGS=-json 2>&1 \
             | tee test-report-seed22.jsonl | hack/go-test-report.sh stream
 
+      # Latency budgets measure wall-clock time of CPU-bound work, so they run
+      # alone, after the suites: no other package binary competes for the CPU.
+      - name: Router latency budget
+        env:
+          LLMKUBE_TEST_LATENCY_BUDGET: "1"
+        run: go test -count=1 -run '^TestProxyClassificationConcurrentTTFTBudget$' ./internal/router/
+
       # The baseline for the timing report's growth list: the go-test-report
       # artifact of the latest successful push to main (selected by workflow
       # file, event and branch, so PR and merge queue runs never qualify).
