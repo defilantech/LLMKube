@@ -382,8 +382,8 @@ older agents and to the controller, so there is nothing to undo.
 4. **Functional smoke: deploy the smallest catalog model and hit the endpoint.**
 
    `llmkube deploy` takes a catalog id. `tinyllama-1.1b` is not one; run
-   `llmkube catalog list` to see the 17 that ship. `llama-3.2-3b` is the
-   smallest and is the cheapest smoke test:
+   `llmkube catalog list` to see the ones that ship. `llama-3.2-3b` is
+   the cheapest smoke test:
 
    ```bash
    llmkube deploy llama-3.2-3b

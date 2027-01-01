@@ -4,8 +4,8 @@
 # Last Updated: 2026-02-07
 #
 # This catalog contains pre-configured, battle-tested LLM models optimized
-# for various use cases. Each model includes verified GGUF sources and
-# optimal deployment settings based on benchmarking.
+# for various use cases. llama.cpp entries use verified GGUF sources; vLLM and
+# SGLang entries use safetensors repositories and record where they were run.
 
 version: "1.1"
 models:
@@ -455,3 +455,97 @@ models:
       - "long-context"
     homepage: "https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct"
     notes: "Requires multi-GPU setup (2x A100 40GB or 1x A100 80GB)"
+
+  # ============================================================================
+  # vLLM / SGLang (safetensors) - run end to end, see README.md
+  # ============================================================================
+
+  qwen-3-4b-awq:
+    name: "Qwen 3 4B AWQ (vLLM)"
+    description: "Small tool-calling and reasoning model, 4-bit AWQ safetensors served by vLLM on a 6 GB GPU."
+    size: "4B"
+    runtime: vllm
+    source: "Qwen/Qwen3-4B-AWQ"
+    files:
+      - "*.safetensors"
+      - "*.json"
+      - "merges.txt"
+    quantization: "AWQ"
+    context_size: 8192
+    gpu:
+      count: 1
+    served_model_name: "qwen3-4b"
+    parsers:
+      tool_call: hermes
+      reasoning: qwen3
+    extra_args:
+      - "--max-num-seqs"
+      - "16"
+    use_cases:
+      - "function-calling"
+      - "reasoning"
+      - "general-chat"
+    resources:
+      cpu: "2"
+      memory: "6Gi"
+      gpu_memory: "6Gi"
+    vram_estimate: "5-6GB"
+    tags:
+      - "qwen"
+      - "small"
+      - "vllm"
+      - "reasoning"
+      - "tool-use"
+    homepage: "https://huggingface.co/Qwen/Qwen3-4B-AWQ"
+    validated:
+      hardware: "1x NVIDIA GeForce RTX 3050 Laptop GPU (6 GB)"
+      llmkube: "0.11.5"
+
+  qwen-3-4b-awq-sglang:
+    name: "Qwen 3 4B AWQ (SGLang)"
+    description: "Small tool-calling and reasoning model, 4-bit AWQ safetensors served by SGLang on a 6 GB GPU."
+    size: "4B"
+    runtime: sglang
+    source: "Qwen/Qwen3-4B-AWQ"
+    files:
+      - "*.safetensors"
+      - "*.json"
+      - "merges.txt"
+    quantization: "AWQ"
+    context_size: 8192
+    gpu:
+      count: 1
+    served_model_name: "qwen3-4b"
+    parsers:
+      tool_call: qwen25
+      reasoning: qwen3
+    extra_args:
+      - "--max-running-requests"
+      - "16"
+      # Sized for 6 GB: the automatic fraction leaves no KV cache, and prefill
+      # CUDA graphs run out of memory beside one that holds the full context.
+      - "--mem-fraction-static"
+      - "0.75"
+      - "--cuda-graph-backend-prefill"
+      - "disabled"
+      - "--chunked-prefill-size"
+      - "1024"
+    use_cases:
+      - "function-calling"
+      - "reasoning"
+      - "general-chat"
+    resources:
+      cpu: "2"
+      memory: "6Gi"
+      gpu_memory: "6Gi"
+    vram_estimate: "5-6GB"
+    tags:
+      - "qwen"
+      - "small"
+      - "sglang"
+      - "reasoning"
+      - "tool-use"
+    homepage: "https://huggingface.co/Qwen/Qwen3-4B-AWQ"
+    validated:
+      hardware: "1x NVIDIA GeForce RTX 3050 Laptop GPU (6 GB)"
+      llmkube: "0.11.5"
