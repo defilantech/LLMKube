@@ -301,9 +301,10 @@ func main() {
 			"container can open the render node. fsGroup does nothing for device access, "+
 			"so without this the Vulkan container cannot open /dev/dri/renderD128 and "+
 			"llama.cpp fails open, serving from CPU at roughly half speed with no status "+
-			"condition (#1560). The GID is node-local and not knowable at admission, so it "+
-			"is a single operator-wide value: set it to the render GID of your GPU nodes, "+
-			"which you can read by running: stat -c '%g' /dev/dri/renderD128. "+
+			"condition (#1560). Set it to the render GID of your GPU nodes, "+
+			"which you can read by running: stat -c '%g' /dev/dri/renderD128. On a fleet whose "+
+			"nodes disagree, label each node llmkube.dev/dri-render-gid=<gid>: the label wins, "+
+			"and this value covers the nodes that carry none. "+
 			"There is no portable default, so this defaults to 0 (disabled): the render "+
 			"group is allocated dynamically and differs per host (991 on Ubuntu 26.04, "+
 			"for example), and the statically-allocated GID 44 is the video group, which "+

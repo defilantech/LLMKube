@@ -40,6 +40,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -105,8 +106,9 @@ type InferenceServiceReconciler struct {
 	// (/dev/dri/renderD128) added to a Vulkan InferenceService pod's
 	// supplementalGroups so the container can open the render node; without it
 	// llama.cpp fails open and serves from CPU at roughly half speed with no
-	// status condition (#1560). The GID is node-local and not knowable at
-	// admission, so it comes from the operator's --dri-render-gid flag. Values
+	// status condition (#1560). The GID is node-local: a node that differs
+	// carries the llmkube.dev/dri-render-gid label (applyNodeRenderGIDs), and
+	// this is the fallback for the nodes that carry none. Values
 	// <= 0 disable the default (e.g. on OpenShift); the field applies only on
 	// the Vulkan path and never to a user-supplied Spec.PodSecurityContext.
 	// Set via --dri-render-gid; defaults to 0 (disabled) because `render` is
@@ -239,6 +241,7 @@ func initContainerSecurityContext(isvc *inferencev1alpha1.InferenceService) *cor
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaims,verbs=get;list;watch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaimtemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	reconcileStart := time.Now()
@@ -1393,6 +1396,12 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		result, updateErr := r.refuseInvalidRadianceConfig(ctx, isvc, modelReady, desiredReplicas, err)
 		return nil, replicaCounts{}, nil, &result, updateErr
 	}
+	nodes, err := r.renderGIDNodes(ctx, isvc, model)
+	if err != nil {
+		return nil, replicaCounts{}, nil, nil, err
+	}
+	r.reportInvalidRenderGIDLabels(isvc, nodes, &deployment.Spec.Template.Spec)
+	applyNodeRenderGIDs(&deployment.Spec.Template.Spec, nodes, r.DRIRenderGID)
 	if err := setControllerReferenceUnblocked(isvc, deployment, r.Scheme); err != nil {
 		log.Error(err, "Failed to set controller reference for Deployment")
 		return nil, replicaCounts{}, nil, nil, err
@@ -1568,11 +1577,17 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 	// treated as changed: draining unnecessarily costs a little latency, while
 	// skipping a needed drain drops in-flight requests. After the first
 	// reconcile the annotation is stamped and the hash path takes over.
-	desiredHash := desiredTemplateHash(desiredPodTemplate)
 	storedHash := ""
 	if existingDeployment.Annotations != nil {
 		storedHash = existingDeployment.Annotations[AnnotationDesiredTemplateHash]
 	}
+	if r.takesNodeRenderGID(isvc, model) {
+		if kept := liveRenderGIDs(desiredPodTemplate, existingDeployment.Spec.Template, storedHash); kept != nil {
+			desiredPodTemplate.Spec.SecurityContext = kept
+			deployment.Spec.Template.Spec.SecurityContext = kept
+		}
+	}
+	desiredHash := desiredTemplateHash(desiredPodTemplate)
 	templateChanged := true
 	if storedHash != "" {
 		templateChanged = desiredHash != storedHash
@@ -2228,6 +2243,11 @@ func (r *InferenceServiceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&discoveryv1.EndpointSlice{},
 			handler.EnqueueRequestsFromMapFunc(r.findInferenceServiceForEndpoints),
+		).
+		Watches(
+			&corev1.Node{},
+			handler.EnqueueRequestsFromMapFunc(r.findInferenceServicesForNode),
+			builder.WithPredicates(nodeRenderGIDChanged),
 		)
 	// A service blocked on a missing CA ConfigMap recovers on the ConfigMap's
 	// own create event instead of a timer. The ModelRouter controller already

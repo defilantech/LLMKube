@@ -174,8 +174,11 @@ controllerManager:
   #   stat -c '%g' /dev/dri/renderD128
   #
   # Only applies on the Vulkan path, and never overrides a service that sets
-  # its own spec.podSecurityContext. On a fleet whose nodes disagree, set this
-  # to the majority value and override the outliers per service.
+  # its own spec.podSecurityContext. On a fleet whose nodes disagree, label
+  # each GPU node with its own value instead. The label wins, and this value
+  # covers the nodes that carry none:
+  #
+  #   kubectl label node <node> llmkube.dev/dri-render-gid=<gid>
   driRenderGID: 0
 
   # Additional environment variables

@@ -476,7 +476,7 @@ func multiNodeResourceClaimsConflict(isvc *inferencev1alpha1.InferenceService, m
 // pipeline sizes are pinned on a copy so BuildArgs emits them for every rank.
 // plan is the runtime-cache decision the caller made: one decision serves both
 // templates rendered here, the pods and the status-free copy their group hash
-// comes from.
+// comes from. nodes is what renderGIDNodes listed for the service.
 func (r *InferenceServiceReconciler) constructMemberPods(
 	isvc *inferencev1alpha1.InferenceService,
 	model *inferencev1alpha1.Model,
@@ -485,6 +485,7 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 	hfEndpoint string,
 	draftHFEndpoint string,
 	runtimeCache runtimeCachePlan,
+	nodes []corev1.Node,
 ) ([]*corev1.Pod, string, error) {
 	if err := validateMultiNode(isvc); err != nil {
 		return nil, "", err
@@ -532,6 +533,9 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 		rank := int32(i) //nolint:gosec // G115: bounded by the CRD's MaxItems=64
 		pod := memberPodFromTemplate(tmpl, pinned, member, rank, mnb, r.InitContainerImage)
 		hashPod := memberPodFromTemplate(hashTmpl, statusless, member, rank, mnb, r.InitContainerImage)
+		// After the pin, so each member carries its own node's render group.
+		applyNodeRenderGIDs(&pod.Spec, nodes, r.DRIRenderGID)
+		applyNodeRenderGIDs(&hashPod.Spec, nodes, r.DRIRenderGID)
 		h.Write([]byte(desiredTemplateHash(corev1.PodTemplateSpec{ObjectMeta: hashPod.ObjectMeta, Spec: hashPod.Spec})))
 		pods = append(pods, pod)
 	}
@@ -543,6 +547,14 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 		pod.Annotations[AnnotationMultiNodeGroupHash] = hash
 	}
 	return pods, hash, nil
+}
+
+func podSpecs(pods []*corev1.Pod) []*corev1.PodSpec {
+	specs := make([]*corev1.PodSpec, 0, len(pods))
+	for _, pod := range pods {
+		specs = append(specs, &pod.Spec)
+	}
+	return specs
 }
 
 // memberPodFromTemplate specialises the shared template for one rank.
@@ -1265,13 +1277,18 @@ func (r *InferenceServiceReconciler) reconcileMultiNodeGroup(
 			fmt.Sprintf("Invalid multiNode: %v", err), nil)
 		return 0, &result, updateErr
 	}
+	nodes, err := r.renderGIDNodes(ctx, isvc, model)
+	if err != nil {
+		return 0, nil, err
+	}
 	desired, hash, err := r.constructMemberPods(isvc, model, cache, draftModel,
-		hfEndpointFromSecret(ctx, r.Client, model), hfEndpointFromSecret(ctx, r.Client, draftModel), runtimeCache)
+		hfEndpointFromSecret(ctx, r.Client, model), hfEndpointFromSecret(ctx, r.Client, draftModel), runtimeCache, nodes)
 	if err != nil {
 		result, updateErr := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "",
 			fmt.Sprintf("Invalid multiNode: %v", err), nil)
 		return 0, &result, updateErr
 	}
+	r.reportInvalidRenderGIDLabels(isvc, nodes, podSpecs(desired)...)
 
 	var existing corev1.PodList
 	if err := r.List(ctx, &existing, client.InNamespace(isvc.Namespace), client.MatchingLabels{LabelMultiNodeGroup: isvc.Name}); err != nil {
