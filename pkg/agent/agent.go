@@ -2043,6 +2043,16 @@ func (a *MetalAgent) markStopped(ctx context.Context, isvc *inferencev1alpha1.In
 		return fmt.Errorf("fetch InferenceService for status patch: %w", err)
 	}
 
+	// The stop was decided from the watch event's copy. A service no longer
+	// stopped in the re-fetched spec gets no stopped status; the requeue
+	// delivers it to the start path.
+	if !isvcStopped(fresh) {
+		a.logger.Infow("InferenceService resumed before its stopped status was written; requeued to start",
+			"namespace", fresh.Namespace, "name", fresh.Name)
+		a.requeue(types.NamespacedName{Namespace: fresh.Namespace, Name: fresh.Name}.String())
+		return nil
+	}
+
 	// Branch the status text on the cause, using the re-fetched spec as
 	// the source of truth (a suspend flipped between the watch event and
 	// now should win). Suspend beats replicas==0 when both hold, exactly
