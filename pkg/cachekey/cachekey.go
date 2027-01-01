@@ -72,6 +72,8 @@ func EffectiveKey(model *inferencev1alpha1.Model) string {
 	if model.Status.CacheKey != "" {
 		return model.Status.CacheKey
 	}
+	// The files of a spec.filesFrom Model are in its status.
+	model = model.WithAttestedFiles()
 	multiFile := len(model.Spec.Files) > 0 || model.Spec.Mmproj != ""
 	// The "metal" literal mirrors internal/controller.acceleratorMetal; it is
 	// duplicated here rather than imported because cachekey is a low-level
@@ -90,6 +92,7 @@ func EffectiveKey(model *inferencev1alpha1.Model) string {
 // cache-relative name, cannot reuse another origin's (or another rename's)
 // cached bytes under IfNotPresent.
 func ModelSourceKey(model *inferencev1alpha1.Model) string {
+	model = model.WithAttestedFiles()
 	key := model.Spec.Source
 	for _, entry := range model.Spec.Files {
 		if strings.Contains(entry, "://") {

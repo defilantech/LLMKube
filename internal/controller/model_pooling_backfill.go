@@ -85,7 +85,7 @@ func (r *ModelReconciler) backfillGGUFPoolingType(
 		return nil
 	}
 	model.Status.GGUF.PoolingType = meta.PoolingType
-	if err := r.Status().Update(ctx, model); err != nil {
+	if err := r.writeStatus(ctx, model); err != nil {
 		r.poolingBackfillTried.Delete(key)
 		return err
 	}

@@ -523,7 +523,30 @@ func (r *InferenceServiceReconciler) getModelForInferenceService(ctx context.Con
 		return nil, false, &result, updateErr
 	}
 
-	return model, modelReady, nil, nil
+	resolved, result, err := r.attestedModelFor(ctx, isvc, model)
+	if resolved == nil {
+		return nil, false, result, err
+	}
+	return resolved, modelReady, nil, nil
+}
+
+// attestedModelFor returns the Model with the files its attestation resolved to
+// (spec.filesFrom: Attestation), or the Model itself when it lists its own. The
+// Model is nil when the pass must stop, with the hold in the result.
+func (r *InferenceServiceReconciler) attestedModelFor(
+	ctx context.Context, isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model,
+) (*inferencev1alpha1.Model, *ctrl.Result, error) {
+	msg, waiting := attestedModelHold(isvc, model)
+	if msg == "" {
+		return model.WithAttestedFiles(), nil, nil
+	}
+	logf.FromContext(ctx).Info("Holding InferenceService on its attested Model", "model", model.Name, "reason", msg)
+	phase := PhaseFailed
+	if waiting {
+		phase = "Pending"
+	}
+	result, err := r.updateStatusWithSchedulingInfo(ctx, isvc, phase, false, 0, isvc.Status.Replicas, 0, "", msg, nil)
+	return nil, &result, err
 }
 
 // draftWeightsRefFor returns the name of the draft Model this InferenceService
@@ -618,7 +641,7 @@ func (r *InferenceServiceReconciler) getRequiredModel(
 			fmt.Sprintf("Waiting for %s model %q to be Ready (%s)", strings.ToLower(role), m.Name, field), nil)
 		return nil, &result, updateErr
 	}
-	return m, nil, nil
+	return r.attestedModelFor(ctx, isvc, m)
 }
 
 // resolveExtraModels runs the gates between spec.modelRef and the workload for

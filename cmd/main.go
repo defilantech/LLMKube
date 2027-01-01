@@ -247,7 +247,8 @@ func main() {
 			"attestation for its spec.sha256 is Failed and never served).")
 	flag.StringVar(&modelAttestationTrustedKeys, "model-attestation-trusted-keys", "",
 		"namespace/name of the ConfigMap whose *.pub values are the trusted Ed25519 signing keys "+
-			"(PEM). Required when --model-attestation is warn or enforce.")
+			"(PEM). Required when --model-attestation is warn or enforce, and for a Model with "+
+			"spec.filesFrom: Attestation in any mode, off included.")
 	flag.BoolVar(&modelAttestationAllowConditions, "model-attestation-allow-conditions", false,
 		"Also admit authorized_with_conditions attestations (some checks NOT_TESTED, accepted by a "+
 			"named person). Default false: only fully authorized attestations are admitted.")
@@ -804,11 +805,14 @@ func main() {
 		AllowConditions: modelAttestationAllowConditions,
 		MaxAge:          modelAttestationMaxAge,
 	}
-	if attestationMode != controller.AttestationOff {
+	// Trusted keys matter with the policy off too: spec.filesFrom: Attestation
+	// takes its file list from an envelope they verify.
+	if attestationMode != controller.AttestationOff || modelAttestationTrustedKeys != "" {
 		ns, name, ok := strings.Cut(modelAttestationTrustedKeys, "/")
 		if !ok || ns == "" || name == "" {
 			setupLog.Error(fmt.Errorf("got %q", modelAttestationTrustedKeys),
-				"--model-attestation-trusted-keys must be namespace/name when --model-attestation is warn or enforce")
+				"--model-attestation-trusted-keys must be namespace/name; "+
+					"it is required when --model-attestation is warn or enforce")
 			os.Exit(1)
 		}
 		attestationPolicy.TrustedKeys = types.NamespacedName{Namespace: ns, Name: name}

@@ -568,7 +568,7 @@ func (r *ModelReconciler) reconcilePrefetch(ctx context.Context, model *inferenc
 		return true, ctrl.Result{}, err
 	}
 	if !equality.Semantic.DeepEqual(before, &model.Status) {
-		if err := r.Status().Update(ctx, model); err != nil {
+		if err := r.writeStatus(ctx, model); err != nil {
 			return true, ctrl.Result{}, err
 		}
 	}

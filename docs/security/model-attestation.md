@@ -24,8 +24,8 @@ The controller flag `--model-attestation` (chart value `modelAttestation.mode`):
 
 | Mode | Behavior |
 |---|---|
-| `off` (default) | Attestations are ignored. |
-| `warn` | Each Model is verified and the result is reported on its `AttestationVerified` condition. Nothing is blocked. |
+| `off` (default) | Attestations are ignored, except by a Model with [`filesFrom: Attestation`](#staging-the-attested-files-filesfrom-attestation). |
+| `warn` | Each Model is verified and the result is reported on its `AttestationVerified` condition. Nothing is blocked, except a Model with `filesFrom: Attestation`. |
 | `enforce` | A Model without an admitted attestation is `Failed` with reason `ModelAttestationRejected`, never becomes `Ready`, and so no InferenceService deploys it. |
 
 Start with `warn` to see which Models would be refused, then switch to
@@ -95,11 +95,12 @@ manifest digest and embeds the per-file hashes in the signed report:
     kubectl create configmap embeddinggemma-2-attestation \
       --from-file=attestation.dsse.json=report.dsse.json
 
-On the `Model`, list concrete repo-relative paths in `spec.files` (no globs,
-explicit URLs, or `spec.fileDestinations` renames) and pin every entry in
-`spec.fileSha256` (including config, tokenizer, and chat template files, plus
-`spec.mmproj` if set). Files from the scanned repository that the `Model` does
-not stage (such as `README.md` or `LICENSE`) may be omitted from `spec.files`:
+On the `Model`, list repo-relative paths in `spec.files` (no explicit URLs or
+`spec.fileDestinations` renames) and pin them in `spec.fileSha256`, or leave the
+digests out and let the attestation supply them (see
+[Globs and files without a digest](#globs-and-files-without-a-digest)). Files
+from the scanned repository that the `Model` does not stage (such as `README.md`
+or `LICENSE`) may be omitted from `spec.files`:
 
 ```yaml
 apiVersion: inference.llmkube.dev/v1alpha1
@@ -133,15 +134,95 @@ digest, and checks that every staged file in `spec.files` (and `spec.mmproj`)
 is present in the attested directory with the exact SHA-256 pinned in
 `spec.fileSha256`.
 
+#### Globs and files without a digest
+
+Under `enforce`, `spec.files` may hold globs and files that `spec.fileSha256`
+does not pin:
+
+```yaml
+spec:
+  source: nvidia/GLM-5.3-Flash-NVFP4
+  format: safetensors
+  files: [config.json, "*.json", "*.jinja", "*.safetensors"]
+  attestation:
+    configMapKeyRef:
+      name: glm-5-3-flash-attestation
+      key: attestation.dsse.json
+```
+
+Once the attestation is admitted, the controller selects the files from the
+attested list, not from the repository's, and pins each to its attested digest
+before any download. The result is in `status.attestedFiles`. A repository file
+that was not scanned is never staged, a file that changed since the scan fails
+its download, and a pattern that matches no attested file refuses the Model.
+As with `filesFrom`, the operator must stage the files.
+
+`warn` never blocks, so it does not pin these files. `AttestationVerified` is
+then `Unknown` with the reason `FilesNotPinned`: the signature is good, but
+nothing checks the downloaded bytes.
+
+### Staging the attested files (`filesFrom: Attestation`)
+
+A directory report already lists every file with its digest, so a `Model` can
+take its file list from the attestation instead of repeating it:
+
+```yaml
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: embeddinggemma-2
+spec:
+  source: google/embeddinggemma-2     # must be the attested repository
+  format: safetensors
+  filesFrom: Attestation              # stage exactly the attested files
+  attestation:
+    configMapKeyRef:
+      name: embeddinggemma-2-attestation
+      key: attestation.dsse.json
+```
+
+The controller verifies the envelope and applies the policy before it reads the
+list. It then stages every file of the scanned directory (a `README.md`
+included) from the attested commit, each verified against its attested SHA-256,
+and records the set in `status.attestedFiles`. Prefetch works as it does for
+`spec.files`, and no download starts for a Model whose attestation is refused.
+
+- **It needs trusted keys in every mode.** The attestation is the only file
+  list, so a rejected one fails the Model under `warn` and `off` as well as
+  `enforce`. With `mode: "off"`, set `modelAttestation.trustedKeysConfigMap`
+  alone; without it the Model is refused.
+- **The report must name its origin.** `spec.source` has to be the Hugging Face
+  repository in the report's `repo_url` (`org/name`, `hf://org/name` and
+  `https://huggingface.co/org/name` are the same repository), and the report
+  must carry a full `commit_sha`. A revision in `spec.source` must be that
+  commit, or the branch or tag that was scanned. For a mirror, keep the
+  repository name in `spec.source` and set `HF_ENDPOINT` in the
+  `sourceSecretRef` Secret.
+- **Code files are refused by default.** A file with the role `code` (Python
+  that `trust_remote_code` would import), or with no role, refuses the Model and
+  is named in the condition. Set `spec.attestation.allowCodeFiles: true` to
+  stage them. This applies to `filesFrom` only.
+- **One GGUF model per directory.** A repository with several quantizations is
+  refused, since nothing says which to serve; list the file in `spec.files`.
+- **The operator must stage the files.** An InferenceService that sets
+  `skipModelInit`, or whose runtime downloads the repository itself unless
+  `stageModel` is set, is refused: nothing would check what it fetched. Metal
+  Models are refused for the same reason.
+
+It cannot be combined with `files`, `fileSha256`, `fileDestinations` or
+`sha256`. `spec.mmproj` may name one of the attested files. At most 256 files
+can be staged.
+
 ## What is refused
 
 Each refusal names its reason on the Model's `Degraded` and
 `AttestationVerified` conditions:
 
-- no `spec.attestation`, no `spec.sha256` (single-file), or any unpinned file
-  in `spec.files` / `spec.mmproj` (multi-file);
-- a glob, explicit URL, or `spec.fileDestinations` rename on a multi-file
-  Model;
+- no `spec.attestation`, or no `spec.sha256` (single-file);
+- an explicit URL or `spec.fileDestinations` rename on a multi-file Model;
+- an `oci://`, `pvc://` or local source on a multi-file Model: its files are
+  mounted as they are, and nothing compares them with the attested digests;
+- a glob in `spec.files` that matches no attested file;
 - the attestation ConfigMap or key is missing;
 - no valid signature by a trusted key (including one altered bit);
 - an attestation for a different digest than `spec.sha256`, a single-file
@@ -150,7 +231,10 @@ Each refusal names its reason on the Model's `Degraded` and
   attested file;
 - a report whose promotion state is withheld or escalated, or
   `authorized_with_conditions` when `allowConditions` is off;
-- an attestation older than `maxAge`.
+- an attestation older than `maxAge`;
+- with `filesFrom: Attestation`, in any mode: no trusted keys, a `spec.source`
+  that is not the attested repository or revision, a report without a repository
+  or commit, or a `code` file without `allowCodeFiles`.
 
 An admitted attestation means a key you trust vouched for Socair's report on
 that exact file. It does not certify more than the report's own bounded
