@@ -43,6 +43,18 @@ const (
 	SourceDockerHost = "docker-host"
 )
 
+// Keep-awake modes, the agent's --keep-awake values: when the agent holds the
+// macOS power assertion that keeps the Mac out of system sleep.
+const (
+	// KeepAwakeServing holds it while an engine runs, starts or is owed a
+	// restart.
+	KeepAwakeServing = "serving"
+	// KeepAwakeAlways holds it while the agent runs.
+	KeepAwakeAlways = "always"
+	// KeepAwakeNever never holds it.
+	KeepAwakeNever = "never"
+)
+
 const (
 	// MaxAnnotationBytes bounds the annotation the controller will decode.
 	// A full report with MaxCandidates addresses and an ingress certificate
@@ -96,6 +108,11 @@ type Report struct {
 	// IngressHostname of the MetalNode the agent reports to. Agents before
 	// this field reported only the pin.
 	IngressCert string `json:"ingressCert,omitempty"`
+	// KeepAwake is the agent's --keep-awake mode, one of the KeepAwake*
+	// constants; empty on a host without power assertions.
+	KeepAwake string `json:"keepAwake,omitempty"`
+	// SleepPrevented is true while the agent holds the power assertion.
+	SleepPrevented bool `json:"sleepPrevented,omitempty"`
 }
 
 // Candidate is one address the agent believes the cluster can reach it at,
@@ -161,6 +178,11 @@ func (r *Report) validate() error {
 	}
 	if _, err := base64.StdEncoding.Strict().DecodeString(r.IngressCert); err != nil {
 		return fmt.Errorf("ingressCert is not standard base64")
+	}
+	switch r.KeepAwake {
+	case "", KeepAwakeServing, KeepAwakeAlways, KeepAwakeNever:
+	default:
+		return fmt.Errorf("keepAwake must be %s, %s or %s", KeepAwakeServing, KeepAwakeAlways, KeepAwakeNever)
 	}
 	if len(r.Candidates) > MaxCandidates {
 		return fmt.Errorf("candidates has %d entries, over the %d allowed", len(r.Candidates), MaxCandidates)

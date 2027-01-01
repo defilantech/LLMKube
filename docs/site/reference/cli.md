@@ -1020,11 +1020,30 @@ write (make install-metal-agent, a playbook), since that one carries the
 Mac's own arguments; --force replaces it, without its arguments, and keeps a
 copy for leave to point back to.
 
-Before it uses the join string, join refuses to run as root, checks that
-this user is logged in at the Mac (a LaunchAgent runs only in a GUI login
-session), and checks that the ports the agent binds (--port 9090 and
---client-port 9999 on 127.0.0.1, --ingress-port 9443) are free or held by the
-agent it replaces.
+--service brew runs the agent with brew services, from the
+llmkube-metal-agent formula: join writes the agent's flags to the formula's
+config file, $(brew --prefix)/etc/llmkube/metal-agent.yaml, and starts its
+service. Like the LaunchAgent, it runs in this user's login session.
+
+--system runs the agent at boot, with nobody logged in, as an account of its
+own (--service-user, _llmkube by default), which join creates without a
+password or login shell when it is missing. Run join with sudo. The agent
+keeps its state in /var/db/llmkube/agent and its models in
+/var/db/llmkube/models, logs to /Library/Logs/llmkube, and starts from the
+com.llmkube.metal-agent LaunchDaemon join writes, or with --service brew,
+from sudo brew services --sudo-service-user. 'sudo llmkube metal leave
+--system' removes it. join refuses --system while the agent runs as another
+kind of service; leave that one first.
+
+Before it uses the join string, join refuses to run as root (except with
+--system, which needs it), checks that this user is logged in at the Mac (a
+LaunchAgent runs only in a GUI login session; not with --system), and checks
+that the ports the agent binds (--port 9090 and --client-port 9999 on
+127.0.0.1, --ingress-port 9443) are free or held by the agent it replaces. It
+also removes com.apple.quarantine from an agent binary Gatekeeper accepts as
+notarized, and refuses one it does not accept: a quarantined agent that
+launchd starts with nobody at the screen waits for a prompt nobody can
+answer.
 
 A missing llama-server stops join only for an explicit --llama-server or
 the llama.cpp runtime, the agent's default. With another runtime, such as
@@ -1059,6 +1078,9 @@ llmkube metal join <join-string> [flags]
       --force                     Replace a com.llmkube.metal-agent LaunchAgent (on Linux, a llmkube-metal-agent.service unit) that join did not write (it is kept in the state directory)
       --host-ip string            IPv4 address the agent registers for the cluster to reach this host (agent --host-ip; default: auto-detect)
       --llama-server string       Path to llama-server, which the agent's llama.cpp runtime needs (default: the agent's search paths, else on PATH)
+      --service string            What runs the agent on a Mac: launchd (default, a LaunchAgent join writes) or brew (brew services and the llmkube-metal-agent formula, with the agent's flags in the formula's config file)
+      --service-user string       Account a --system agent runs as; join creates it, without a password or login shell, when it is missing (default "_llmkube")
+      --system                    On a Mac, run the agent at boot as --service-user instead of in this user's login session: a LaunchDaemon join writes, or with --service brew, sudo brew services. Run join with sudo
       --token-lifetime duration   Lifetime of the agent's token; the agent renews it at half (at least 10m) (default 168h0m0s)
       --wait duration             How long to wait for the MetalNode to report Reachable; 0 does not wait (default 3m0s)
 ```
@@ -1090,12 +1112,25 @@ under the XDG_DATA_HOME the unit sets, and says so. A unit join did not write
 is left running, with the kubeconfig and token in the default state
 directory, which that agent may use. While this user's systemd instance does
 not answer, leave removes nothing.
+
+After a --service brew join, leave stops the formula's service with brew
+services stop, stops the engines and removes the config file join wrote.
+After a --system join, run 'sudo llmkube metal leave --system': it stops the
+LaunchDaemon or the formula's system service, runs stop-engines as the
+agent's account, and keeps the account and /var/db/llmkube (the agent's
+ingress identity and models).
 ```
 
 **Usage**
 
 ```text
 llmkube metal leave [flags]
+```
+
+**Flags**
+
+```text
+      --system   Remove the agent a --system join installed (run with sudo)
 ```
 
 See also [global flags](#global-flags).

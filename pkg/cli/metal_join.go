@@ -114,6 +114,33 @@ type metalHost struct {
 	// pidListens reports whether process pid listens on a TCP port, without
 	// lsof; nil where the host cannot tell.
 	pidListens func(pid, port int) bool
+	// launchdJob is the launchd service that runs the agent, as domain/label;
+	// empty means the LaunchAgent, gui/<uid>/com.llmkube.metal-agent.
+	launchdJob string
+	// brew runs Homebrew's brew with args and returns its output.
+	brew func(ctx context.Context, args ...string) (string, error)
+	// dscl runs dscl with args on the local directory and returns its output.
+	dscl func(ctx context.Context, args ...string) (string, error)
+	// spctl runs spctl with args and returns its combined output.
+	spctl func(ctx context.Context, args ...string) (string, error)
+	// quarantine returns a file's com.apple.quarantine attribute, "" when the
+	// file has none.
+	quarantine func(path string) (string, error)
+	// removeQuarantine removes a file's com.apple.quarantine attribute.
+	removeQuarantine func(path string) error
+	// chown sets the owner of path without following a symlink.
+	chown func(path string, uid, gid int) error
+	// fileOwner returns the uid and gid that own path.
+	fileOwner func(path string) (uid, gid int, err error)
+	// systemRoot is the directory the paths of a --system join are under: /
+	// outside tests.
+	systemRoot string
+	// sudoUID is the uid of the user who ran sudo, from $SUDO_UID; -1 without.
+	sudoUID int
+	// runAgentAs runs the Metal agent binary bin with args as account,
+	// streaming its output to stdout and stderr.
+	runAgentAs func(ctx context.Context, bin string, args []string, account macServiceAccount,
+		stdout, stderr io.Writer) error
 }
 
 var newMetalHost = func() (metalHost, error) {
@@ -153,6 +180,25 @@ var newMetalHost = func() (metalHost, error) {
 		},
 		listen:      net.Listen,
 		portHolders: lsofPortHolders,
+		brew:        runBrew,
+		dscl: func(ctx context.Context, args ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, "/usr/bin/dscl", append([]string{"."}, args...)...).CombinedOutput()
+			if err != nil {
+				return "", fmt.Errorf("dscl . %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+			}
+			return string(out), nil
+		},
+		spctl: func(ctx context.Context, args ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, "/usr/sbin/spctl", args...).CombinedOutput()
+			return string(out), err
+		},
+		quarantine:       readQuarantineAttribute,
+		removeQuarantine: removeQuarantineAttribute,
+		chown:            os.Lchown,
+		fileOwner:        fileOwner,
+		systemRoot:       "/",
+		sudoUID:          sudoUIDFromEnv(),
+		runAgentAs:       runAgentAsAccount,
 	}
 	h.lingering = func(ctx context.Context) (bool, error) {
 		return userLingers(h.username, h.uid, func(args ...string) (string, error) {
@@ -258,6 +304,11 @@ type metalAgentPaths struct {
 	// outside every directory systemd loads units from.
 	Unit       string
 	UnitBackup string
+	// Config and ConfigBackup are what Plist and PlistBackup are for
+	// --service brew: the formula's config file join writes the agent's flags
+	// to, and the one join replaced.
+	Config       string
+	ConfigBackup string
 }
 
 func newMetalAgentPaths(home string) metalAgentPaths {
@@ -287,6 +338,13 @@ type metalJoinOptions struct {
 	// the one a previous join's LaunchAgent carries.
 	hostIPSet    bool
 	allowlistSet bool
+	// service is what runs the agent: launchd or brew on a Mac, systemd on
+	// Linux; empty is the host's own.
+	service string
+	// system runs the agent at boot as the account serviceUser names.
+	system         bool
+	serviceUser    string
+	serviceUserSet bool
 }
 
 func newMetalJoinCommand() *cobra.Command {
@@ -321,11 +379,30 @@ write (make install-metal-agent, a playbook), since that one carries the
 Mac's own arguments; --force replaces it, without its arguments, and keeps a
 copy for leave to point back to.
 
-Before it uses the join string, join refuses to run as root, checks that
-this user is logged in at the Mac (a LaunchAgent runs only in a GUI login
-session), and checks that the ports the agent binds (--port 9090 and
---client-port 9999 on 127.0.0.1, --ingress-port 9443) are free or held by the
-agent it replaces.
+--service brew runs the agent with brew services, from the
+llmkube-metal-agent formula: join writes the agent's flags to the formula's
+config file, $(brew --prefix)/etc/llmkube/metal-agent.yaml, and starts its
+service. Like the LaunchAgent, it runs in this user's login session.
+
+--system runs the agent at boot, with nobody logged in, as an account of its
+own (--service-user, _llmkube by default), which join creates without a
+password or login shell when it is missing. Run join with sudo. The agent
+keeps its state in /var/db/llmkube/agent and its models in
+/var/db/llmkube/models, logs to /Library/Logs/llmkube, and starts from the
+com.llmkube.metal-agent LaunchDaemon join writes, or with --service brew,
+from sudo brew services --sudo-service-user. 'sudo llmkube metal leave
+--system' removes it. join refuses --system while the agent runs as another
+kind of service; leave that one first.
+
+Before it uses the join string, join refuses to run as root (except with
+--system, which needs it), checks that this user is logged in at the Mac (a
+LaunchAgent runs only in a GUI login session; not with --system), and checks
+that the ports the agent binds (--port 9090 and --client-port 9999 on
+127.0.0.1, --ingress-port 9443) are free or held by the agent it replaces. It
+also removes com.apple.quarantine from an agent binary Gatekeeper accepts as
+notarized, and refuses one it does not accept: a quarantined agent that
+launchd starts with nobody at the screen waits for a prompt nobody can
+answer.
 
 A missing llama-server stops join only for an explicit --llama-server or
 the llama.cpp runtime, the agent's default. With another runtime, such as
@@ -347,6 +424,7 @@ vllm-swift, tensorfold), which the agent refuses at startup on Linux.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.hostIPSet = cmd.Flags().Changed("host-ip")
 			opts.allowlistSet = cmd.Flags().Changed("allowlist")
+			opts.serviceUserSet = cmd.Flags().Changed("service-user")
 			// A join string a terminal wrapped can arrive as several
 			// arguments; Decode ignores the whitespace between them.
 			return runMetalJoin(cmd, strings.Join(args, ""), opts)
@@ -369,6 +447,14 @@ vllm-swift, tensorfold), which the agent refuses at startup on Linux.`,
 		"Comma-separated InferenceServices this host serves (agent --inference-service-allowlist; default: all)")
 	cmd.Flags().StringArrayVar(&opts.agentArgs, "agent-arg", nil,
 		"Another agent flag as <flag>=<value>, such as port=9091 (repeatable; not the flags join sets itself)")
+	cmd.Flags().StringVar(&opts.service, "service", "",
+		"What runs the agent on a Mac: launchd (default, a LaunchAgent join writes) or brew (brew services and the "+
+			"llmkube-metal-agent formula, with the agent's flags in the formula's config file)")
+	cmd.Flags().BoolVar(&opts.system, "system", false,
+		"On a Mac, run the agent at boot as --service-user instead of in this user's login session: a LaunchDaemon "+
+			"join writes, or with --service brew, sudo brew services. Run join with sudo")
+	cmd.Flags().StringVar(&opts.serviceUser, "service-user", metalAgentServiceUserDefault,
+		"Account a --system agent runs as; join creates it, without a password or login shell, when it is missing")
 	return cmd
 }
 
@@ -431,13 +517,24 @@ func runMetalJoin(cmd *cobra.Command, joinString string, opts *metalJoinOptions)
 		return fmt.Errorf("llmkube metal join sets up the Metal agent and runs on the Mac or a Linux host, not on %s",
 			host.goos)
 	}
-	if host.uid == 0 {
+	if err := checkMetalJoinService(host.goos, opts); err != nil {
+		return err
+	}
+	switch {
+	case opts.system && host.uid != 0:
+		return errors.New("--system installs the agent as a system service, which needs root: run llmkube metal " +
+			"join with sudo; the join string has not been used")
+	case !opts.system && host.uid == 0:
 		// The agent runs as the user who joins: in that user's GUI session
 		// (gui/0 has none) or systemd user instance. As root, join would also
 		// write root-owned files under whatever home sudo kept. Checked
 		// before the string is even decoded, so it stays usable.
-		return errors.New("run llmkube metal join as the user the agent runs as, not as root or with sudo; " +
-			"the join string has not been used")
+		hint := ""
+		if host.goos == "darwin" {
+			hint = " (to run the agent at boot as an account of its own, add --system)"
+		}
+		return errors.New("run llmkube metal join as the user the agent runs as, not as root or with sudo" + hint +
+			"; the join string has not been used")
 	}
 	p, err := metaljoin.Decode(joinString)
 	if err != nil {
@@ -453,44 +550,7 @@ func runMetalJoin(cmd *cobra.Command, joinString string, opts *metalJoinOptions)
 	if host.goos == goosLinux {
 		return runSystemdJoin(ctx, host, p, opts, given, out, log)
 	}
-
-	agentBin, err := findMetalAgentBinary(host, opts.agentBinary)
-	if err != nil {
-		return err
-	}
-	llamaServer, missingLlama := findLlamaServer(host, opts.llamaServer)
-	if missingLlama != nil && opts.llamaServer != "" {
-		return missingLlama
-	}
-	paths := newMetalAgentPaths(host.home)
-	if err := checkMetalAgentPlist(paths, opts.force); err != nil {
-		return err
-	}
-	plan, err := planMetalJoinAgentArgs(paths, p, llamaServer, given, log)
-	if err != nil {
-		return err
-	}
-	if err := requireLlamaServer(plan, missingLlama, log); err != nil {
-		return err
-	}
-	ports, err := metalAgentPorts(plan.extras)
-	if err != nil {
-		return err
-	}
-	if err := checkMetalAgentGUISession(ctx, host); err != nil {
-		return err
-	}
-	if err := checkMetalAgentPorts(ctx, host, ports, log); err != nil {
-		return err
-	}
-	if err := metalJoinSetup(ctx, p, opts.tokenLifetime, paths, log); err != nil {
-		return err
-	}
-	started, err := installMetalAgent(ctx, host, paths, metalAgentArgs(agentBin, paths, p, llamaServer, plan), log)
-	if err != nil {
-		return err
-	}
-	return finishMetalJoin(ctx, host, p, paths.Kubeconfig, started, opts.wait, paths.Log, out, log)
+	return runMacJoin(ctx, host, p, opts, given, out, log)
 }
 
 // noun is what join and leave call this machine.
@@ -526,11 +586,20 @@ func (h metalHost) service() hostService {
 	return hostService{
 		noun:         "Mac",
 		supervisor:   "launchd",
-		stopAgent:    fmt.Sprintf("launchctl bootout gui/%d/%s", h.uid, metalAgentLabel),
+		stopAgent:    h.stopAgentCommand(),
 		installAgent: "brew install defilantech/tap/llmkube-metal-agent",
 		installLlama: "brew install llama.cpp",
 		otherRuntime: "omlx",
 	}
+}
+
+// stopAgentCommand is the command that stops the agent's launchd job.
+func (h metalHost) stopAgentCommand() string {
+	job := h.agentJob()
+	if isGUIJob(job) {
+		return "launchctl bootout " + job
+	}
+	return "sudo launchctl bootout " + job
 }
 
 // finishMetalJoin waits up to wait for the agent started at started to be
@@ -804,23 +873,12 @@ func metalJoinSets(paths metalAgentPaths, p metaljoin.Payload, llamaServer strin
 	return sets
 }
 
-// planMetalJoinAgentArgs is the agent's command line beyond what join sets:
-// what the previous join's LaunchAgent carries, with the flags given now
-// over it. It prints what it keeps, replaces and drops.
-func planMetalJoinAgentArgs(paths metalAgentPaths, p metaljoin.Payload, llamaServer string, given []metalJoinExtra,
-	log io.Writer) (metalJoinArgPlan, error) {
-	plist, err := readAgentService(paths.Plist, metalJoinPlistMarker)
-	if err != nil {
-		return metalJoinArgPlan{}, err
-	}
-	return planJoinAgentArgs(launchAgentFile, plist, paths.Plist, paths.PlistBackup, "Mac",
-		metalJoinSets(paths, p, llamaServer), nil, given, log)
-}
-
-// planJoinAgentArgs is planMetalJoinAgentArgs for file, at path in format f,
-// which join keeps as backup when it did not write it, on a noun. defaults
-// are agent flags join writes unless one is given or kept: a previous one
-// equal to its default is join's own, not kept.
+// planJoinAgentArgs is the agent's command line beyond what join sets: what
+// the previous join's file carries, at path in format f, with the flags given
+// now over it, printing what it keeps, replaces and drops. join keeps a file it
+// did not write as backup, on a noun. defaults are agent flags join writes
+// unless one is given or kept: a previous one equal to its default is join's
+// own, not kept.
 func planJoinAgentArgs(f agentServiceFile, file agentServiceState, path, backup, noun string,
 	sets map[string]agentArg, defaults []agentArg, given []metalJoinExtra, log io.Writer) (metalJoinArgPlan, error) {
 	previous, err := previousJoinAgentArgs(path, file, f)
@@ -899,14 +957,18 @@ func checkMetalAgentPlist(paths metalAgentPaths, force bool) error {
 		"Pass --force to replace it (join keeps it as %s), or join another Mac", paths.Plist, paths.PlistBackup)
 }
 
-// installMetalAgent writes the LaunchAgent plist and (re)starts it. A plist
-// join did not write is kept as paths.PlistBackup; an earlier join's is not,
-// so a backup is never overwritten by join's own. It returns when the old
+// installLaunchdAgent writes svc's LaunchAgent plist, or for a system svc
+// its LaunchDaemon, which runs as svc.serviceUser, and (re)starts it. A plist
+// join did not write is kept as svc.paths.PlistBackup; an earlier join's is
+// not, so a backup is never overwritten by join's own. It returns when the old
 // agent had been booted out: the new agent's status is newer than that.
-func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPaths, args []string,
+func installLaunchdAgent(ctx context.Context, host metalHost, svc macAgentService, args []string,
 	log io.Writer) (time.Time, error) {
-	if err := os.MkdirAll(paths.LogDir, 0o700); err != nil {
-		return time.Time{}, fmt.Errorf("create %s: %w", paths.LogDir, err)
+	paths, what := svc.paths, svc.file.what
+	if !svc.system {
+		if err := os.MkdirAll(paths.LogDir, 0o700); err != nil {
+			return time.Time{}, fmt.Errorf("create %s: %w", paths.LogDir, err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(paths.Plist), 0o755); err != nil {
 		return time.Time{}, fmt.Errorf("create %s: %w", filepath.Dir(paths.Plist), err)
@@ -916,11 +978,15 @@ func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPath
 			return time.Time{}, fmt.Errorf("create %s: %w", filepath.Dir(paths.PlistBackup), err)
 		}
 		if err := writeFileAtomic(paths.PlistBackup, old, 0o600); err != nil {
-			return time.Time{}, fmt.Errorf("keep the previous LaunchAgent as %s: %w", paths.PlistBackup, err)
+			return time.Time{}, fmt.Errorf("keep the previous %s as %s: %w", what, paths.PlistBackup, err)
 		}
-		_, _ = fmt.Fprintf(log, "kept the previous LaunchAgent as %s\n", paths.PlistBackup)
+		_, _ = fmt.Fprintf(log, "kept the previous %s as %s\n", what, paths.PlistBackup)
 	}
-	plist, err := renderMetalAgentPlist(args, host.home, paths.Log)
+	userName := ""
+	if svc.system {
+		userName = svc.serviceUser
+	}
+	plist, err := renderMetalAgentPlist(args, svc.home, paths.Log, userName)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -931,23 +997,26 @@ func installMetalAgent(ctx context.Context, host metalHost, paths metalAgentPath
 	if err := writeFileAtomic(writeTarget, plist, 0o644); err != nil {
 		return time.Time{}, fmt.Errorf("write %s: %w", writeTarget, err)
 	}
-	domain := "gui/" + strconv.Itoa(host.uid)
 	// Not loaded yet is the usual case for bootout; anything else surfaces
 	// when bootstrap fails.
-	_, _ = host.launchctl(ctx, "bootout", domain+"/"+metalAgentLabel)
-	_ = waitMetalAgentUnloaded(ctx, host, domain+"/"+metalAgentLabel)
+	_, _ = host.launchctl(ctx, "bootout", svc.job)
+	_ = waitMetalAgentUnloaded(ctx, host, svc.job)
 	// Truncated to the Lease's renewTime precision, so a renewal in the
 	// same microsecond still counts as the new agent's.
 	started := time.Now().Truncate(time.Microsecond)
-	if _, err := host.launchctl(ctx, "bootstrap", domain, paths.Plist); err != nil {
+	if _, err := host.launchctl(ctx, "bootstrap", svc.domain, paths.Plist); err != nil {
+		sudo := ""
+		if svc.system {
+			sudo = "sudo "
+		}
 		return time.Time{}, fmt.Errorf("start the agent: %w; the join string is used up but the agent's "+
-			"credentials are in place, so once that is fixed start it with: launchctl bootstrap %s %q",
-			err, domain, paths.Plist)
+			"credentials are in place, so once that is fixed start it with: %slaunchctl bootstrap %s %q",
+			err, sudo, svc.domain, paths.Plist)
 	}
 	if viaSymlink {
-		_, _ = fmt.Fprintf(log, "started the %s LaunchAgent (%s -> %s)\n", metalAgentLabel, paths.Plist, writeTarget)
+		_, _ = fmt.Fprintf(log, "started the %s %s (%s -> %s)\n", metalAgentLabel, what, paths.Plist, writeTarget)
 	} else {
-		_, _ = fmt.Fprintf(log, "started the %s LaunchAgent (%s)\n", metalAgentLabel, paths.Plist)
+		_, _ = fmt.Fprintf(log, "started the %s %s (%s)\n", metalAgentLabel, what, paths.Plist)
 	}
 	return started, nil
 }
@@ -983,9 +1052,10 @@ func waitMetalAgentUnloaded(ctx context.Context, host metalHost, service string)
 
 // renderMetalAgentPlist renders the LaunchAgent, matching
 // deployment/macos/com.llmkube.metal-agent.plist apart from the arguments.
-// Every value is XML-escaped: paths under a home directory can hold any
-// character.
-func renderMetalAgentPlist(args []string, home, logFile string) ([]byte, error) {
+// With a userName it renders a LaunchDaemon that runs as that account, with
+// home as its HOME. Every value is XML-escaped: paths under a home directory
+// can hold any character.
+func renderMetalAgentPlist(args []string, home, logFile, userName string) ([]byte, error) {
 	esc := func(s string) (string, error) {
 		var b bytes.Buffer
 		if err := xml.EscapeText(&b, []byte(s)); err != nil {
@@ -1019,7 +1089,20 @@ func renderMetalAgentPlist(args []string, home, logFile string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	b.WriteString(`    </array>
+	userNameEntry, homeEntry := "", ""
+	if userName != "" {
+		userNameEsc, err := esc(userName)
+		if err != nil {
+			return nil, err
+		}
+		userNameEntry = `
+    <key>UserName</key>
+    <string>` + userNameEsc + `</string>`
+		homeEntry = `
+        <key>HOME</key>
+        <string>` + homeEsc + `</string>`
+	}
+	b.WriteString(`    </array>` + userNameEntry + `
     <key>AssociatedBundleIdentifiers</key>
     <string>dev.llmkube.metal-agent</string>
     <key>RunAtLoad</key>
@@ -1038,7 +1121,7 @@ func renderMetalAgentPlist(args []string, home, logFile string) ([]byte, error) 
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>GGML_METAL_ENABLE</key>
-        <string>1</string>
+        <string>1</string>` + homeEntry + `
     </dict>
     <key>WorkingDirectory</key>
     <string>` + homeEsc + `</string>
@@ -1150,7 +1233,8 @@ func metalNodeState(mn *inferencev1alpha1.MetalNode) string {
 }
 
 func newMetalLeaveCommand() *cobra.Command {
-	return &cobra.Command{
+	var system bool
+	cmd := &cobra.Command{
 		Use:   "leave",
 		Short: "Stop the Metal agent on this host and remove what join set up",
 		Long: `Stop the com.llmkube.metal-agent LaunchAgent and remove its plist and the
@@ -1172,15 +1256,25 @@ without --state-dir there, it takes the running agent's, else the default
 under the XDG_DATA_HOME the unit sets, and says so. A unit join did not write
 is left running, with the kubeconfig and token in the default state
 directory, which that agent may use. While this user's systemd instance does
-not answer, leave removes nothing.`,
+not answer, leave removes nothing.
+
+After a --service brew join, leave stops the formula's service with brew
+services stop, stops the engines and removes the config file join wrote.
+After a --system join, run 'sudo llmkube metal leave --system': it stops the
+LaunchDaemon or the formula's system service, runs stop-engines as the
+agent's account, and keeps the account and /var/db/llmkube (the agent's
+ingress identity and models).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runMetalLeave(cmd)
+			return runMetalLeave(cmd, system)
 		},
 	}
+	cmd.Flags().BoolVar(&system, "system", false,
+		"Remove the agent a --system join installed (run with sudo)")
+	return cmd
 }
 
-func runMetalLeave(cmd *cobra.Command) error {
+func runMetalLeave(cmd *cobra.Command, system bool) error {
 	host, err := newMetalHost()
 	if err != nil {
 		return err
@@ -1188,15 +1282,26 @@ func runMetalLeave(cmd *cobra.Command) error {
 	if host.goos != "darwin" && host.goos != goosLinux {
 		return fmt.Errorf("llmkube metal leave runs on the Mac or a Linux host, not on %s", host.goos)
 	}
-	if host.uid == 0 {
-		// leave runs the agent binary its LaunchAgent or unit names, a path
-		// the user can write; as root that would run it with root's
-		// privileges.
-		return errors.New("run llmkube metal leave as the user the agent runs as, not as root or with sudo")
-	}
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	switch {
+	case system && host.goos != "darwin":
+		return errors.New("--system is for a Mac's --system join")
+	case system && host.uid != 0:
+		return errors.New("leave --system removes a system service, which needs root: run it with sudo")
+	case system:
+		return runMacSystemLeave(ctx, host, cmd.OutOrStdout(), cmd.ErrOrStderr())
+	case host.uid == 0:
+		// leave runs the agent binary its LaunchAgent or unit names, a path
+		// the user can write; as root that would run it with root's
+		// privileges.
+		hint := ""
+		if host.goos == "darwin" {
+			hint = " (for a --system join, sudo llmkube metal leave --system)"
+		}
+		return errors.New("run llmkube metal leave as the user the agent runs as, not as root or with sudo" + hint)
 	}
 	if host.goos == goosLinux {
 		return runSystemdLeave(ctx, host, cmd.OutOrStdout(), cmd.ErrOrStderr())
@@ -1208,6 +1313,25 @@ func runMetalLeave(cmd *cobra.Command) error {
 	exists, joined, err := readMetalAgentPlist(paths.Plist)
 	if err != nil {
 		return err
+	}
+	if !exists {
+		brewJoined, err := readBrewJoinedConfig(ctx, host)
+		if err != nil {
+			return err
+		}
+		if brewJoined != nil {
+			if metaljoin.FlagValue(brewJoined.args, "kubeconfig", "") != paths.Kubeconfig {
+				return fmt.Errorf("%s holds the flags of an agent a --system join started; leave it with: "+
+					"sudo llmkube metal leave --system", brewJoined.service.config)
+			}
+			removed, err := leaveBrewAgent(ctx, host, brewJoined, "gui/"+strconv.Itoa(host.uid), paths, out,
+				cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			reportMetalLeave(out, host.noun(), removed, node, namespace)
+			return nil
+		}
 	}
 	files := []string{paths.Kubeconfig, paths.Token}
 	domain := "gui/" + strconv.Itoa(host.uid)

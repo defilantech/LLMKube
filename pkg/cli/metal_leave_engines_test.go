@@ -172,7 +172,7 @@ func TestMetalLeaveWithTheAgentBinaryGone(t *testing.T) {
 // real renderer writes, escaping included.
 func TestMetalAgentPlistArgsReadsWhatJoinWrites(t *testing.T) {
 	args := []string{"/Users/a & b/bin/llmkube-metal-agent", "--kubeconfig", "/Users/a & b/<kc>", "--namespace", "ns"}
-	raw, err := renderMetalAgentPlist(args, "/Users/a & b", "/Users/a & b/agent.log")
+	raw, err := renderMetalAgentPlist(args, "/Users/a & b", "/Users/a & b/agent.log", "")
 	if err != nil {
 		t.Fatal(err)
 	}

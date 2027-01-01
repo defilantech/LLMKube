@@ -48,6 +48,7 @@ import (
 	"github.com/defilantech/llmkube/internal/safehttp"
 	"github.com/defilantech/llmkube/pkg/agent/ingress"
 	"github.com/defilantech/llmkube/pkg/agent/policy"
+	"github.com/defilantech/llmkube/pkg/metalnode"
 )
 
 // Inference runtime identifiers used by MetalAgentConfig.Runtime and
@@ -274,6 +275,10 @@ type MetalAgentConfig struct {
 	// ModelStoreCleanupGrace is how long a download must stay unreferenced
 	// before the cleanup acts on it (--model-store-cleanup-grace).
 	ModelStoreCleanupGrace time.Duration
+	// KeepAwake is when the agent holds a macOS power assertion that keeps
+	// the Mac out of system sleep (--keep-awake): metalnode.KeepAwakeServing,
+	// KeepAwakeAlways, or KeepAwakeNever (also for "").
+	KeepAwake string
 
 	// AllowUnsafeExtraArgs relaxes the extraArgs policy on a host whose
 	// InferenceService authors are fully trusted: unknown flags, stray
@@ -404,6 +409,9 @@ type MetalAgent struct {
 	// current level without re-patching ones already observed at it.
 	// Reset on every level transition.
 	pressureObserved map[string]MemoryPressureLevel
+
+	// keepAwake holds the power assertion of --keep-awake (keep_awake.go).
+	keepAwake keepAwake
 
 	// starting records namespacedName keys whose ensureProcess call is
 	// in flight, and keys whose unhealthy engine the health monitor is
@@ -656,6 +664,16 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 			"mode", config.MemoryCheckMode)
 	}
 
+	keepAwakeMode := config.KeepAwake
+	switch keepAwakeMode {
+	case metalnode.KeepAwakeServing, metalnode.KeepAwakeAlways, metalnode.KeepAwakeNever:
+	case "":
+		keepAwakeMode = metalnode.KeepAwakeNever
+	default:
+		logger.Warnw("unknown keep-awake mode, defaulting to never", "mode", config.KeepAwake)
+		keepAwakeMode = metalnode.KeepAwakeNever
+	}
+
 	// Resolve home first: NewRoots needs it to expand a leading "~" in a
 	// configured root, and CheckPath needs it to expand "~" in a checked
 	// path.
@@ -739,6 +757,7 @@ func NewMetalAgent(config MetalAgentConfig) *MetalAgent {
 		relayRegisteredAt:   make(map[string]time.Time),
 		relayNotAdoptedSent: make(map[string]bool),
 		digestMismatches:    newDigestMismatchMemo(),
+		keepAwake:           keepAwake{mode: keepAwakeMode, assertion: newPowerAssertion()},
 	}
 }
 
@@ -1478,6 +1497,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 		a.mu.Lock()
 		delete(a.starting, key)
 		a.mu.Unlock()
+		a.updateKeepAwake()
 	}()
 
 	// Check if process already exists
@@ -1634,6 +1654,9 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	// Admission reserved the estimate; give it back unless the store below
 	// moves it onto the process record.
 	defer a.releaseAdmission(key)
+	// The download and model load ahead keep the Mac awake under
+	// --keep-awake=serving; the refusals above do not.
+	a.updateKeepAwake()
 
 	// Apple Silicon defaults: flash-attn and mlock both ON. The user can
 	// disable flash-attn by setting spec.flashAttention=false. mlock has no
@@ -1706,6 +1729,7 @@ func (a *MetalAgent) reconcileProcess(ctx context.Context, isvc *inferencev1alph
 	managedProcesses.Set(float64(len(a.processes)))
 	a.updateCommittedMetricLocked()
 	a.mu.Unlock()
+	a.updateKeepAwake()
 	// From here deleteProcess owns the engine and its record: it keeps the
 	// record when the stop fails, so the deferred drop must not remove it.
 	stored = true
@@ -1802,6 +1826,7 @@ func (a *MetalAgent) teardownProcess(ctx context.Context, key string) error {
 	process, exists := a.processes[key]
 	if !exists {
 		a.mu.Unlock()
+		a.updateKeepAwake()
 		if hadRestart {
 			// The health monitor stopped the engine and left its endpoint
 			// withdrawn for the restart; nothing else removes it now.
@@ -1813,6 +1838,7 @@ func (a *MetalAgent) teardownProcess(ctx context.Context, key string) error {
 	managedProcesses.Set(float64(len(a.processes)))
 	a.updateCommittedMetricLocked()
 	a.mu.Unlock()
+	a.updateKeepAwake()
 
 	a.logger.Infow("stopping inference service", "key", key)
 	namespace, name := parseKey(key)
@@ -2363,7 +2389,8 @@ func (a *MetalAgent) heartbeatOnce(ctx context.Context) {
 // and re-asserts the registration content, healing any update the agent
 // failed to deliver earlier (#657). wakeHeartbeat runs the same pass at
 // once, so endpoints recover from an API server outage, and a change of the
-// registered address reaches the slices, without waiting for the tick.
+// registered address reaches the slices, without waiting for the tick. Each
+// pass also brings the --keep-awake power assertion up to date.
 func (a *MetalAgent) runHeartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(inferencev1alpha1.DefaultAgentHeartbeatInterval)
 	defer ticker.Stop()
@@ -2377,6 +2404,7 @@ func (a *MetalAgent) runHeartbeatLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		a.updateKeepAwake()
 		a.heartbeatOnce(ctx)
 	}
 }

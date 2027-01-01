@@ -263,6 +263,19 @@ type MetalNodeStatus struct {
 	// +listType=atomic
 	Candidates []MetalNodeCandidate `json:"candidates,omitempty"`
 
+	// KeepAwake is the agent's --keep-awake mode: serving holds a power
+	// assertion that keeps the Mac out of system sleep while an engine runs,
+	// starts or is owed a restart; always holds it while the agent runs;
+	// never does not hold it. Empty when the agent's host has no power
+	// assertions (Linux) or the agent does not report it.
+	// +optional
+	// +kubebuilder:validation:Enum=serving;always;never
+	KeepAwake string `json:"keepAwake,omitempty"`
+
+	// SleepPrevented is true while the agent holds that power assertion.
+	// +optional
+	SleepPrevented bool `json:"sleepPrevented,omitempty"`
+
 	// HostIP is the first candidate the dial-back verified. It is set only
 	// while Reachable is True.
 	// +optional

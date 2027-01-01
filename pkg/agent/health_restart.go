@@ -334,6 +334,7 @@ func (a *MetalAgent) stopForRestart(
 	delete(a.starting, key)
 	if a.restarts[key] != st || ctx.Err() != nil {
 		a.mu.Unlock()
+		a.updateKeepAwake()
 		a.logger.Infow("service torn down or agent stopping while its unhealthy process stopped; not restarting it",
 			"namespace", proc.Namespace, "name", proc.Name)
 		return 0, false

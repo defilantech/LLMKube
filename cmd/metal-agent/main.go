@@ -103,6 +103,7 @@ type AgentConfig struct {
 	DownloadFreeSpaceHeadroom string
 	ModelStoreCleanup         string
 	ModelStoreCleanupGrace    time.Duration
+	KeepAwake                 string
 	AllowUnsafeExtraArgs      bool
 	EngineEnvPassthrough      string
 	IngressPort               int
@@ -485,6 +486,25 @@ func validateModelStoreCleanup(cfg *AgentConfig) error {
 	return nil
 }
 
+// validateFlags runs the checks of flags whose values the agent cannot
+// correct: --model-store-cleanup and its grace, and --keep-awake.
+func validateFlags(cfg *AgentConfig) error {
+	if err := validateModelStoreCleanup(cfg); err != nil {
+		return err
+	}
+	return validateKeepAwake(cfg)
+}
+
+// validateKeepAwake checks --keep-awake.
+func validateKeepAwake(cfg *AgentConfig) error {
+	switch cfg.KeepAwake {
+	case metalnode.KeepAwakeServing, metalnode.KeepAwakeAlways, metalnode.KeepAwakeNever:
+		return nil
+	}
+	return fmt.Errorf("--keep-awake %q must be %s, %s or %s", cfg.KeepAwake,
+		metalnode.KeepAwakeServing, metalnode.KeepAwakeAlways, metalnode.KeepAwakeNever)
+}
+
 // parseByteQuantity parses a flag holding a byte count or a Kubernetes quantity
 // (10Gi, 500M, 1073741824) into a whole, non-negative number of bytes.
 func parseByteQuantity(flagName, value string) (int64, error) {
@@ -713,6 +733,24 @@ func resolveOptionalRuntimeBins(cfg *AgentConfig, logger *zap.SugaredLogger) {
 	}
 }
 
+// exitForVersionOrConfig prints the version and exits for --version, and
+// applies the --config file, exiting when it cannot.
+func exitForVersionOrConfig(showVersion bool, configFile string) {
+	if showVersion {
+		fmt.Printf("llmkube-metal-agent version %s\n", Version)
+		fmt.Printf("  git commit: %s\n", GitCommit)
+		fmt.Printf("  build date: %s\n", BuildDate)
+		os.Exit(0)
+	}
+	if configFile == "" {
+		return
+	}
+	if err := applyConfigFile(flag.CommandLine, configFile); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "llmkube-metal-agent: --config: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == metaljoin.StopEnginesCommand {
 		os.Exit(runStopEnginesCommand(os.Args[2:]))
@@ -858,6 +896,10 @@ func main() {
 	flag.DurationVar(&cfg.ModelStoreCleanupGrace, "model-store-cleanup-grace", agent.DefaultModelStoreCleanupGrace,
 		"How long a download must stay unreferenced before --model-store-cleanup acts on it. An agent restart "+
 			"starts the period again.")
+	flag.StringVar(&cfg.KeepAwake, "keep-awake", metalnode.KeepAwakeServing,
+		"When to hold a macOS power assertion that keeps the Mac out of system sleep: serving (while an engine "+
+			"runs, starts or is owed a restart), always (while the agent runs) or never. macOS only; the system "+
+			"may still sleep on battery, on lid close or when asked to.")
 	flag.BoolVar(&cfg.AllowUnsafeExtraArgs, "allow-unsafe-extra-args", false,
 		"Relax the extraArgs policy (unknown flags, stray tokens, refused non-listener flags, path checks, "+
 			"vllm-swift code-loading) for hosts whose InferenceService authors are fully trusted; flags that "+
@@ -872,14 +914,11 @@ func main() {
 			"starts, in addition to PATH, HOME, USER, LOGNAME, TMPDIR, LANG, TZ, HF_HOME, HF_HUB_CACHE and LC_*. "+
 			"Every other variable in the agent's environment stays with the agent. Default: none.")
 	showVersion := flag.Bool("version", false, "Show version information")
+	configFile := flag.String("config", "",
+		"YAML file of agent flags, each a flag name without dashes and its value, such as namespace: metal. "+
+			"A flag given on the command line overrides the file; a flag in neither keeps its default.")
 	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("llmkube-metal-agent version %s\n", Version)
-		fmt.Printf("  git commit: %s\n", GitCommit)
-		fmt.Printf("  build date: %s\n", BuildDate)
-		os.Exit(0)
-	}
+	exitForVersionOrConfig(*showVersion, *configFile)
 
 	baseLogger, err := newLogger(cfg.LogLevel)
 	if err != nil {
@@ -955,6 +994,7 @@ func main() {
 		"hostIP", hostIP,
 		"logLevel", cfg.LogLevel,
 		"engineEnvPassthrough", engineEnvPassthrough,
+		"keepAwake", cfg.KeepAwake,
 	)
 
 	caps, err := checkHostPlatform(logger)
@@ -969,8 +1009,8 @@ func main() {
 		logger.Errorw("invalid download limit", "error", err)
 		os.Exit(1)
 	}
-	if err := validateModelStoreCleanup(cfg); err != nil {
-		logger.Errorw("invalid model store cleanup setting", "error", err)
+	if err := validateFlags(cfg); err != nil {
+		logger.Errorw("invalid flag", "error", err)
 		os.Exit(1)
 	}
 	logger.Infow("model download cap", "maxDownloadBytes", maxDownloadBytes,
@@ -1086,6 +1126,7 @@ func main() {
 		DownloadFreeSpaceHeadroom: downloadFreeSpaceHeadroom,
 		ModelStoreCleanup:         cfg.ModelStoreCleanup,
 		ModelStoreCleanupGrace:    cfg.ModelStoreCleanupGrace,
+		KeepAwake:                 cfg.KeepAwake,
 		AllowUnsafeExtraArgs:      cfg.AllowUnsafeExtraArgs,
 		EngineEnvPassthrough:      engineEnvPassthrough,
 		IngressPort:               cfg.IngressPort,

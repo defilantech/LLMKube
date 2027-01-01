@@ -828,8 +828,10 @@ MetalNodeStatus is written only by the controller.
 | `status.hostIP` | string |  |  |  | HostIP is the first candidate the dial-back verified. It is set only while Reachable is True. |
 | `status.ingressPort` | integer (int32) |  |  |  | IngressPort is the agent's TLS ingress port. |
 | `status.ingressSPKI` | string |  |  |  | IngressSPKI is the base64 SHA-256 digest of the agent ingress certificate's public key, as the agent reports it. The dial-back and the relay complete TLS only against this key; the dial-back also requires the certificate the agent reports, which must name this MetalNode's UID. |
+| `status.keepAwake` | string |  |  | one of `"serving"`, `"always"`, `"never"` | KeepAwake is the agent's `--keep-awake` mode: serving holds a power assertion that keeps the Mac out of system sleep while an engine runs, starts or is owed a restart; always holds it while the agent runs; never does not hold it. Empty when the agent's host has no power assertions (Linux) or the agent does not report it. |
 | `status.lastHeartbeatTime` | string (date-time) |  |  |  | LastHeartbeatTime is the Lease's renewTime, accurate to about a minute: it advances when AgentConnected changes or when it is more than 60 seconds behind. The Lease holds the exact time. |
 | `status.observedGeneration` | integer (int64) |  |  |  | ObservedGeneration is the spec generation this status reflects. |
+| `status.sleepPrevented` | boolean |  |  |  | SleepPrevented is true while the agent holds that power assertion. |
 | `status.verification` | object |  |  |  | Verification is the dial-back bookkeeping. |
 | `status.verification.consecutiveFailures` | integer (int32) |  |  |  | ConsecutiveFailures counts checks in a row that verified no address; it sets the retry backoff. |
 | `status.verification.inputHash` | string |  |  |  | InputHash identifies the pin, ingress certificate, port, candidate list and verifier placement the last completed check ran against. A change starts a new check. |

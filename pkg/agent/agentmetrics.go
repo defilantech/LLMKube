@@ -36,6 +36,14 @@ var (
 		},
 	)
 
+	powerAssertionHeld = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "llmkube_metal_agent_power_assertion_held",
+			Help: "1 while the agent holds the macOS power assertion that keeps the Mac out of system sleep " +
+				"(--keep-awake), 0 otherwise.",
+		},
+	)
+
 	processHealthy = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "llmkube_metal_agent_process_healthy",
@@ -263,6 +271,7 @@ var AgentCollectors = []prometheus.Collector{
 	clientProxyRequests,
 	ingress.RequestsTotal,
 	managedProcesses,
+	powerAssertionHeld,
 	processHealthy,
 	processRestarts,
 	healthCheckDuration,

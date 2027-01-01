@@ -136,15 +136,15 @@ func procPIDListens(proc string, pid, port int) bool {
 	return false
 }
 
-// metalAgentJobPID is the pid of the com.llmkube.metal-agent job join is
-// about to boot out, from launchctl print's top-level "pid = N" line, or 0
+// metalAgentJobPID is the pid of the agent's launchd job (host.agentJob) join
+// is about to boot out, from launchctl print's top-level "pid = N" line, or 0
 // when it is not loaded or not running. On Linux it is the systemd unit's
 // main pid.
 func metalAgentJobPID(ctx context.Context, host metalHost) int {
 	if host.goos == goosLinux {
 		return systemdAgentMainPID(ctx, host)
 	}
-	out, err := host.launchctl(ctx, "print", "gui/"+strconv.Itoa(host.uid)+"/"+metalAgentLabel)
+	out, err := host.launchctl(ctx, "print", host.agentJob())
 	if err != nil {
 		return 0
 	}

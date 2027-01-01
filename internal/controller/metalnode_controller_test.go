@@ -88,6 +88,9 @@ func testReport(candidates ...metalnode.Candidate) metalnode.Report {
 		IngressPort:  9443,
 		IngressSPKI:  testIngressPin,
 		Candidates:   candidates,
+
+		KeepAwake:      metalnode.KeepAwakeServing,
+		SleepPrevented: true,
 	}
 }
 
@@ -343,6 +346,9 @@ func assertReportCopied(t *testing.T, mn *inferencev1alpha1.MetalNode, renewed t
 	}
 	if st.Capacity == nil || *st.Capacity != wantCapacity {
 		t.Errorf("status capacity = %+v, want %+v", st.Capacity, wantCapacity)
+	}
+	if st.KeepAwake != metalnode.KeepAwakeServing || !st.SleepPrevented {
+		t.Errorf("status keepAwake/sleepPrevented = %q/%t, want the report's serving/true", st.KeepAwake, st.SleepPrevented)
 	}
 	if st.LastHeartbeatTime == nil || !st.LastHeartbeatTime.Time.Equal(renewed) {
 		t.Errorf("lastHeartbeatTime = %v, want the Lease renewTime %v", st.LastHeartbeatTime, renewed)

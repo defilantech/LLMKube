@@ -67,9 +67,14 @@ type goreleaserCask struct {
 	} `json:"uninstall"`
 	// Zap is GoReleaser's zap field. It stays empty: the zap stanza is in
 	// CustomBlock (see caskZap).
-	Zap          map[string]any `json:"zap"`
-	CustomBlock  string         `json:"custom_block"`
-	Caveats      string         `json:"caveats"`
+	Zap         map[string]any `json:"zap"`
+	CustomBlock string         `json:"custom_block"`
+	Caveats     string         `json:"caveats"`
+	Hooks       struct {
+		Post struct {
+			InstallSteps string `json:"install_steps"`
+		} `json:"post"`
+	} `json:"hooks"`
 	CommitAuthor struct {
 		Name  string `json:"name"`
 		Email string `json:"email"`
@@ -463,5 +468,22 @@ func TestCaskPublishesBeforeTheCLIFormula(t *testing.T) {
 	}
 	if formula < goreleaser {
 		t.Errorf("%s: %s runs before GoReleaser publishes the cask; keep it after", releaseWorkflow, formulaScript)
+	}
+}
+
+// TestCaskClearsTheQuarantineBeforeTheFirstLaunch checks the cask's
+// postflight removes com.apple.quarantine from the staged agent (#2755): a
+// quarantined agent launchd starts with nobody at the screen waits before
+// main, and removing the flag after that first launch does not release it.
+// install_steps, not install: Homebrew deprecated the Ruby postflight.
+func TestCaskClearsTheQuarantineBeforeTheFirstLaunch(t *testing.T) {
+	_, cask := loadCaskConfig(t)
+	steps := strings.Join(strings.Fields(cask.Hooks.Post.InstallSteps), " ")
+	want := `run "/usr/bin/xattr", args: ["-d", "com.apple.quarantine", "{{ .StagedPath }}/` + cask.Binaries[0] + `"],`
+	if !strings.HasPrefix(steps, want) {
+		t.Errorf("cask post install_steps = %q, want it to start with %q", steps, want)
+	}
+	if !strings.Contains(steps, "must_succeed: false") {
+		t.Errorf("cask post install_steps = %q; xattr exits 1 when the flag is not there, so it needs must_succeed: false", steps)
 	}
 }

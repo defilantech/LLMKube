@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -80,11 +81,29 @@ type fakeMac struct {
 	realPorts map[int]bool
 	// holders is what lsof reports for a port.
 	holders map[int][]portHolder
+	// job is the launchd service the agent is loaded as; empty is the
+	// LaunchAgent. launchctl print finds no other service.
+	job string
+	// brew answers brew; nil: brew is not installed.
+	brew func(args []string) (string, error)
+	// dscl answers dscl; nil: every record is missing.
+	dscl func(args []string) (string, error)
+	// quarantined maps a file to its com.apple.quarantine attribute, and
+	// spctl is what spctl prints for it.
+	quarantined map[string]string
+	spctl       string
+	// chowned records chown calls as "<path> <uid>:<gid>".
+	chowned []string
+	// owners is what fileOwner reports for a path.
+	owners map[string][2]int
+	// systemRoot stands in for / under a --system join.
+	systemRoot string
+	sudoUID    int
 }
 
 func newFakeMac(t *testing.T) *fakeMac {
 	t.Helper()
-	m := &fakeMac{home: t.TempDir(), uid: 501}
+	m := &fakeMac{home: t.TempDir(), uid: 501, systemRoot: t.TempDir(), sudoUID: -1}
 	m.agentBin = filepath.Join(t.TempDir(), "bin", metalAgentBinary)
 	if err := os.MkdirAll(filepath.Dir(m.agentBin), 0o755); err != nil {
 		t.Fatal(err)
@@ -123,7 +142,7 @@ func newFakeMac(t *testing.T) *fakeMac {
 						}
 						return "gui/" + strconv.Itoa(m.uid) + " = {\n}\n", nil
 					}
-					if !m.loaded {
+					if !m.loaded || args[1] != m.loadedJob() {
 						return "", errors.New("Could not find service")
 					}
 					if m.stopping > 0 {
@@ -181,6 +200,57 @@ func newFakeMac(t *testing.T) *fakeMac {
 				return fakeListener{}, nil
 			},
 			portHolders: func(_ context.Context, port int) []portHolder { return m.holders[port] },
+			brew: func(_ context.Context, args ...string) (string, error) {
+				m.calls = append(m.calls, "brew "+strings.Join(args, " "))
+				if m.brew == nil {
+					return "", errors.New("brew not found on PATH")
+				}
+				return m.brew(args)
+			},
+			dscl: func(_ context.Context, args ...string) (string, error) {
+				m.calls = append(m.calls, "dscl "+strings.Join(args, " "))
+				if m.dscl == nil {
+					return "", errors.New("DS Error: -14136 (" + dsRecordNotFound + ")")
+				}
+				return m.dscl(args)
+			},
+			spctl: func(_ context.Context, args ...string) (string, error) {
+				m.calls = append(m.calls, "spctl "+strings.Join(args, " "))
+				if !strings.Contains(m.spctl, "accepted") {
+					return m.spctl, errors.New("exit status 3")
+				}
+				return m.spctl, nil
+			},
+			quarantine: func(path string) (string, error) { return m.quarantined[path], nil },
+			removeQuarantine: func(path string) error {
+				m.calls = append(m.calls, "remove quarantine "+path)
+				delete(m.quarantined, path)
+				return nil
+			},
+			chown: func(path string, uid, gid int) error {
+				m.chowned = append(m.chowned, fmt.Sprintf("%s %d:%d", path, uid, gid))
+				return nil
+			},
+			fileOwner: func(path string) (int, int, error) {
+				if o, ok := m.owners[path]; ok {
+					return o[0], o[1], nil
+				}
+				return 0, 0, os.ErrNotExist
+			},
+			systemRoot: m.systemRoot,
+			sudoUID:    m.sudoUID,
+			runAgentAs: func(_ context.Context, bin string, args []string, account macServiceAccount,
+				_, _ io.Writer) error {
+				call := fmt.Sprintf("agent as %s(%d) %s %s", account.name, account.uid, bin, strings.Join(args, " "))
+				if m.loaded {
+					call += " (while the agent is loaded)"
+				}
+				m.calls = append(m.calls, call)
+				if m.onAgent != nil {
+					return m.onAgent(args)
+				}
+				return nil
+			},
 		}, nil
 	}
 	t.Cleanup(func() { newMetalHost = prev })
@@ -188,6 +258,15 @@ func newFakeMac(t *testing.T) *fakeMac {
 }
 
 func (m *fakeMac) paths() metalAgentPaths { return newMetalAgentPaths(m.home) }
+
+// loadedJob is the launchd service launchctl print finds while the agent is
+// loaded.
+func (m *fakeMac) loadedJob() string {
+	if m.job != "" {
+		return m.job
+	}
+	return "gui/" + strconv.Itoa(m.uid) + "/" + metalAgentLabel
+}
 
 // fakeListener is a port join's check found free, without binding it: the
 // Mac running the tests may have its own agent on the default ports.
@@ -789,7 +868,7 @@ func TestMetalLeaveUndoesJoin(t *testing.T) {
 func TestRenderMetalAgentPlistEscapes(t *testing.T) {
 	home := t.TempDir()
 	odd := filepath.Join(home, "R&D <models>", metalAgentBinary)
-	raw, err := renderMetalAgentPlist([]string{odd, "--namespace", "macs"}, home, filepath.Join(home, "a&b.log"))
+	raw, err := renderMetalAgentPlist([]string{odd, "--namespace", "macs"}, home, filepath.Join(home, "a&b.log"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -958,8 +1037,10 @@ func TestInstallMetalAgentKeepsThePreviousPlistOutsideLaunchAgents(t *testing.T)
 	}
 	// The second install replaces join's own plist, which must not
 	// overwrite the backup of the one join replaced first.
+	svc := macAgentService{supervisor: metalAgentServiceLaunchd, paths: paths, domain: "gui/" + strconv.Itoa(host.uid),
+		job: host.agentJob(), file: launchAgentFile, home: host.home}
 	for range 2 {
-		if _, err := installMetalAgent(context.Background(), host, paths, []string{mac.agentBin}, io.Discard); err != nil {
+		if _, err := installLaunchdAgent(context.Background(), host, svc, []string{mac.agentBin}, io.Discard); err != nil {
 			t.Fatalf("install: %v", err)
 		}
 	}

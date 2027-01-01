@@ -34,24 +34,39 @@ model, the other runtimes, and the manual and source-build installs.
 brew install defilantech/tap/llmkube defilantech/tap/llmkube-metal-agent
 ```
 
-This installs the release binary as `$(brew --prefix)/bin/llmkube-metal-agent`
-(signed as described under Option 3), `llama.cpp`, and the `llmkube` CLI.
-Name both: the `llmkube-metal-agent` cask does not depend on the `llmkube`
-formula, because Homebrew trusts only the third-party tap items named on the
-command line (see `brew trust`) and refuses to load a dependency from a tap
-you have not trusted. The cask runs on macOS only; the CLI formula also
-installs on Linux.
+This installs the `llmkube-metal-agent` formula, the release binary as
+`$(brew --prefix)/bin/llmkube-metal-agent` (signed as described under
+Option 3), `llama.cpp`, and the `llmkube` CLI. Name both: the agent formula
+does not depend on the `llmkube` formula, because Homebrew trusts only the
+third-party tap items named on the command line (see `brew trust`) and
+refuses to load a dependency from a tap you have not trusted. The agent runs
+on macOS only; the CLI formula also installs on Linux.
 
-The cask does not start the agent. Joining the Mac to a cluster writes the
-LaunchAgent and starts it:
+The tap also has a `llmkube-metal-agent` cask with the same binary, from
+before the formula; `brew install` takes the formula, `--cask` the cask.
+Homebrew quarantines a cask's files and not a formula's, and only a formula
+can run under `brew services`.
+
+Installing does not start the agent. Joining the Mac to a cluster does, in
+one of these ways (your cluster admin creates the string with
+`llmkube metal token create <host-name>`):
 
 ```bash
-llmkube metal join <join-string>   # your cluster admin: llmkube metal token create <host-name>
+llmkube metal join <join-string>                         # LaunchAgent, at login
+llmkube metal join <join-string> --service brew          # brew services, at login
+sudo llmkube metal join <join-string> --system           # LaunchDaemon, at boot, as _llmkube
+sudo llmkube metal join <join-string> --system --service brew
 ```
 
+A `--system` agent starts at boot with nobody logged in and runs as an
+account of its own, which `join` creates; see "Running a Mac as a dedicated
+host" in the [macOS guide](https://llmkube.com/docs/guides/macos-metal).
+
 To run the agent without joining, for example with a kubeconfig you already
-have, run the Homebrew binary under launchd by hand: the plist below is the
-Option 3 one, pointed at the Homebrew binary. Before
+have, write its flags to `$(brew --prefix)/etc/llmkube/metal-agent.yaml`
+(see "Configuration" below) and run `brew services start llmkube-metal-agent`.
+With the cask, run the Homebrew binary under launchd by hand: the plist below
+is the Option 3 one, pointed at the Homebrew binary. Before
 the last command, add `--kubeconfig <file>` to `ProgramArguments` in the
 rendered plist (see "Choosing the cluster" below).
 
@@ -66,15 +81,21 @@ sed -e 's|__HOME__|'"$HOME"'|g' \
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.llmkube.metal-agent.plist
 ```
 
-To upgrade, upgrade the cask and restart the agent. A LaunchAgent that names
-`$(brew --prefix)/bin/llmkube-metal-agent`, as the one above does, survives
-the upgrade because Homebrew relinks that path to the new version, but the
-running agent keeps the old binary until it restarts:
+To upgrade, upgrade the formula (or the cask) and restart the agent. A
+LaunchAgent that names `$(brew --prefix)/bin/llmkube-metal-agent`, as the one
+above does, survives the upgrade because Homebrew relinks that path to the
+new version, but the running agent keeps the old binary until it restarts,
+and Homebrew does not restart it:
 
 ```bash
-brew upgrade --cask llmkube-metal-agent
+brew upgrade llmkube-metal-agent     # with the cask: brew upgrade --cask llmkube-metal-agent
 launchctl kickstart -k gui/$(id -u)/com.llmkube.metal-agent
 ```
+
+Under `brew services`, restart with `brew services restart
+llmkube-metal-agent`; a `--system` agent with
+`sudo launchctl kickstart -k system/com.llmkube.metal-agent` (or
+`system/sh.brew.llmkube-metal-agent` under `brew services`).
 
 If the agent does not come back after an upgrade that changed how the binary
 is signed, reload it as in "Applying a plist change" below. A new binary also
@@ -211,9 +232,27 @@ sudo powermetrics --samplers gpu_power -i 1000
 
 ## Configuration
 
-The agent is configured through the `ProgramArguments` array of the installed
-plist, `~/Library/LaunchAgents/com.llmkube.metal-agent.plist`. The template in
-this directory starts with:
+The agent takes its settings as flags, from its command line and from the
+YAML file `--config` names. The file maps each flag, without its dashes, to a
+value:
+
+```yaml
+namespace: "metal"
+memory-fraction: "0.8"
+eviction-enabled: "true"
+```
+
+A flag on the command line wins over the file, and a flag in neither keeps
+its default. The agent refuses to start on a missing file, a key that is not
+one of its flags (or is `config` or `version`), or a value the flag cannot
+read. The formula's `brew services` job runs the agent with only
+`--config $(brew --prefix)/etc/llmkube/metal-agent.yaml`, the file
+`llmkube metal join --service brew` writes.
+
+Everywhere else the agent is configured through the `ProgramArguments` array
+of the installed plist, `~/Library/LaunchAgents/com.llmkube.metal-agent.plist`
+(`/Library/LaunchDaemons/com.llmkube.metal-agent.plist` after
+`join --system`). The template in this directory starts with:
 
 ```xml
 <key>ProgramArguments</key>
@@ -1184,6 +1223,10 @@ spec:
 
 Admission still counts the full estimate for such a service.
 
+### `--keep-awake` flag (system sleep)
+
+The agent holds a macOS power assertion (`PreventUserIdleSystemSleep` and, on AC power, `PreventSystemSleep`) that keeps the Mac out of system sleep: with `serving`, the default, while an engine runs, starts or is owed a health restart; with `always`, while the agent runs; with `never`, not at all. `pmset -g assertions` lists it under the agent's process as `llmkube-metal-agent: serving N models`; macOS drops it when the agent exits. With `serving`, a Mac that serves nothing may sleep and then does not see a new InferenceService until something wakes it. See [Keeping the Mac awake](https://llmkube.com/docs/guides/macos-metal#keeping-the-mac-awake).
+
 ## Apple Silicon Power Metrics (for InferCost)
 
 The Metal Agent can publish real-time CPU / GPU / ANE / Combined power gauges sourced from macOS `powermetrics`. These gauges are designed to be scraped by [InferCost](https://github.com/defilantech/infercost) for per-token cost attribution on Apple Silicon (where DCGM doesn't exist). The feature is **disabled by default** because `powermetrics` requires root.
@@ -1299,6 +1342,7 @@ The Metal Agent exposes an HTTP server on `127.0.0.1:9090` (configurable via `--
 | `llmkube_metal_agent_model_store_used_bytes` | Gauge | Bytes of regular files under the model store, refreshed every minute |
 | `llmkube_metal_agent_model_store_free_bytes` | Gauge | Free bytes on the model store's filesystem, refreshed every minute |
 | `llmkube_metal_agent_evictions_skipped_total` | Counter | Times the watchdog was at Critical but did not evict. Labels: `reason` (`disabled`, `below_guard`, `empty`, `floor`, `all_protected`, `runtime_ineligible`) |
+| `llmkube_metal_agent_power_assertion_held` | Gauge | 1 while the agent holds the power assertion that keeps the Mac out of system sleep (`--keep-awake`), 0 otherwise |
 | `llmkube_metal_agent_watch_consecutive_failures` | Gauge | Consecutive failed Kubernetes lists by the InferenceService watcher; resets to 0 on success. At `--max-watch-failures` the API counts as unreachable |
 | `llmkube_metal_agent_api_unreachable` | Gauge | 1 while the agent counts the Kubernetes API as unreachable (`--max-watch-failures` or more consecutive failed lists), 0 otherwise. The agent keeps running and its engines keep serving; see [API server outages](#api-server-outages) |
 | `llmkube_metal_agent_local_network_blocked` | Gauge | macOS only: 1 while the API counts as unreachable and the latest failed list failed with no route to host or network unreachable to a private or link-local address, the way macOS refuses an agent without Local Network access; 0 otherwise. See [LAN download fails with `no route to host` after an upgrade](#lan-download-fails-with-no-route-to-host-after-an-upgrade) |
@@ -2063,20 +2107,27 @@ Engines outlive the agent, so stop them before removing anything that
 A joined Mac with Homebrew, in this order:
 
 ```bash
-# On the Mac: stop the agent and its engines, remove the plist, kubeconfig and token
+# On the Mac: stop the agent and its engines, remove the plist (or the
+# brew services flags file), kubeconfig and token.
+# After join --system: sudo llmkube metal leave --system
 llmkube metal leave
 
 # Where you have cluster access: revoke the Mac and delete its objects
 llmkube metal remove <mac> -n <namespace>
 
 # On the Mac: remove the binaries, the agent's state and its logs
-brew uninstall --zap --cask llmkube-metal-agent
-brew uninstall llmkube
+brew uninstall llmkube-metal-agent llmkube
+rm -rf ~/Library/Application\ Support/llmkube/metal-agent ~/Library/Logs/llmkube
 ```
 
-Running `brew uninstall --zap` first stops the agent, which leaves its engines
-running, and deletes the engine records, so nothing will stop those engines
-except killing them by hand.
+With the cask, `brew uninstall --zap --cask llmkube-metal-agent` removes the
+binary, the state and the logs in one step. After `join --system` the state
+is in `/var/db/llmkube` and the logs in `/Library/Logs/llmkube`, and
+`leave --system` keeps the `_llmkube` account and prints how to delete it.
+
+Deleting the state or running `brew uninstall --zap` before `leave` leaves the
+engines running and deletes the engine records, so nothing will stop those
+engines except killing them by hand.
 
 ```bash
 # Using Makefile (stops the agent, runs stop-engines, removes the binary and plist)

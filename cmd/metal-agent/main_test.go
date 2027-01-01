@@ -733,3 +733,38 @@ func TestValidateModelStoreCleanup(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateFlags: the agent's start checks both --model-store-cleanup and
+// --keep-awake.
+func TestValidateFlags(t *testing.T) {
+	valid := AgentConfig{ModelStoreCleanup: "off", KeepAwake: "serving"}
+	if err := validateFlags(&valid); err != nil {
+		t.Errorf("valid flags: %v", err)
+	}
+	badCleanup, badKeepAwake := valid, valid
+	badCleanup.ModelStoreCleanup = "sometimes"
+	badKeepAwake.KeepAwake = "sometimes"
+	for flagName, cfg := range map[string]*AgentConfig{
+		"--model-store-cleanup": &badCleanup, "--keep-awake": &badKeepAwake,
+	} {
+		if err := validateFlags(cfg); err == nil || !strings.Contains(err.Error(), flagName) {
+			t.Errorf("bad %s: error %v, want one naming it", flagName, err)
+		}
+	}
+}
+
+// TestValidateKeepAwake: --keep-awake takes serving, always or never; an
+// empty or unknown value fails the start, naming the flag.
+func TestValidateKeepAwake(t *testing.T) {
+	for _, mode := range []string{"serving", "always", "never"} {
+		if err := validateKeepAwake(&AgentConfig{KeepAwake: mode}); err != nil {
+			t.Errorf("mode %q: %v", mode, err)
+		}
+	}
+	for _, mode := range []string{"", "on", "Serving"} {
+		if err := validateKeepAwake(&AgentConfig{KeepAwake: mode}); err == nil ||
+			!strings.Contains(err.Error(), "--keep-awake") {
+			t.Errorf("mode %q: error %v, want one naming --keep-awake", mode, err)
+		}
+	}
+}
