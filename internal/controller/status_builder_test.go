@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -312,6 +313,112 @@ func TestUpdateStatusAvailableStaysTrueWithReadyReplicas(t *testing.T) {
 	}
 	if cond.Reason != "InferenceReady" {
 		t.Errorf("Available reason = %q, want InferenceReady", cond.Reason)
+	}
+}
+
+// TestUpdateStatusDegradedOnlyWhileFailed pins Degraded to the Failed phase:
+// a Failed pass's error must not outlive it into any phase that follows.
+func TestUpdateStatusDegradedOnlyWhileFailed(t *testing.T) {
+	cases := []struct {
+		phase        string
+		wantDegraded bool
+	}{
+		{PhaseFailed, true},
+		{"Pending", false},
+		{PhaseCreating, false},
+		{"Progressing", false},
+		{PhaseWaitingForGPU, false},
+		{PhaseReady, false},
+		{PhaseStopped, false},
+		{PhaseSuspended, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.phase, func(t *testing.T) {
+			ctx := context.Background()
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "degraded-isvc", Namespace: "default", Generation: 1},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef: "some-model",
+					Replicas: ptrInt32(1),
+				},
+			}
+			r := newStatusBuilderReconciler(t, isvc)
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, PhaseFailed, false, 0, 0, 0, "", "Model not found", nil); err != nil {
+				t.Fatalf("seed Failed: %v", err)
+			}
+
+			readyReplicas := int32(0)
+			if tc.phase == PhaseReady {
+				readyReplicas = 1
+			}
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, tc.phase, true, readyReplicas, readyReplicas, 1, "", "", nil); err != nil {
+				t.Fatalf("updateStatusWithSchedulingInfo: %v", err)
+			}
+
+			got := &inferencev1alpha1.InferenceService{}
+			if err := r.Client.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, got); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			degraded := meta.FindStatusCondition(got.Status.Conditions, ConditionDegraded)
+			if (degraded != nil) != tc.wantDegraded {
+				t.Errorf("phase %q: Degraded = %+v, want present=%v", tc.phase, degraded, tc.wantDegraded)
+			}
+		})
+	}
+}
+
+// TestUpdateStatusAvailableCarriesAnAgentRefusalOnlyWhileCreating: the
+// Available backstop takes the agent's refusal reason only in Creating, and
+// keeps the replica message when the agent wrote no message of its own.
+func TestUpdateStatusAvailableCarriesAnAgentRefusalOnlyWhileCreating(t *testing.T) {
+	cases := []struct {
+		name              string
+		phase             string
+		schedulingMessage string
+		wantReason        string
+		wantMessagePrefix string
+	}{
+		{"creating with the agent's message", PhaseCreating, "failed to start engine", "StartFailed", "failed to start engine"},
+		{"creating without a message", PhaseCreating, "", "StartFailed", "0/1 replicas ready"},
+		{"pending on its Model", "Pending", "failed to start engine", "NoReadyReplicas", "0/1 replicas ready"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: "refusal-isvc", Namespace: "default", Generation: 1},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef: "some-model",
+					Replicas: ptrInt32(1),
+				},
+			}
+			r := newStatusBuilderReconciler(t, isvc)
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, PhaseSuspended, true, 0, 0, 1, "", "", nil); err != nil {
+				t.Fatalf("seed Suspended: %v", err)
+			}
+			isvc.Status.SchedulingStatus = "StartFailed"
+			isvc.Status.SchedulingMessage = tc.schedulingMessage
+			if _, err := r.updateStatusWithSchedulingInfo(
+				ctx, isvc, tc.phase, true, 0, 0, 1, "", "", nil); err != nil {
+				t.Fatalf("updateStatusWithSchedulingInfo: %v", err)
+			}
+
+			got := &inferencev1alpha1.InferenceService{}
+			if err := r.Client.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, got); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			available := meta.FindStatusCondition(got.Status.Conditions, "Available")
+			if available == nil {
+				t.Fatalf("Available condition missing")
+			}
+			if available.Reason != tc.wantReason || !strings.HasPrefix(available.Message, tc.wantMessagePrefix) {
+				t.Errorf("Available = %s %q, want reason %s and a message starting %q",
+					available.Reason, available.Message, tc.wantReason, tc.wantMessagePrefix)
+			}
+		})
 	}
 }
 

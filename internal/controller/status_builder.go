@@ -285,7 +285,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 
 	case "Progressing", "Creating":
@@ -358,7 +357,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 
 	case PhaseSuspended:
@@ -376,7 +374,6 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, condition)
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Progressing")
-		meta.RemoveStatusCondition(&isvc.Status.Conditions, "Degraded")
 		meta.RemoveStatusCondition(&isvc.Status.Conditions, "GPUAvailable")
 	}
 
@@ -387,26 +384,44 @@ func (r *InferenceServiceReconciler) updateStatusWithSchedulingInfo(
 	// "Creating" whenever readyReplicas==0 && desiredReplicas>0, which is not
 	// only cold start: it is also the unplanned-outage path (drained node,
 	// CrashLoopBackOff, ImagePullBackOff, or a metal host going offline via a
-	// stale heartbeat). A service that was Ready and then lost every replica
-	// therefore kept reporting Available=True/"ready and serving requests"
-	// for as long as it stayed down, which is what users and our own e2e
-	// helpers gate on.
+	// stale heartbeat), and the path a resumed or scaled-up service takes.
+	// With nothing serving, Available must say why now: neither True from a
+	// prior Ready nor the Suspended or ManuallyScaledToZero reason of a prior
+	// Suspended or Stopped. A reason the metal agent writes and clears itself
+	// (agentRefusalReasons) is the current cause, so it becomes the reason.
 	//
 	// Enforcing the invariant once here, rather than adding another case,
 	// means a phase added later cannot silently reintroduce this. Phases that
 	// set Available themselves (Ready, Stopped, Suspended) and Failed (which
-	// removes it) are unaffected: this only fires when the condition is still
-	// True with nothing serving.
-	if readyReplicas == 0 && meta.IsStatusConditionTrue(isvc.Status.Conditions, "Available") {
+	// removes it) are unaffected, and a service that never had the condition
+	// does not get one here.
+	availableCondition := meta.FindStatusCondition(isvc.Status.Conditions, "Available")
+	if readyReplicas == 0 && availableCondition != nil && phase != PhaseStopped && phase != PhaseSuspended {
+		availableReason := "NoReadyReplicas"
+		availableMessage := fmt.Sprintf("0/%d replicas ready; service is not serving (phase %s)",
+			desiredReplicas, phase)
+		// Only a start the agent is attempting carries its refusal: in Pending
+		// the service waits on its Model, and a refusal kept from an earlier
+		// start is not the cause.
+		if phase == PhaseCreating && agentRefusalReasons[isvc.Status.SchedulingStatus] {
+			availableReason = isvc.Status.SchedulingStatus
+			if isvc.Status.SchedulingMessage != "" {
+				availableMessage = isvc.Status.SchedulingMessage
+			}
+		}
 		meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
 			Type:               "Available",
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: isvc.Generation,
 			LastTransitionTime: now,
-			Reason:             "NoReadyReplicas",
-			Message: fmt.Sprintf("0/%d replicas ready; service is not serving (phase %s)",
-				desiredReplicas, phase),
+			Reason:             availableReason,
+			Message:            availableMessage,
 		})
+	}
+
+	// Degraded carries a Failed phase's error, so any other phase drops it.
+	if phase != PhaseFailed {
+		meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionDegraded)
 	}
 
 	// Set unconditionally (not gated on phase) so the Suspended condition
