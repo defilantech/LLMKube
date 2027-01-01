@@ -4,12 +4,12 @@ This file lists the maintainers of LLMKube.
 
 ## Current Maintainers
 
-| Maintainer     | GitHub                                       | Areas                                  |
-| -------------- | -------------------------------------------- | -------------------------------------- |
-| Chris Maher    | [@Defilan](https://github.com/Defilan)       | Lead: operator, CLI, Helm, docs        |
-| Jory Irving    | [@joryirving](https://github.com/joryirving) | Foreman (coder/reviewer harness)       |
-| Tanguille      | [@Tanguille](https://github.com/Tanguille)   | Observability                          |
-| Christian Nuss | [@cnuss](https://github.com/cnuss)           | Metal agent (host agents, incl. Linux) |
+| Name           | GitHub ID                                    | Company/Organization        | Areas                                  |
+| -------------- | -------------------------------------------- | --------------------------- | -------------------------------------- |
+| Chris Maher    | [@Defilan](https://github.com/Defilan)       | Ashley Furniture Industries | Lead: operator, CLI, Helm, docs        |
+| Jory Irving    | [@joryirving](https://github.com/joryirving) | <!-- pending reply -->      | Foreman (coder/reviewer harness)       |
+| Tanguille      | [@Tanguille](https://github.com/Tanguille)   | <!-- pending reply -->      | Observability                          |
+| Christian Nuss | [@cnuss](https://github.com/cnuss)           | <!-- pending reply -->      | Metal agent (host agents, incl. Linux) |
 
 Maintainers review and merge pull requests, triage issues, and help set
 technical direction. Area maintainers focus their review and merge authority
