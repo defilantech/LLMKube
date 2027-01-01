@@ -5,6 +5,24 @@ All notable changes to LLMKube will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.6](https://github.com/defilantech/LLMKube/compare/v0.11.5...v0.11.6) (2027-01-01)
+
+
+### Features
+
+* **api:** add the MetalRuntime API and let spec.runtime name one ([#2775](https://github.com/defilantech/LLMKube/issues/2775)) ([cbfcff0](https://github.com/defilantech/LLMKube/commit/cbfcff035f33a40af375388ff47309002767cfdb))
+* **catalog:** add validated vLLM and SGLang entries ([#2752](https://github.com/defilantech/LLMKube/issues/2752)) ([be9094c](https://github.com/defilantech/LLMKube/commit/be9094c31cf61ff73ecb2e74f32ac2dd6175d1a7))
+* **multinode:** give each member its own model cache claim ([#2740](https://github.com/defilantech/LLMKube/issues/2740)) ([3575473](https://github.com/defilantech/LLMKube/commit/3575473f91495bef732d30b157ba7fbadfcd8453))
+* **router:** add inline data classifier and guardrails callout ([#441](https://github.com/defilantech/LLMKube/issues/441)) ([#2749](https://github.com/defilantech/LLMKube/issues/2749)) ([7177d6d](https://github.com/defilantech/LLMKube/commit/7177d6dc34d7319f01d3a2e0bba9eed7261a68f2))
+* **router:** add opt-in stateless MCP server endpoint ([#2730](https://github.com/defilantech/LLMKube/issues/2730)) ([#2751](https://github.com/defilantech/LLMKube/issues/2751)) ([8842afd](https://github.com/defilantech/LLMKube/commit/8842afdfc6555172cf0a1e3d5c1f7976c9ee911b))
+
+
+### Bug Fixes
+
+* **agent:** write no stopped status for a service resumed before markStopped ([#2774](https://github.com/defilantech/LLMKube/issues/2774)) ([2652f35](https://github.com/defilantech/LLMKube/commit/2652f35451de79c5d5e333b6d8330b5beb68100c))
+* **controller:** clear stale Available and Degraded conditions once their cause is gone ([#2773](https://github.com/defilantech/LLMKube/issues/2773)) ([ef092da](https://github.com/defilantech/LLMKube/commit/ef092da64ac728326b558a64c708d4f4f35e71f4))
+* **controller:** upgrade default SGLang images to v1.0.1 ([#2777](https://github.com/defilantech/LLMKube/issues/2777)) ([7cff349](https://github.com/defilantech/LLMKube/commit/7cff349c1f7638978793e36f942c287c803e0db9))
+
 ## [0.11.5](https://github.com/defilantech/LLMKube/compare/v0.11.4...v0.11.5) (2026-12-28)
 
 
