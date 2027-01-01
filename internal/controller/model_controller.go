@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -1937,6 +1938,18 @@ func (r *ModelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&inferencev1alpha1.InferenceService{},
 			handler.EnqueueRequestsFromMapFunc(r.findModelForInferenceService),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		// A multiNode member's claim created again is empty, whatever this
+		// Model staged into the last one (#1752). Creations only: what
+		// happens to a claim later does not change what is on it.
+		Watches(
+			&corev1.PersistentVolumeClaim{},
+			handler.EnqueueRequestsFromMapFunc(r.findModelForMemberClaim),
+			builder.WithPredicates(predicate.Funcs{
+				UpdateFunc:  func(event.UpdateEvent) bool { return false },
+				DeleteFunc:  func(event.DeleteEvent) bool { return false },
+				GenericFunc: func(event.GenericEvent) bool { return false },
+			}),
 		).
 		Complete(rec)
 }

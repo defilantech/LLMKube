@@ -458,9 +458,8 @@ type MultiNodeMemberFabric struct {
 	IBHCA string `json:"ibHCA,omitempty"`
 }
 
-// MultiNodeMemberCache overrides the model cache claim for one member. The
-// cluster may have no ReadWriteMany class, in which case every member needs
-// its own claim pinned to its node.
+// MultiNodeMemberCache overrides the model cache claim for one member, for
+// weights that are already on a claim the user owns.
 type MultiNodeMemberCache struct {
 	// ClaimName is an existing PersistentVolumeClaim in the service namespace
 	// holding the model files for this member.
@@ -478,7 +477,11 @@ type MultiNodeMember struct {
 	// +optional
 	Fabric *MultiNodeMemberFabric `json:"fabric,omitempty"`
 
-	// ModelCache overrides spec.modelCache for this member.
+	// ModelCache overrides spec.modelCache for this member. When it is unset,
+	// spec.modelCache.claimName is unset too, and the operator runs with
+	// --model-cache-mode=perService, the operator creates the member's claim
+	// (<service>-mn-<rank>-model-cache) on its node and stages the weights into
+	// it. In the default shared mode every member mounts the shared cache.
 	// +optional
 	ModelCache *MultiNodeMemberCache `json:"modelCache,omitempty"`
 }

@@ -87,7 +87,7 @@ func classifyPrefetchRequest(isvc *inferencev1alpha1.InferenceService, model *in
 	case draftRef != "":
 		return prefetchUnsupported, fmt.Sprintf("%s %q is not prefetched and its downloader would run on the serving node", draftField, draftRef)
 	case memberClaim != "":
-		return prefetchUnsupported, fmt.Sprintf("multiNode member on node %q mounts its own cache claim %q, which no prefetch stages; the prefetch covers the service-level claim only", memberNode, memberClaim)
+		return prefetchUnsupported, fmt.Sprintf("multiNode member on node %q mounts its own cache claim %q, which no prefetch stages; the prefetch covers only the claims the service or the operator provides", memberNode, memberClaim)
 	case !prefetchableSource(model):
 		return prefetchUnsupported, fmt.Sprintf("source %q is not one the downloader stages ahead of time, so the pods would download it on the serving node", model.Spec.Source)
 	case effectiveModelCacheKey(model) == "":
@@ -284,18 +284,22 @@ func serviceRequestsPrefetch(
 	return kind == prefetchApplies || kind == prefetchPending
 }
 
-// unprefetchedConsumerClaim returns the claim a service's pods mount when
+// unprefetchedConsumerClaims returns the claims a service's pods mount when
 // that service relies on the Model's own prefetch rather than asking for its
 // own, and would download at serve time if the claim were not staged: the
 // Model asks for prefetch, the service does not, and the pods mount a cache
 // claim (not Metal, not an ephemeral or disabled cache, not a pre-staged
-// source). ok is false otherwise.
-func unprefetchedConsumerClaim(cache effectiveModelCache, model *inferencev1alpha1.Model, cacheMode, cachePath string, prefetchRequested bool) (string, bool) {
+// source). Nil otherwise.
+func unprefetchedConsumerClaims(isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, model *inferencev1alpha1.Model, cacheMode, cachePath string, prefetchRequested bool) []string {
 	if prefetchRequested || !modelWantsPrefetch(model) || isMetalModel(model) ||
 		!modelNeedsCachePVC(model, cache, cachePath) {
-		return "", false
+		return nil
 	}
-	return cache.pvcName(cacheMode), true
+	var claims []string
+	for _, m := range serviceCacheMounts(isvc, cache, cacheMode) {
+		claims = append(claims, m.claim)
+	}
+	return claims
 }
 
 // jobSucceeded / jobFailed read the Job's terminal conditions.

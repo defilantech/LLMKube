@@ -151,6 +151,19 @@ func targetedClaims(
 		// No claim of its own and none inherited: the operator gives it a
 		// per-service claim only in perService mode, which is the mode whose
 		// claim exists here; otherwise its pods mount the shared cache.
+		// A multiNode group has one claim per member there instead.
+		if svc.Spec.MultiNode != nil {
+			found := false
+			for rank := range svc.Spec.MultiNode.Members {
+				if member := memberCacheClaimName(svc.Name, rank); exists[member] {
+					own[member] = true
+					found = true
+				}
+			}
+			if found {
+				continue
+			}
+		}
 		if perService := perServiceCacheClaimName(svc.Name); exists[perService] {
 			own[perService] = true
 			continue
@@ -197,6 +210,12 @@ func discoveredClaims(all []purgeTarget) []purgeTarget {
 // cache claim (internal/controller modelCachePVCName).
 func perServiceCacheClaimName(isvcName string) string {
 	return isvcName + "-model-cache"
+}
+
+// memberCacheClaimName mirrors the controller's naming for the cache claim of
+// one multiNode member (internal/controller memberCacheClaimName).
+func memberCacheClaimName(isvcName string, rank int) string {
+	return fmt.Sprintf("%s-mn-%d-model-cache", isvcName, rank)
 }
 
 // purgeKey returns the key `cache clear --model` removes for a model, or an

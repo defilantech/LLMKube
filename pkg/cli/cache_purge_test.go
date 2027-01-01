@@ -747,6 +747,11 @@ func TestTargetedClaims(t *testing.T) {
 		return s
 	}
 
+	group := svc("ring", "qwen", "")
+	group.Spec.MultiNode = &inferencev1alpha1.MultiNodeSpec{
+		Members: []inferencev1alpha1.MultiNodeMember{{Node: "a"}, {Node: "b"}},
+	}
+
 	tests := []struct {
 		name       string
 		all        []purgeTarget
@@ -756,6 +761,21 @@ func TestTargetedClaims(t *testing.T) {
 		staged     []string
 		want       []string
 	}{
+		{
+			// #1752: in perService mode each member has its own claim.
+			name:  "a multiNode group's files are on every member's claim",
+			all:   []purgeTarget{shared, {Name: "ring-mn-0-model-cache"}, {Name: "ring-mn-1-model-cache"}, unrelatedPerService},
+			svcs:  []inferencev1alpha1.InferenceService{group},
+			model: "qwen",
+			want:  []string{"ring-mn-0-model-cache", "ring-mn-1-model-cache"},
+		},
+		{
+			name:  "a multiNode group without member claims is on the shared cache",
+			all:   []purgeTarget{shared, unrelatedPerService},
+			svcs:  []inferencev1alpha1.InferenceService{group},
+			model: "qwen",
+			want:  []string{"llmkube-model-cache"},
+		},
 		{
 			// The controller's sticky target: the Model staged into the shared
 			// cache before the service and its claim appeared, and keeps

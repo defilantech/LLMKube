@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -119,9 +121,35 @@ func (r *InferenceServiceReconciler) prefetchGate(isvc *inferencev1alpha1.Infere
 		g.reason, g.message = ReasonWaitingForModel, why
 		return g
 	}
-	g.applies = true
-	g.claim = cache.pvcName(r.ModelCacheMode)
-	entry := findPrefetchStatus(model, g.claim)
+	// A group whose members have a claim each waits for all of them: a member
+	// whose claim is not staged would fail model-verify while the others hold
+	// their GPUs. A failed claim is reported before one still in progress.
+	var held *prefetchGate
+	var claims []string
+	for _, m := range serviceCacheMounts(isvc, cache, r.ModelCacheMode) {
+		g = prefetchClaimGate(model, m.claim)
+		if g.failed {
+			return g
+		}
+		if !g.satisfied && held == nil {
+			pending := g
+			held = &pending
+		}
+		claims = append(claims, strconv.Quote(m.claim))
+	}
+	if held != nil {
+		return *held
+	}
+	if len(claims) > 1 {
+		g.message = fmt.Sprintf("Model %q is prefetched into cache claims %s; pods mount them read-only at /models", model.Name, strings.Join(claims, ", "))
+	}
+	return g
+}
+
+// prefetchClaimGate reads the Model's prefetch entry for one claim.
+func prefetchClaimGate(model *inferencev1alpha1.Model, claim string) prefetchGate {
+	g := prefetchGate{requested: true, applies: true, claim: claim}
+	entry := findPrefetchStatus(model, claim)
 	g.entry = entry
 	switch {
 	case entry == nil:
@@ -279,8 +307,17 @@ func (r *InferenceServiceReconciler) restagePrefetchOnMissingFiles(ctx context.C
 	if !serviceReportsPrefetchedFilesMissing(isvc) {
 		return
 	}
+	// The condition does not say which member's claim lost its files, so a
+	// group re-verifies each; one that is intact is a cache hit.
+	for _, m := range serviceCacheMounts(isvc, cache, r.ModelCacheMode) {
+		r.restageClaimOnMissingFiles(ctx, isvc, model, m.claim)
+	}
+}
+
+// restageClaimOnMissingFiles deletes the finished prefetch Job of one claim.
+func (r *InferenceServiceReconciler) restageClaimOnMissingFiles(ctx context.Context, isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model, claim string) {
 	cond := meta.FindStatusCondition(isvc.Status.Conditions, ConditionModelTransferHealthy)
-	entry := findPrefetchStatus(model, g.claim)
+	entry := findPrefetchStatus(model, claim)
 	if entry == nil || entry.JobName == "" {
 		return
 	}
@@ -312,10 +349,10 @@ func (r *InferenceServiceReconciler) restagePrefetchOnMissingFiles(ctx context.C
 		return
 	}
 	log.Info("Serving pods found the prefetched files missing; deleted the prefetch job so the Model stages the claim again",
-		"job", job.Name, "claim", g.claim, "model", model.Name)
+		"job", job.Name, "claim", claim, "model", model.Name)
 	if r.Recorder != nil {
 		r.Recorder.Eventf(isvc, nil, corev1.EventTypeWarning, ReasonPrefetchRestaged, "Reconcile",
-			"pods report PrefetchedFilesMissing on claim %q; deleted prefetch job %q so Model %q stages it again", g.claim, job.Name, model.Name)
+			"pods report PrefetchedFilesMissing on claim %q; deleted prefetch job %q so Model %q stages it again", claim, job.Name, model.Name)
 	}
 }
 
@@ -327,16 +364,17 @@ func (r *InferenceServiceReconciler) warnPrefetchTargetMismatch(isvc *inferencev
 	if r.Recorder == nil {
 		return
 	}
-	claim, ok := unprefetchedConsumerClaim(cache, model, r.ModelCacheMode, r.ModelCachePath,
+	claims := unprefetchedConsumerClaims(isvc, cache, model, r.ModelCacheMode, r.ModelCachePath,
 		serviceRequestsPrefetch(isvc, model, cache, r.NetworkIsolation, r.ModelCachePath))
-	if !ok {
+	missing := slices.DeleteFunc(slices.Clone(claims), func(claim string) bool {
+		return findPrefetchStatus(model, claim) != nil
+	})
+	if len(missing) == 0 {
 		return
 	}
+	claim := strings.Join(missing, ", ")
 	var staged []string
 	for _, e := range model.Status.Prefetch {
-		if e.ClaimName == claim {
-			return
-		}
 		if e.Phase == inferencev1alpha1.PrefetchPhaseSucceeded {
 			staged = append(staged, e.ClaimName)
 		}

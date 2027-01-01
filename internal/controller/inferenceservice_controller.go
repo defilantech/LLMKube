@@ -306,8 +306,7 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if r.serviceNeedsCachePVC(inferenceService, model, cache, additionalModels...) {
 		if err := r.ensureModelCachePVC(ctx, inferenceService, cache); err != nil {
 			log.Error(err, "Failed to ensure model cache PVC exists", "namespace", inferenceService.Namespace)
-			return r.updateStatusWithSchedulingInfo(ctx, inferenceService, PhaseFailed, modelReady, 0, inferenceService.Status.Replicas, desiredReplicas, "",
-				fmt.Sprintf("Failed to ensure model cache PVC: %v", err), nil)
+			return r.failOnModelCachePVC(ctx, inferenceService, cache, modelReady, desiredReplicas, err)
 		}
 	}
 
@@ -440,6 +439,18 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	return finalResult, nil
+}
+
+// failOnModelCachePVC marks the service Failed over its cache claim. A refused
+// member claim is retried on a timer: deleting it is the remedy, and claims
+// are not watched.
+func (r *InferenceServiceReconciler) failOnModelCachePVC(ctx context.Context, isvc *inferencev1alpha1.InferenceService, cache effectiveModelCache, modelReady bool, desiredReplicas int32, cause error) (ctrl.Result, error) {
+	result, err := r.updateStatusWithSchedulingInfo(ctx, isvc, PhaseFailed, modelReady, 0, isvc.Status.Replicas, desiredReplicas, "",
+		fmt.Sprintf("Failed to ensure model cache PVC: %v", cause), nil)
+	if managesMemberClaims(isvc, cache, r.ModelCacheMode) {
+		result.RequeueAfter = earliestPositive(result.RequeueAfter, prefetchClaimWait)
+	}
+	return result, err
 }
 
 // checkPreWorkloadGates enforces fail-fast safety gates before any Deployment

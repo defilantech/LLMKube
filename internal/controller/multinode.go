@@ -532,6 +532,8 @@ func (r *InferenceServiceReconciler) constructMemberPods(
 		rank := int32(i) //nolint:gosec // G115: bounded by the CRD's MaxItems=64
 		pod := memberPodFromTemplate(tmpl, pinned, member, rank, mnb, r.InitContainerImage)
 		hashPod := memberPodFromTemplate(hashTmpl, statusless, member, rank, mnb, r.InitContainerImage)
+		mountMemberClaim(&pod.Spec, pinned, cache, r.ModelCacheMode, i)
+		mountMemberClaim(&hashPod.Spec, pinned, cache, r.ModelCacheMode, i)
 		h.Write([]byte(desiredTemplateHash(corev1.PodTemplateSpec{ObjectMeta: hashPod.ObjectMeta, Spec: hashPod.Spec})))
 		pods = append(pods, pod)
 	}
@@ -627,14 +629,6 @@ func memberPodFromTemplate(
 			c.SecurityContext.Capabilities = &corev1.Capabilities{}
 		}
 		c.SecurityContext.Capabilities.Add = append(c.SecurityContext.Capabilities.Add, "IPC_LOCK")
-	}
-
-	if member.ModelCache != nil && member.ModelCache.ClaimName != "" {
-		for i := range spec.Volumes {
-			if spec.Volumes[i].PersistentVolumeClaim != nil {
-				spec.Volumes[i].PersistentVolumeClaim.ClaimName = member.ModelCache.ClaimName
-			}
-		}
 	}
 
 	// After every staging init container, so it runs once the
@@ -1292,6 +1286,9 @@ func (r *InferenceServiceReconciler) reconcileMultiNodeGroup(
 	// also the operator's retry: the failure count is forgotten.
 	if desiredReplicas == 0 {
 		setMultiNodeRecreates(isvc, nil)
+		if err := r.deleteClaimBinders(ctx, isvc); err != nil {
+			return 0, nil, err
+		}
 		if len(existing.Items) > 0 {
 			setMultiNodeStatus(isvc, desired, existing.Items, metav1.ConditionFalse, "Suspended", "spec.suspend or replicas 0")
 			meta.RemoveStatusCondition(&isvc.Status.Conditions, ConditionMultiNodeFormed)
@@ -1338,7 +1335,7 @@ func (r *InferenceServiceReconciler) reconcileMultiNodeGroup(
 		}
 	}
 
-	if held, result, err := r.holdMembersForCACertConfigMap(ctx, isvc, desired, obs, modelReady, desiredReplicas); held || err != nil {
+	if held, result, err := r.holdMemberCreation(ctx, isvc, cache, desired, existing.Items, obs, modelReady, desiredReplicas); held || err != nil {
 		return 0, result, err
 	}
 
@@ -1469,6 +1466,31 @@ func (r *InferenceServiceReconciler) deleteStaleSingleNodeDeployment(ctx context
 	return nil
 }
 
+// holdMemberCreation holds member creation until what the members mount can be
+// mounted: the CA ConfigMap exists and every operator-provided cache claim is
+// bound. held is true when the caller must return result and err without
+// creating members.
+func (r *InferenceServiceReconciler) holdMemberCreation(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	cache effectiveModelCache,
+	desired []*corev1.Pod,
+	existing []corev1.Pod,
+	obs []memberObservation,
+	modelReady bool,
+	desiredReplicas int32,
+) (held bool, result *ctrl.Result, err error) {
+	if held, result, err := r.holdMembersForCACertConfigMap(ctx, isvc, desired, obs, modelReady, desiredReplicas); held || err != nil {
+		return held, result, err
+	}
+	// Only members about to be created need their claims bound; a running one
+	// proves its own is.
+	if len(existing) >= len(desired) {
+		return false, nil, nil
+	}
+	return r.bindMemberClaims(ctx, isvc, cache, desired, existing, modelReady, desiredReplicas)
+}
+
 // holdMembersForCACertConfigMap holds member creation while the operator's
 // custom CA ConfigMap is missing from the service namespace. Every rank renders
 // from one template, so one rank's volumes answer for the group. A member that
@@ -1498,9 +1520,9 @@ func (r *InferenceServiceReconciler) holdMembersForCACertConfigMap(
 	return false, nil, nil
 }
 
-// checkMemberClaims mirrors ensureModelCachePVC for per-member claims: they
-// are user-owned and must exist before use, and a pod pinned to a node with
-// a missing claim would sit Pending forever with no diagnosis.
+// checkMemberClaims mirrors ensureModelCachePVC for the claims members name
+// themselves: they are user-owned and must exist before use, and a pod pinned
+// to a node with a missing claim would sit Pending forever with no diagnosis.
 func (r *InferenceServiceReconciler) checkMemberClaims(ctx context.Context, isvc *inferencev1alpha1.InferenceService) error {
 	for i, m := range isvc.Spec.MultiNode.Members {
 		if m.ModelCache == nil || m.ModelCache.ClaimName == "" {
