@@ -213,9 +213,8 @@ func main() {
 	proxy.Mount(mux)
 
 	srv := &http.Server{
-		Addr: *listen,
-		// Guard wraps the data-plane handler so control paths are rejected before routing.
-		Handler:           proxy.Guard(mux),
+		Addr:              *listen,
+		Handler:           proxy.Handler(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No write timeout: streaming chat completions can be long-lived.
 		// Per-request context handles the real deadline.

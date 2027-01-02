@@ -159,6 +159,24 @@ func TestRouterProxyBinarySmoke(t *testing.T) {
 		t.Errorf("upstream hits after blocked /sleep = %d, want 1", upstreamHits)
 	}
 
+	// Encoded traversal of a non-control endpoint must also be rejected before
+	// reaching a backend.
+	traversalResp, err := http.Post(
+		"http://"+listen+"/v1/%2e%2e/flush_cache",
+		"application/json",
+		strings.NewReader(`{}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /v1/%%2e%%2e/flush_cache: %v", err)
+	}
+	defer func() { _ = traversalResp.Body.Close() }()
+	if traversalResp.StatusCode != http.StatusForbidden {
+		t.Errorf("POST /v1/%%2e%%2e/flush_cache status = %d, want 403", traversalResp.StatusCode)
+	}
+	if upstreamHits != 1 {
+		t.Errorf("upstream hits after blocked traversal = %d, want 1", upstreamHits)
+	}
+
 	// Verify /v1/models also works.
 	modelsResp, err := http.Get("http://" + listen + "/v1/models")
 	if err != nil {

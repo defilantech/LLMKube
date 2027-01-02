@@ -30,7 +30,7 @@ import (
 	prommetrics "github.com/defilantech/llmkube/internal/metrics"
 )
 
-func assertBlockedControlResponse(t *testing.T, rec *httptest.ResponseRecorder) {
+func assertBlockedResponse(t *testing.T, rec *httptest.ResponseRecorder, wantMessage string) {
 	t.Helper()
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403; body=%s", rec.Code, rec.Body.String())
@@ -51,9 +51,14 @@ func assertBlockedControlResponse(t *testing.T, rec *httptest.ResponseRecorder) 
 		t.Errorf("error.code = %#v, want 403", errObj["code"])
 	}
 	msg, ok := errObj["message"].(string)
-	if !ok || msg != blockedControlPathMessage {
-		t.Errorf("error.message = %#v, want %q", errObj["message"], blockedControlPathMessage)
+	if !ok || msg != wantMessage {
+		t.Errorf("error.message = %#v, want %q", errObj["message"], wantMessage)
 	}
+}
+
+func assertBlockedControlResponse(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	assertBlockedResponse(t, rec, blockedControlPathMessage)
 }
 
 func TestControlPathsRejectedAtModelRouter(t *testing.T) {
@@ -118,6 +123,177 @@ func TestControlPathEncodedAndTraversalSpellingsRejected(t *testing.T) {
 				t.Errorf("cloud backend received %d requests, want 0", got)
 			}
 		})
+	}
+}
+
+func TestV1TraversalEscapesRejected(t *testing.T) {
+	paths := []string{
+		"/v1/%2e%2e/load_lora_adapter",
+		"/v1/%2e%2e/unload_lora_adapter",
+		"/v1/%2e%2e/pause",
+		"/v1/%2e%2e/flush_cache",
+		"/v1/%2e%2e/reset_prefix_cache",
+		"/v1/%2e%2e/start_profile",
+		"/v1/%2e%2e/update_weights_from_disk",
+		"/v1/%2e%2e/slots",
+		"/v1/%2e%2e/props",
+		"/v1/../load_lora_adapter",
+		"/v1/../flush_cache",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			h := newProxyHarness(t)
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			rec := httptest.NewRecorder()
+			h.handler.ServeHTTP(rec, req)
+
+			assertBlockedResponse(t, rec, blockedPathTraversalMessage)
+			if got := h.localBack.calls.Load(); got != 0 {
+				t.Errorf("local backend received %d requests, want 0", got)
+			}
+			if got := h.cloudBack.calls.Load(); got != 0 {
+				t.Errorf("cloud backend received %d requests, want 0", got)
+			}
+		})
+	}
+}
+
+func TestHandleOtherV1TraversalRejectedWithoutGuard(t *testing.T) {
+	for _, path := range []string{
+		"/v1/%2e%2e/sleep",
+		"/v1/%2e%2e/load_lora_adapter",
+		"/v1/%2e%2e/flush_cache",
+	} {
+		t.Run(path, func(t *testing.T) {
+			be := newFakeBackend(t)
+			cfg := &Config{
+				Backends:     []Backend{{Name: "local-qwen", Tier: "local", Address: be.URL()}},
+				DefaultRoute: "local-qwen",
+			}
+			proxy := NewProxy(cfg, slog.Default())
+			mux := http.NewServeMux()
+			proxy.Mount(mux)
+
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			assertBlockedResponse(t, rec, blockedPathTraversalMessage)
+			if got := be.calls.Load(); got != 0 {
+				t.Errorf("backend received %d requests, want 0", got)
+			}
+		})
+	}
+}
+
+func TestHandleOtherV1TraversalAuditWithoutGuard(t *testing.T) {
+	be := newFakeBackend(t)
+	cfg := &Config{
+		Backends:     []Backend{{Name: "local-qwen", Tier: "local", Address: be.URL()}},
+		DefaultRoute: "local-qwen",
+		Policy: Policy{
+			AuditLog: AuditLogPolicy{CallerHeader: "X-LLMKube-Client"},
+		},
+	}
+	var buf bytes.Buffer
+	const routerName = "control-path-traversal-raw-mux-test"
+	proxy := NewProxy(cfg, slog.New(slog.NewTextHandler(&buf, nil)), WithRouterName(routerName))
+	mux := http.NewServeMux()
+	proxy.Mount(mux)
+
+	before := testutil.ToFloat64(prommetrics.RouterRequestsTotal.WithLabelValues(
+		routerName, "", "", "", "blocked_path_traversal"))
+	req := httptest.NewRequest(http.MethodPost, "/v1/%2e%2e/flush_cache", strings.NewReader(`{}`))
+	req.Header.Set("X-LLMKube-Client", "opencode")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	assertBlockedResponse(t, rec, blockedPathTraversalMessage)
+	after := testutil.ToFloat64(prommetrics.RouterRequestsTotal.WithLabelValues(
+		routerName, "", "", "", "blocked_path_traversal"))
+	if got := after - before; got != 1 {
+		t.Errorf("blocked_path_traversal counter delta = %v, want 1", got)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "router.dispatch") || !strings.Contains(out, "blocked_path_traversal") || !strings.Contains(out, "caller=opencode") {
+		t.Fatalf("raw-mux traversal request audit missing outcome or attribution: %q", out)
+	}
+	if got := be.calls.Load(); got != 0 {
+		t.Errorf("backend received %d requests, want 0", got)
+	}
+}
+
+func TestTraversalAuditAndMetric(t *testing.T) {
+	be := newFakeBackend(t)
+	cfg := &Config{
+		Backends:     []Backend{{Name: "local-qwen", Tier: "local", Address: be.URL()}},
+		DefaultRoute: "local-qwen",
+		Policy: Policy{
+			AuditLog: AuditLogPolicy{CallerHeader: "X-LLMKube-Client"},
+		},
+	}
+	var buf bytes.Buffer
+	const routerName = "control-path-traversal-test"
+	proxy := NewProxy(cfg, slog.New(slog.NewTextHandler(&buf, nil)), WithRouterName(routerName))
+	mux := http.NewServeMux()
+	proxy.Mount(mux)
+
+	for _, path := range []string{
+		"/v1/%2e%2e/load_lora_adapter",
+		"/v1/../load_lora_adapter",
+		"/v1/%2e%2e/flush_cache",
+		"/v1/../flush_cache",
+	} {
+		buf.Reset()
+		before := testutil.ToFloat64(prommetrics.RouterRequestsTotal.WithLabelValues(
+			routerName, "", "", "", "blocked_path_traversal"))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		req.Header.Set("X-LLMKube-Client", "opencode")
+		rec := httptest.NewRecorder()
+		proxy.Handler(mux).ServeHTTP(rec, req)
+
+		assertBlockedResponse(t, rec, blockedPathTraversalMessage)
+		after := testutil.ToFloat64(prommetrics.RouterRequestsTotal.WithLabelValues(
+			routerName, "", "", "", "blocked_path_traversal"))
+		if got := after - before; got != 1 {
+			t.Errorf("%s: blocked_path_traversal counter delta = %v, want 1", path, got)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "router.dispatch") || !strings.Contains(out, "blocked_path_traversal") || !strings.Contains(out, "caller=opencode") {
+			t.Fatalf("%s: traversal request audit missing outcome or attribution: %q", path, out)
+		}
+	}
+	if got := be.calls.Load(); got != 0 {
+		t.Errorf("backend received %d requests, want 0", got)
+	}
+}
+
+func TestGuardAttributesBlockedRequest(t *testing.T) {
+	be := newFakeBackend(t)
+	cfg := &Config{
+		Backends:     []Backend{{Name: "local-qwen", Tier: "local", Address: be.URL()}},
+		DefaultRoute: "local-qwen",
+		Policy: Policy{
+			AuditLog: AuditLogPolicy{CallerHeader: "X-LLMKube-Client"},
+		},
+	}
+	var buf bytes.Buffer
+	proxy := NewProxy(cfg, slog.New(slog.NewTextHandler(&buf, nil)))
+	mux := http.NewServeMux()
+	proxy.Mount(mux)
+
+	req := httptest.NewRequest(http.MethodPost, "/sleep", strings.NewReader(`{}`))
+	req.Header.Set("X-LLMKube-Client", "opencode")
+	rec := httptest.NewRecorder()
+	proxy.Handler(mux).ServeHTTP(rec, req)
+
+	assertBlockedControlResponse(t, rec)
+	out := buf.String()
+	if !strings.Contains(out, "outcome=blocked_control_path") || !strings.Contains(out, "caller=opencode") {
+		t.Fatalf("blocked request audit missing attribution: %q", out)
+	}
+	if got := be.calls.Load(); got != 0 {
+		t.Errorf("backend received %d requests, want 0", got)
 	}
 }
 
