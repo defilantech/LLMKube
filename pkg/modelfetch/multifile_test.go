@@ -191,14 +191,23 @@ type runHandle struct {
 // origin's gates while it runs.
 func startMultiPlan(t *testing.T, plan Plan, fs CacheFS) *runHandle {
 	t.Helper()
+	return startMultiPlanWithOptions(t, plan, fs)
+}
+
+func withMultiRunHook(fn func(*multiRun)) Option {
+	return func(o *runOptions) { o.onMultiRun = fn }
+}
+
+func startMultiPlanWithOptions(t *testing.T, plan Plan, fs CacheFS, opts ...Option) *runHandle {
+	t.Helper()
 	data, err := json.Marshal(plan)
 	if err != nil {
 		t.Fatalf("marshal plan: %v", err)
 	}
 	h := &runHandle{done: make(chan struct{}), stdout: &syncBuffer{}, stderr: &syncBuffer{}}
+	runOpts := append([]Option{WithWriters(h.stdout, h.stderr), WithCacheFS(fs)}, opts...)
 	go func() {
-		h.err = Run(context.Background(), []string{"--plan", string(data)},
-			WithWriters(h.stdout, h.stderr), WithCacheFS(fs))
+		h.err = Run(context.Background(), []string{"--plan", string(data)}, runOpts...)
 		close(h.done)
 	}()
 	t.Cleanup(func() {
@@ -210,6 +219,32 @@ func startMultiPlan(t *testing.T, plan Plan, fs CacheFS) *runHandle {
 		}
 	})
 	return h
+}
+
+// observedMultiPlan is a run started through real Run so a test can observe
+// the pool's failure state before releasing a held transfer.
+type observedMultiPlan struct {
+	*runHandle
+	run *multiRun
+}
+
+func (o *observedMultiPlan) failed() bool { return o.run.hasFailed() }
+
+func startMultiPlanObserved(t *testing.T, plan Plan, fs CacheFS) *observedMultiPlan {
+	t.Helper()
+	runCh := make(chan *multiRun, 1)
+	h := startMultiPlanWithOptions(t, plan, fs, withMultiRunHook(func(run *multiRun) {
+		runCh <- run
+	}))
+	select {
+	case run := <-runCh:
+		return &observedMultiPlan{runHandle: h, run: run}
+	case <-h.done:
+		t.Fatalf("Run exited before creating the multi-file run: %v\n%s", h.err, h.stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not create the multi-file run in 10s")
+	}
+	return nil
 }
 
 // wait blocks until the run finished and returns its error.
@@ -408,16 +443,20 @@ func TestMultiFile_ConcurrentWorkerFailureDrainsInFlight(t *testing.T) {
 	o := newTempOrigin(t, files)
 	dir := t.TempDir()
 	plan := multiPlan(dir, o.srv.URL, 2, 0,
-		plainFile("missing.bin"), plainFile("a.bin"), plainFile("c.bin"))
-	handle := startMultiPlan(t, plan, &fakeFS{known: true})
+		plainFile("a.bin"), plainFile("missing.bin"), plainFile("c.bin"))
+	handle := startMultiPlanObserved(t, plan, &fakeFS{known: true})
 
 	await(t, "a.bin's transfer to start", func() bool { return o.getCount("a.bin") > 0 })
+	await(t, "missing.bin's failure to be recorded", handle.failed)
 	if n := o.getCount("c.bin"); n != 0 {
 		t.Errorf("c.bin started after a worker failed (%d GETs)", n)
 	}
 	o.releaseAll()
 	if err := handle.wait(t); err == nil {
 		t.Fatalf("the run must fail on missing.bin\n%s", handle.stdout.String())
+	}
+	if n := o.getCount("c.bin"); n != 0 {
+		t.Errorf("c.bin was requested after the failed run finished (%d GETs)", n)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, "a.bin")); err != nil || !bytes.Equal(got, files["a.bin"]) {
 		t.Errorf("a.bin, in flight when the failure happened, did not finish (err %v)", err)
@@ -690,10 +729,11 @@ func TestMultiFile_OwnSweepSparesAnotherFilesPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := multiPlan(dir, o.srv.URL, 2, 0,
-		plainFile("missing.bin"), plainFile("a.bin"), plainFile("c.bin"))
-	handle := startMultiPlan(t, plan, &fakeFS{known: true})
+		plainFile("a.bin"), plainFile("missing.bin"), plainFile("c.bin"))
+	handle := startMultiPlanObserved(t, plan, &fakeFS{known: true})
 
 	await(t, "a.bin's transfer to start", func() bool { return o.getCount("a.bin") > 0 })
+	await(t, "missing.bin's failure to be recorded", handle.failed)
 	o.releaseAll()
 	if err := handle.wait(t); err == nil {
 		t.Fatalf("the run must fail on missing.bin\n%s", handle.stdout.String())
