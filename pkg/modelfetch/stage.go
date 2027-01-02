@@ -60,15 +60,16 @@ var errReported = errors.New("failure already reported")
 
 // fetcher stages one Plan.
 type fetcher struct {
-	plan     *Plan
-	fs       CacheFS
-	stdout   *lineWriter
-	stderr   *lineWriter
-	getenv   func(string) string
-	client   *http.Client
-	target   string
-	token    string
-	progress time.Duration
+	plan       *Plan
+	fs         CacheFS
+	stdout     *lineWriter
+	stderr     *lineWriter
+	getenv     func(string) string
+	client     *http.Client
+	target     string
+	token      string
+	progress   time.Duration
+	onMultiRun func(*multiRun)
 }
 
 // stage runs the plan. The branch order mirrors buildModelInitCommand in

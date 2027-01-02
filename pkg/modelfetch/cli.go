@@ -29,10 +29,11 @@ import (
 // runOptions is the process surface a run can substitute, so a test can present
 // a FUSE cache and capture the two output streams.
 type runOptions struct {
-	fs     CacheFS
-	stdout io.Writer
-	stderr io.Writer
-	getenv func(string) string
+	fs         CacheFS
+	stdout     io.Writer
+	stderr     io.Writer
+	getenv     func(string) string
+	onMultiRun func(*multiRun)
 }
 
 // Option adjusts one run.
@@ -70,12 +71,13 @@ func Run(ctx context.Context, args []string, opts ...Option) error {
 		return err
 	}
 	f := &fetcher{
-		plan:     plan,
-		fs:       o.fs,
-		stdout:   &lineWriter{w: o.stdout},
-		stderr:   &lineWriter{w: o.stderr},
-		getenv:   o.getenv,
-		progress: progressInterval(o.getenv),
+		plan:       plan,
+		fs:         o.fs,
+		stdout:     &lineWriter{w: o.stdout},
+		stderr:     &lineWriter{w: o.stderr},
+		getenv:     o.getenv,
+		progress:   progressInterval(o.getenv),
+		onMultiRun: o.onMultiRun,
 	}
 	err = f.run(ctx)
 	if err != nil && !errors.Is(err, errReported) {

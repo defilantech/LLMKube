@@ -118,6 +118,9 @@ func (f *fetcher) stageMultiFile(ctx context.Context) error {
 		fuseReader: fuseReader,
 		logged:     p.Concurrency > 1,
 	}
+	if f.onMultiRun != nil {
+		f.onMultiRun(run)
+	}
 	if p.SourceKind == SourceKindS3 && !fuseReader {
 		f.sweepPartialsTree(p.CacheDir)
 	}
