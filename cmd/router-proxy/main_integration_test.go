@@ -142,6 +142,23 @@ func TestRouterProxyBinarySmoke(t *testing.T) {
 		t.Errorf("upstream hits = %d, want 1", upstreamHits)
 	}
 
+	// The data-plane handler rejects runtime control endpoints before routing.
+	controlResp, err := http.Post(
+		"http://"+listen+"/sleep",
+		"application/json",
+		strings.NewReader(`{}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /sleep: %v", err)
+	}
+	defer func() { _ = controlResp.Body.Close() }()
+	if controlResp.StatusCode != http.StatusForbidden {
+		t.Errorf("POST /sleep status = %d, want 403", controlResp.StatusCode)
+	}
+	if upstreamHits != 1 {
+		t.Errorf("upstream hits after blocked /sleep = %d, want 1", upstreamHits)
+	}
+
 	// Verify /v1/models also works.
 	modelsResp, err := http.Get("http://" + listen + "/v1/models")
 	if err != nil {

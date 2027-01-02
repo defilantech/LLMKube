@@ -399,6 +399,43 @@ var adapterAdminPaths = map[string]bool{
 	"/v1/unload_lora_adapter": true,
 }
 
+// controlPaths are runtime control endpoints an untrusted inference client must
+// not reach through the ModelRouter data plane.
+var controlPaths = map[string]bool{
+	"/sleep":                     true,
+	"/wake_up":                   true,
+	"/is_sleeping":               true,
+	"/collective_rpc":            true,
+	"/release_kv_cache_memory":   true,
+	"/release_memory_occupation": true,
+	"/resume_memory_occupation":  true,
+}
+
+const blockedControlPathMessage = "the router blocks runtime control endpoints such as /sleep and /wake_up"
+
+// isControlPath reports whether p is a denied runtime control endpoint after
+// decoding and cleaning, so encoded and dot-segment spellings match too.
+func isControlPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	return controlPaths[pathpkg.Clean("/"+p)]
+}
+
+// Guard rejects runtime control endpoints before ServeMux routing, so encoded
+// and traversal spellings cannot bypass the check or reach a backend.
+func (p *Proxy) Guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isControlPath(r.URL.Path) {
+			writeError(w, http.StatusForbidden, blockedControlPathMessage)
+			p.audit(RequestFeatures{}, MatchResult{}, nil, http.StatusForbidden, "blocked_control_path", 0, budgetAudit{})
+			p.observeRequest(r.Context(), &RequestFeatures{}, &MatchResult{}, nil, "blocked_control_path", 0)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // isAdapterAdminPath reports whether p (decoded request path) is one of the
 // blocked adapter administration paths, including unclean or trailing-slash
 // spellings that a runtime would route to the same endpoint.
