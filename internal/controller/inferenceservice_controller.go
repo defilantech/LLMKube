@@ -267,6 +267,12 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	desiredReplicas := desiredReplicaCount(inferenceService)
+	if err := r.reconcileScaleToZeroEarly(ctx, inferenceService, desiredReplicas); err != nil {
+		log.Error(err, "Failed to reconcile scale-to-zero resources")
+		return ctrl.Result{}, err
+	}
+
 	model, modelReady, result, err := r.getModelForInferenceService(ctx, inferenceService)
 	if err != nil || result != nil {
 		if result != nil {
@@ -288,19 +294,6 @@ func (r *InferenceServiceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if blocked, blockResult, blockErr := r.checkPreWorkloadGates(ctx, inferenceService, model, cache, modelReady); blocked {
 		return blockResult, blockErr
-	}
-
-	desiredReplicas := int32(1)
-	if inferenceService.Spec.Replicas != nil {
-		desiredReplicas = *inferenceService.Spec.Replicas
-	}
-
-	// Suspend (spec.suspend) scales the workload to zero without touching
-	// spec.replicas, so unsuspend restores the user's desired count. The
-	// forced zero flows through reconcileDeployment (Deployment replicas),
-	// the metal-agent state, and status.desiredReplicas.
-	if inferenceService.Spec.Suspend {
-		desiredReplicas = 0
 	}
 
 	if r.serviceNeedsCachePVC(inferenceService, model, cache, additionalModels...) {
@@ -879,6 +872,169 @@ func clearDeploymentNameTaken(isvc *inferencev1alpha1.InferenceService) {
 	isvc.Status.WaitingFor = ""
 }
 
+// desiredReplicaCount resolves the requested replica count. Suspend
+// (spec.suspend) scales the workload to zero without touching spec.replicas,
+// so unsuspend restores the user's desired count. The forced zero flows
+// through reconcileDeployment (Deployment replicas), the metal-agent state,
+// and status.desiredReplicas.
+func desiredReplicaCount(isvc *inferencev1alpha1.InferenceService) int32 {
+	desired := int32(1)
+	if isvc.Spec.Replicas != nil {
+		desired = *isvc.Spec.Replicas
+	}
+	if isvc.Spec.Suspend {
+		desired = 0
+	}
+	return desired
+}
+
+// persistScaleToZeroStatus writes AutoscalingReady transitions made by
+// scale-to-zero cleanup so a later error does not drop the in-memory status.
+func (r *InferenceServiceReconciler) persistScaleToZeroStatus(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+) {
+	if err := r.Status().Update(ctx, isvc); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to persist scale-to-zero status")
+	}
+}
+
+// reconcileScaleToZeroEarly removes any owned HPA before propagating replicas,
+// so an HPA cannot scale the Deployment back up between the write and cleanup.
+// HPA read/delete failures propagate so the reconcile retries; replica writes
+// are skipped while an HPA remains.
+func (r *InferenceServiceReconciler) reconcileScaleToZeroEarly(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	desired int32,
+) error {
+	if !scaleToZeroAutoscaling(isvc) {
+		return nil
+	}
+	canWriteReplicas, err := r.reconcileScaleToZeroOwnedHPA(ctx, isvc)
+	if err != nil {
+		return err
+	}
+	if !canWriteReplicas {
+		return nil
+	}
+	return r.reconcileScaleToZeroReplicas(ctx, isvc, desired)
+}
+
+// reconcileScaleToZeroReplicas sets the owned Deployment's replicas to desired
+// for a scale-to-zero service, independent of rollout and prefetch holds.
+func (r *InferenceServiceReconciler) reconcileScaleToZeroReplicas(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+	desired int32,
+) error {
+	if !scaleToZeroAutoscaling(isvc) {
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		dep := &appsv1.Deployment{}
+		err := r.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, dep)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ensureDeploymentOwned(isvc, dep) != nil {
+			return nil
+		}
+		if dep.Spec.Replicas != nil && *dep.Spec.Replicas == desired {
+			return nil
+		}
+		d := desired
+		dep.Spec.Replicas = &d
+		return r.Update(ctx, dep)
+	})
+}
+
+// reconcileScaleToZeroOwnedHPA removes an operator-owned HPA for scale-to-zero
+// and reports refusal states without aborting the reconcile. It returns whether
+// no HPA remains that can scale the Deployment, and propagates Get/Delete errors
+// so an early return cannot skip the HPA retry.
+func (r *InferenceServiceReconciler) reconcileScaleToZeroOwnedHPA(
+	ctx context.Context,
+	isvc *inferencev1alpha1.InferenceService,
+) (bool, error) {
+	if !scaleToZeroAutoscaling(isvc) {
+		return false, nil
+	}
+	log := logf.FromContext(ctx)
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+	err := r.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, hpa)
+	switch {
+	case apierrors.IsNotFound(err):
+		if meta.FindStatusCondition(isvc.Status.Conditions, ConditionAutoscalingReady) != nil {
+			removeAutoscalingReadyCondition(isvc)
+			r.persistScaleToZeroStatus(ctx, isvc)
+		}
+		return true, nil
+	case err != nil:
+		log.Error(err, "Failed to get the HPA for scale-to-zero", "hpa", isvc.Name)
+		if meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
+			Type:               ConditionAutoscalingReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: isvc.Generation,
+			Reason:             ReasonHPAStateUnknown,
+			Message:            fmt.Sprintf("could not read HorizontalPodAutoscaler %s/%s for scale-to-zero; its state is unknown and the reconcile will retry", isvc.Namespace, isvc.Name),
+		}) {
+			r.persistScaleToZeroStatus(ctx, isvc)
+		}
+		return false, fmt.Errorf("failed to get HPA: %w", err)
+	}
+	if err := ensureHPAOwned(isvc, hpa); err != nil {
+		r.reportHPANameTaken(isvc, err)
+		r.persistScaleToZeroStatus(ctx, isvc)
+		return false, nil
+	}
+	if err := r.Delete(ctx, hpa); err != nil && !apierrors.IsNotFound(err) {
+		log.Error(err, "Failed to delete the operator-owned HPA for scale-to-zero", "hpa", isvc.Name)
+		return false, fmt.Errorf("failed to delete HPA: %w", err)
+	}
+	if meta.FindStatusCondition(isvc.Status.Conditions, ConditionAutoscalingReady) != nil {
+		removeAutoscalingReadyCondition(isvc)
+		r.persistScaleToZeroStatus(ctx, isvc)
+	}
+	return true, nil
+}
+
+// cleanupScaleToZeroRefusalHPA deletes an operator-owned HPA left from another
+// autoscaling mode while a refusal stops the sequence before reconcileHPA, and
+// updates AutoscalingReady with the same ownership and error branches as the
+// refusal path: remove it only when no HPA remains or owned deletion succeeds.
+func (r *InferenceServiceReconciler) cleanupScaleToZeroRefusalHPA(ctx context.Context, isvc *inferencev1alpha1.InferenceService) {
+	log := logf.FromContext(ctx)
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+	getErr := r.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, hpa)
+	switch {
+	case getErr == nil && metav1.IsControlledBy(hpa, isvc):
+		if delErr := r.Delete(ctx, hpa); delErr != nil && !apierrors.IsNotFound(delErr) {
+			log.Error(delErr, "Failed to delete the operator-owned HPA for a scale-to-zero refusal", "hpa", isvc.Name)
+		} else {
+			removeAutoscalingReadyCondition(isvc)
+		}
+	case getErr == nil:
+		if takenHPA := ensureHPAOwned(isvc, hpa); takenHPA != nil {
+			setHPANameTakenCondition(isvc, takenHPA)
+		}
+	case apierrors.IsNotFound(getErr):
+		removeAutoscalingReadyCondition(isvc)
+	case getErr != nil:
+		log.Error(getErr, "Failed to get the HPA for a scale-to-zero refusal", "hpa", isvc.Name)
+		meta.SetStatusCondition(&isvc.Status.Conditions, metav1.Condition{
+			Type:               ConditionAutoscalingReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: isvc.Generation,
+			Reason:             ReasonHPAStateUnknown,
+			Message:            fmt.Sprintf("could not read HorizontalPodAutoscaler %s/%s while refusing for scale-to-zero; its state is unknown and the reconcile will retry", isvc.Namespace, isvc.Name),
+		})
+	}
+}
+
 // refuseDeploymentNameTaken records a name-taken refusal and returns the stop
 // result every refusal path returns: a Warning event once per episode, the
 // marker on the scheduling status, and the bounded requeue. The reported phase
@@ -892,9 +1048,13 @@ func clearDeploymentNameTaken(isvc *inferencev1alpha1.InferenceService) {
 // after the refusal is the foreign object. Delete it (the #2010 gate keeps
 // HPAs at this name operator-owned or refused, never adopted) and report the
 // removal on AutoscalingReady=False; a foreign HPA is left alone and reported
-// as HPANameTaken, since reconcileHPA cannot report it itself. The multiNode
-// path never reaches this helper (it runs no Deployment) and gets no HPA at
-// all: reconcileMultiNodeHPA deletes one it owns (#2094).
+// as HPANameTaken, since reconcileHPA cannot report it itself. Scale-to-zero
+// creates no HPA, so it deletes any owned leftover HPA and removes
+// AutoscalingReady when no HPA remains or owned deletion succeeds; a foreign
+// HPA reports HPANameTaken, a Get failure reports HPAStateUnknown, and a
+// failed owned delete leaves the condition for the retry. The multiNode path never
+// reaches this helper (it runs no Deployment) and gets no HPA at all:
+// reconcileMultiNodeHPA deletes one it owns (#2094).
 func (r *InferenceServiceReconciler) refuseDeploymentNameTaken(ctx context.Context, isvc *inferencev1alpha1.InferenceService, nameTakenPreviously bool, modelReady bool, desiredReplicas int32, taken error) (*ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	// The event fires before the status write, so "once per episode" assumes
@@ -906,7 +1066,9 @@ func (r *InferenceServiceReconciler) refuseDeploymentNameTaken(ctx context.Conte
 			inferencev1alpha1.ReasonDeploymentNameTaken, "Reconcile", "%s", taken.Error())
 	}
 
-	if isvc.Spec.Autoscaling != nil {
+	if scaleToZeroAutoscaling(isvc) {
+		r.cleanupScaleToZeroRefusalHPA(ctx, isvc)
+	} else if isvc.Spec.Autoscaling != nil {
 		hpa := &autoscalingv2.HorizontalPodAutoscaler{}
 		getErr := r.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, hpa)
 		switch {
@@ -1099,11 +1261,12 @@ func clearServiceNameTaken(isvc *inferencev1alpha1.InferenceService) {
 // stop result every refusal path returns: a Warning event once per episode,
 // the marker on the scheduling status, and the bounded requeue. The reported
 // phase follows the precedence determinePhase uses, so a suspended or
-// scaled-to-zero service keeps reporting Suspended or Stopped. Nothing is
-// deleted: the Service decides where the generated name routes, so the
+// scaled-to-zero service keeps reporting Suspended or Stopped. No Service
+// write is made: the Service decides where the generated name routes, so the
 // sequence stops before anything that would confirm a route (the endpoint and
-// the normal phase write), while the Deployment and any HPA this service owns
-// keep serving either way.
+// the normal phase write), while the Deployment keeps serving; an HPA this
+// service owns keeps serving for autoscaling modes, and is removed for
+// scale-to-zero.
 func (r *InferenceServiceReconciler) refuseServiceNameTaken(ctx context.Context, isvc *inferencev1alpha1.InferenceService, nameTakenPreviously bool, modelReady bool, desiredReplicas int32, counts replicaCounts, taken error) (*ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	// The event fires before the status write, so "once per episode" assumes
@@ -1124,10 +1287,13 @@ func (r *InferenceServiceReconciler) refuseServiceNameTaken(ctx context.Context,
 	// The refusal stops the sequence before reconcileHPA. Autoscaling not
 	// being configured leaves the condition's removal to reconcileHPA, so do
 	// it here: a mode switch while the name is taken would otherwise strand a
-	// stale AutoscalingReady. An HPA this service owns is left alone, since
-	// it scales this service's own Deployment, so a configured one keeps its
-	// condition as reconcileHPA last left it.
-	if isvc.Spec.Autoscaling == nil {
+	// stale AutoscalingReady. Scale-to-zero creates no HPA, so it removes an
+	// owned HPA and clears the condition unless a foreign/Get/Delete branch
+	// requires reporting it. A configured HPA for another mode is left alone,
+	// since it scales this service's own Deployment.
+	if scaleToZeroAutoscaling(isvc) {
+		r.cleanupScaleToZeroRefusalHPA(ctx, isvc)
+	} else if isvc.Spec.Autoscaling == nil {
 		removeAutoscalingReadyCondition(isvc)
 	}
 	// Ready is forced to zero while Observed carries what this pass actually
@@ -1506,6 +1672,21 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		return nil, replicaCounts{}, nil, res, updateErr
 	}
 
+	// If a scale-to-zero service still has any HPA, preserve live replicas:
+	// the remaining HPA can scale the Deployment back up, so the operator must
+	// not overwrite its count until the HPA is gone.
+	preserveScaleToZeroReplicas := false
+	if scaleToZeroAutoscaling(isvc) && !isvc.Spec.Suspend {
+		hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+		getErr := r.Get(ctx, types.NamespacedName{Name: isvc.Name, Namespace: isvc.Namespace}, hpa)
+		switch {
+		case getErr == nil:
+			preserveScaleToZeroReplicas = true
+		case !apierrors.IsNotFound(getErr):
+			return nil, replicaCounts{}, nil, nil, fmt.Errorf("failed to get HPA before scale-to-zero Deployment update: %w", getErr)
+		}
+	}
+
 	// Deployment.spec.selector is immutable. A Deployment created by an older
 	// operator version can carry a smaller selector than we now generate
 	// (pre-0.8 used {app: <name>}; we now also add inference.llmkube.dev/service).
@@ -1518,6 +1699,9 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 			"name", deployment.Name,
 			"oldSelector", existingDeployment.Spec.Selector,
 			"newSelector", deployment.Spec.Selector)
+		if preserveScaleToZeroReplicas && existingDeployment.Spec.Replicas != nil {
+			deployment.Spec.Replicas = existingDeployment.Spec.Replicas
+		}
 		if err := r.Delete(ctx, existingDeployment); err != nil && !apierrors.IsNotFound(err) {
 			log.Error(err, "Failed to delete stale Deployment for selector migration")
 			return nil, replicaCounts{}, nil, nil, err
@@ -1670,9 +1854,11 @@ func (r *InferenceServiceReconciler) reconcileDeployment(ctx context.Context, is
 		// the live value rather than overwriting it with the operator's desired
 		// count. Setting it to nil does not work here: a plain Update with a nil
 		// replicas field is defaulted back to 1 by the API server, which fights
-		// the HPA on every reconcile. Suspension overrides this: the HPA is
-		// deleted while suspended, and the forced zero must land.
-		if isvc.Spec.Autoscaling != nil && !isvc.Spec.Suspend {
+		// the HPA on every reconcile. Suspension forces zero; scale-to-zero
+		// writes the desired count only when no HPA remains, preserving live
+		// replicas while any HPA can still scale the Deployment.
+		if isvc.Spec.Autoscaling != nil && !isvc.Spec.Suspend &&
+			(!scaleToZeroAutoscaling(isvc) || preserveScaleToZeroReplicas) {
 			existingDeployment.Spec.Replicas = liveReplicas
 		}
 		if err := r.Update(ctx, existingDeployment); err != nil {

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -260,6 +261,34 @@ var _ = Describe("InferenceService Service ownership (#2086)", func() {
 			Expect(got.OwnerReferences).To(HaveLen(1))
 			Expect(got.OwnerReferences[0].Name).To(Equal("other-isvc"))
 			Expect(got.Spec.Selector).To(Equal(map[string]string{"app": "someone-else"}))
+		})
+
+		It("clears a stale AutoscalingReady for scale-to-zero", func() {
+			name := "svc-foreign-scale-to-zero"
+			r := setupDeploymentOwnershipFixture(ctx, name)
+			defer cleanupDeploymentOwnershipFixture(ctx, name)
+
+			isvc := getDeploymentOwnershipISVC(ctx, name)
+			isvc.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1}
+			Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+			isvc = getDeploymentOwnershipISVC(ctx, name)
+			isvc.Status.Conditions = append(isvc.Status.Conditions, metav1.Condition{
+				Type:               ConditionAutoscalingReady,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: isvc.Generation,
+				LastTransitionTime: metav1.Now(),
+				Reason:             ReasonHPAManaged,
+				Message:            "from a mode before scale-to-zero",
+			})
+			Expect(k8sClient.Status().Update(ctx, isvc)).To(Succeed())
+			Expect(k8sClient.Create(ctx, foreignISVCService(name))).To(Succeed())
+
+			_, err := reconcileDeploymentOwnershipFixture(ctx, r, name)
+			Expect(err).NotTo(HaveOccurred())
+			expectServiceNameTaken(ctx, name)
+			isvc = getDeploymentOwnershipISVC(ctx, name)
+			Expect(meta.FindStatusCondition(isvc.Status.Conditions, ConditionAutoscalingReady)).To(BeNil(),
+				"scale-to-zero has no HPA, so a refusal must clear AutoscalingReady")
 		})
 
 		It("clears a stale AutoscalingReady when autoscaling is not configured", func() {
@@ -569,6 +598,187 @@ var _ = Describe("InferenceService Service ownership (#2086)", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: sanitizeDNSName(name), Namespace: "default"}, got)).To(Succeed())
 			Expect(metav1.IsControlledBy(got, isvc)).To(BeTrue(),
 				"an adopted Service is garbage-collected with the InferenceService, so it cannot leak")
+		})
+	})
+
+	Context("scale-to-zero refusal HPA branches", func() {
+		It("reports a foreign HPA as HPANameTaken for Service refusal", func() {
+			name := "svc-scale-to-zero-foreign-hpa"
+			scheme := k8sClient.Scheme()
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-svc-sz-foreign"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    name + "-model",
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCService(name)
+			foreignHPAObj := foreignHPA(name)
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(isvc, foreign, foreignHPAObj).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+				Build()
+			stored := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, stored)).To(Succeed())
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, res, err := r.reconcileService(context.Background(), stored, false, 1, false, replicaCounts{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).NotTo(BeNil())
+			Expect(res.RequeueAfter).To(Equal(2 * time.Minute))
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			Expect(got.Status.SchedulingStatus).To(Equal(serviceNameTaken))
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonHPANameTaken))
+
+			survivor := &autoscalingv2.HorizontalPodAutoscaler{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, survivor)).To(Succeed())
+			Expect(survivor.OwnerReferences).To(BeEmpty())
+		})
+
+		It("reports HPAStateUnknown for Service refusal when the HPA read fails", func() {
+			name := "svc-scale-to-zero-hpa-get-fails"
+			scheme := k8sClient.Scheme()
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-svc-sz-get"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    name + "-model",
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCService(name)
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(isvc, foreign).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ictx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+							return fmt.Errorf("injected HPA get failure")
+						}
+						return cl.Get(ictx, key, obj, opts...)
+					},
+				}).
+				Build()
+			stored := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, stored)).To(Succeed())
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, res, err := r.reconcileService(context.Background(), stored, false, 1, false, replicaCounts{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).NotTo(BeNil())
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonHPAStateUnknown))
+		})
+
+		It("retains AutoscalingReady for Service refusal when the owned HPA delete fails", func() {
+			name := "svc-scale-to-zero-hpa-delete-fails"
+			scheme := k8sClient.Scheme()
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-svc-sz-delete"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    name + "-model",
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCService(name)
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+					ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: name},
+					MaxReplicas:    1,
+				},
+			}
+			Expect(setControllerReferenceUnblocked(isvc, hpa, scheme)).To(Succeed())
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(isvc, foreign, hpa).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ictx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+							return fmt.Errorf("injected HPA delete failure")
+						}
+						return cl.Delete(ictx, obj, opts...)
+					},
+				}).
+				Build()
+			stored := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, stored)).To(Succeed())
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, res, err := r.reconcileService(context.Background(), stored, false, 1, false, replicaCounts{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res).NotTo(BeNil())
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			Expect(got.Status.SchedulingStatus).To(Equal(serviceNameTaken))
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			Expect(cond.Reason).To(Equal(ReasonHPAManaged))
+
+			survivor := &autoscalingv2.HorizontalPodAutoscaler{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, survivor)).To(Succeed())
 		})
 	})
 

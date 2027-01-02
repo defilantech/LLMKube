@@ -683,6 +683,7 @@ type MultiNodeRecreateStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || !has(self.skipModelInit) || !self.skipModelInit",message="runtime radiance needs LLMKube to stage the .rad file; remove spec.skipModelInit"
 // +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || !has(self.radianceConfig.additionalModels) || self.radianceConfig.additionalModels.all(m, m.name != self.modelRef)",message="spec.radianceConfig.additionalModels names must differ from spec.modelRef, the id of the primary model"
 // +kubebuilder:validation:XValidation:rule="!has(self.autoscaling) || !has(self.autoscaling.minReplicas) || self.autoscaling.minReplicas != 0 || !has(self.multiNode)",message="scale-to-zero (minReplicas 0) is not supported with multiNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.autoscaling) || !has(self.autoscaling.minReplicas) || self.autoscaling.minReplicas != 0 || !has(self.replicas) || self.replicas <= 1",message="scale-to-zero (minReplicas 0) requires spec.replicas 1 or less"
 // +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || (has(self.runtime) && self.runtime in ['vllm','sglang'])",message="sleepMode is supported for runtime vllm and sglang only"
 // +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.sleepMode.level) || !(has(self.runtime) && self.runtime == 'sglang')",message="sleepMode.level is vLLM only: SGLang has no sleep levels"
 // +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.multiNode)",message="sleepMode is not supported with multiNode in this release"
@@ -1850,6 +1851,7 @@ type AutoscalingSpec struct {
 
 	// Metrics defines the scaling metrics and target values.
 	// If empty, defaults to llamacpp:requests_processing with target average value of 2.
+	// Ignored when minReplicas is 0, where no HPA is created.
 	// +optional
 	Metrics []MetricSpec `json:"metrics,omitempty"`
 }

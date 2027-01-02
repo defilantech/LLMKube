@@ -522,6 +522,41 @@ var _ = Describe("InferenceService modelCache.prefetch (#2136)", func() {
 	// A cache clear or a recreated claim empties what the status still
 	// records as filled. The pods say so; the service turns that into a
 	// re-stage by deleting the Job, once per episode.
+	It("propagates spec.replicas while a prefetch hold keeps the live Deployment", func() {
+		createCachePVC(ctx, ns, "sz-prefetch-cache")
+		model := readyModel("sz-prefetch-model", "https://example.com/models/sz.gguf", nil)
+		isvc := newService("sz-prefetch", model.Name, &inferencev1alpha1.ModelCacheSpec{ClaimName: "sz-prefetch-cache", Prefetch: true})
+		isvc.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1}
+		Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+		mr, ir := modelReconciler(), isvcReconciler()
+		depKey := types.NamespacedName{Name: isvc.Name, Namespace: ns}
+		jobKey := types.NamespacedName{Name: prefetchTargetJobName(model, "sz-prefetch-cache"), Namespace: ns}
+
+		prefetchModel(mr, model.Name)
+		markJobComplete(ctx, jobKey)
+		model, _, _ = prefetchModel(mr, model.Name)
+		Expect(findPrefetchStatus(model, "sz-prefetch-cache").Phase).To(Equal(inferencev1alpha1.PrefetchPhaseSucceeded))
+		reconcileService(ir, isvc.Name)
+		dep := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, depKey, dep)).To(Succeed())
+		hash := dep.Annotations[AnnotationDesiredTemplateHash]
+		dep.Spec.Replicas = int32Ptr(5)
+		Expect(k8sClient.Update(ctx, dep)).To(Succeed())
+
+		fingerprint := findPrefetchStatus(model, "sz-prefetch-cache").Fingerprint
+		model.Spec.Source = "https://example.com/models/sz-v2.gguf"
+		Expect(k8sClient.Update(ctx, model)).To(Succeed())
+		prefetchUntilRunning(mr, model.Name, "sz-prefetch-cache", fingerprint)
+
+		got := reconcileService(ir, isvc.Name)
+		Expect(meta.FindStatusCondition(got.Status.Conditions, ConditionModelPrefetched).Reason).To(Equal(ReasonWaitingForPrefetch))
+		Expect(k8sClient.Get(ctx, depKey, dep)).To(Succeed())
+		Expect(*dep.Spec.Replicas).To(Equal(int32(1)),
+			"scale-to-zero propagates replicas while a prefetch hold returns the live Deployment")
+		Expect(dep.Annotations[AnnotationDesiredTemplateHash]).To(Equal(hash),
+			"the prefetch hold keeps the live template")
+	})
+
 	It("deletes the prefetch Job once when its pods report the staged files missing", func() {
 		createCachePVC(ctx, ns, "wiped-cache")
 		model := readyModel("wiped-model", "https://example.com/models/llama.gguf", nil)

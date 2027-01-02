@@ -54,8 +54,8 @@ const (
 	// cannot provision the HPA), False/HPAStateUnknown (the HPA could not be
 	// read), False/UnsupportedForMultiNode (spec.autoscaling on a
 	// spec.multiNode service, suspended or not), and absent when there is no
-	// HPA to report on (autoscaling not configured, the service suspended, or
-	// a Metal workload).
+	// HPA to report on (autoscaling not configured, scale-to-zero with
+	// minReplicas 0, the service suspended, or a Metal workload).
 	ConditionAutoscalingReady = "AutoscalingReady"
 
 	// ReasonHPAManaged is set when AutoscalingReady=True: the HPA was created

@@ -123,6 +123,31 @@ var _ = Describe("InferenceService scale-to-zero and sleepMode CRD validation", 
 		Expect(err.Error()).To(ContainSubstring("scale-to-zero (minReplicas 0) requires maxReplicas 1"))
 	})
 
+	It("rejects scale-to-zero with replicas above 1", func() {
+		isvc := newISvc("ss-invalid-replicas", func(s *inferencev1alpha1.InferenceServiceSpec) {
+			s.Replicas = i32(2)
+			s.Autoscaling = scaleToZero(nil, nil)
+		})
+		err := k8sClient.Create(ctx, isvc)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("scale-to-zero (minReplicas 0) requires spec.replicas 1 or less"))
+	})
+
+	It("admits scale-to-zero with replicas 0 or 1", func() {
+		for _, replicas := range []int32{0, 1} {
+			name := "ss-valid-replicas-0"
+			if replicas == 1 {
+				name = "ss-valid-replicas-1"
+			}
+			isvc := newISvc(name, func(s *inferencev1alpha1.InferenceServiceSpec) {
+				s.Replicas = i32(replicas)
+				s.Autoscaling = scaleToZero(nil, nil)
+			})
+			Expect(k8sClient.Create(ctx, isvc)).To(Succeed(), "replicas %d", replicas)
+			Expect(k8sClient.Delete(ctx, isvc)).To(Succeed())
+		}
+	})
+
 	It("rejects idleTimeout without minReplicas 0", func() {
 		isvc := newISvc("ss-invalid-idle", func(s *inferencev1alpha1.InferenceServiceSpec) {
 			s.Autoscaling = &inferencev1alpha1.AutoscalingSpec{

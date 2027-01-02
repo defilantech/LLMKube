@@ -1044,6 +1044,7 @@ spec:
                     description: |-
                       Metrics defines the scaling metrics and target values.
                       If empty, defaults to llamacpp:requests_processing with target average value of 2.
+                      Ignored when minReplicas is 0, where no HPA is created.
                     items:
                       description: MetricSpec defines a single metric for HPA scaling.
                       properties:
@@ -7657,6 +7658,10 @@ spec:
             - message: scale-to-zero (minReplicas 0) is not supported with multiNode
               rule: '!has(self.autoscaling) || !has(self.autoscaling.minReplicas)
                 || self.autoscaling.minReplicas != 0 || !has(self.multiNode)'
+            - message: scale-to-zero (minReplicas 0) requires spec.replicas 1 or less
+              rule: '!has(self.autoscaling) || !has(self.autoscaling.minReplicas)
+                || self.autoscaling.minReplicas != 0 || !has(self.replicas) || self.replicas
+                <= 1'
             - message: sleepMode is supported for runtime vllm and sglang only
               rule: '!has(self.sleepMode) || (has(self.runtime) && self.runtime in
                 [''vllm'',''sglang''])'
