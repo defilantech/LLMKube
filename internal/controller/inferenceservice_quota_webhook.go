@@ -396,7 +396,9 @@ func (v *InferenceServiceQuotaValidator) currentUsage(ctx context.Context, q inf
 // InferenceService admission webhook; charging spec.replicas would let a
 // service admitted at 1 GPU scale to maxReplicas GPU-consuming pods with no
 // further quota check (#1311). maxReplicas is capped at 100 by the CRD, so
-// this is the ceiling the quota must cover.
+// this is the ceiling the quota must cover. Scale-to-zero (minReplicas 0,
+// maxReplicas 1) also caps spec.replicas at 1 by CRD validation, so
+// maxReplicas 1 is its ceiling as well.
 func gpuCount(isvc *inferencev1alpha1.InferenceService, model *inferencev1alpha1.Model) int32 {
 	perPod := apiutil.GPUCount(isvc, model)
 	replicas := int32(1)

@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -634,8 +635,10 @@ func TestTGIDtypeEnum(t *testing.T) {
 // JSON.
 func TestAutoscalingSpecRoundTrip(t *testing.T) {
 	as := AutoscalingSpec{
-		MinReplicas: ptrInt32(1),
-		MaxReplicas: 5,
+		MinReplicas: ptrInt32(0),
+		MaxReplicas: 1,
+		IdleTimeout: &metav1.Duration{Duration: 5 * time.Minute},
+		WakeTimeout: &metav1.Duration{Duration: 5 * time.Minute},
 		Metrics: []MetricSpec{
 			{
 				Type:               "Pods",
@@ -655,6 +658,84 @@ func TestAutoscalingSpecRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(as, got) {
 		t.Fatalf("round-trip mismatch.\noriginal: %#v\ndecoded:  %#v", as, got)
+	}
+}
+
+// TestSleepModeSpecRoundTrip verifies SleepModeSpec round-trips through JSON.
+func TestSleepModeSpecRoundTrip(t *testing.T) {
+	sm := SleepModeSpec{
+		Enabled:     true,
+		Level:       ptrInt32(1),
+		IdleTimeout: &metav1.Duration{Duration: 5 * time.Minute},
+	}
+	data, err := json.Marshal(sm)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+
+	var got SleepModeSpec
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(sm, got) {
+		t.Fatalf("round-trip mismatch.\noriginal: %#v\ndecoded:  %#v", sm, got)
+	}
+}
+
+// TestInferenceServiceDeepCopyScaleToZeroAndSleep verifies the deep-copy paths
+// added for scale-to-zero and sleep mode are independent of the original.
+func TestInferenceServiceDeepCopyScaleToZeroAndSleep(t *testing.T) {
+	scale := &InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "scale", Namespace: "default"},
+		Spec: InferenceServiceSpec{
+			ModelRef: "m",
+			Autoscaling: &AutoscalingSpec{
+				MinReplicas: ptrInt32(0),
+				MaxReplicas: 1,
+				IdleTimeout: &metav1.Duration{Duration: time.Minute},
+				WakeTimeout: &metav1.Duration{Duration: 2 * time.Minute},
+			},
+		},
+	}
+	sleep := &InferenceService{
+		ObjectMeta: metav1.ObjectMeta{Name: "sleep", Namespace: "default"},
+		Spec: InferenceServiceSpec{
+			ModelRef: "m",
+			Runtime:  "vllm",
+			Replicas: ptrInt32(1),
+			SleepMode: &SleepModeSpec{
+				Enabled:     true,
+				Level:       ptrInt32(1),
+				IdleTimeout: &metav1.Duration{Duration: 3 * time.Minute},
+			},
+		},
+	}
+	for name, orig := range map[string]*InferenceService{"scale": scale, "sleep": sleep} {
+		clone := orig.DeepCopy()
+		if !reflect.DeepEqual(orig, clone) {
+			t.Fatalf("%s: clone differs from original", name)
+		}
+		if clone.Spec.Autoscaling != nil {
+			*clone.Spec.Autoscaling.MinReplicas = 9
+			clone.Spec.Autoscaling.IdleTimeout.Duration = 0
+			clone.Spec.Autoscaling.WakeTimeout.Duration = 0
+		}
+		if clone.Spec.SleepMode != nil {
+			*clone.Spec.SleepMode.Level = 2
+			clone.Spec.SleepMode.IdleTimeout.Duration = 0
+		}
+		if reflect.DeepEqual(orig, clone) {
+			t.Fatalf("%s: mutating the clone did not change it", name)
+		}
+		if orig.Spec.Autoscaling != nil &&
+			(*orig.Spec.Autoscaling.MinReplicas != 0 || orig.Spec.Autoscaling.IdleTimeout.Duration != time.Minute ||
+				orig.Spec.Autoscaling.WakeTimeout.Duration != 2*time.Minute) {
+			t.Fatalf("%s: original autoscaling fields changed", name)
+		}
+		if orig.Spec.SleepMode != nil &&
+			(*orig.Spec.SleepMode.Level != 1 || orig.Spec.SleepMode.IdleTimeout.Duration != 3*time.Minute) {
+			t.Fatalf("%s: original sleepMode fields changed", name)
+		}
 	}
 }
 

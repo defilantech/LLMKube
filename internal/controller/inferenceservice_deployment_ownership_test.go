@@ -409,6 +409,247 @@ var _ = Describe("InferenceService Deployment ownership (#2011)", func() {
 			Expect(cond.Reason).To(Equal(ReasonHPAManaged))
 		})
 
+		It("clears AutoscalingReady and removes an owned HPA for scale-to-zero", func() {
+			name := "dep-foreign-scale-to-zero"
+			r := setupDeploymentOwnershipFixture(ctx, name)
+			defer cleanupDeploymentOwnershipFixture(ctx, name)
+
+			isvc := getDeploymentOwnershipISVC(ctx, name)
+			isvc.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1}
+			Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+			isvc = getDeploymentOwnershipISVC(ctx, name)
+
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+					ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{
+						APIVersion: "apps/v1",
+						Kind:       "Deployment",
+						Name:       name,
+					},
+					MaxReplicas: 1,
+				},
+			}
+			Expect(setControllerReferenceUnblocked(isvc, hpa, k8sClient.Scheme())).To(Succeed())
+			Expect(k8sClient.Create(ctx, hpa)).To(Succeed())
+			defer func() {
+				_ = k8sClient.Delete(ctx, &autoscalingv2.HorizontalPodAutoscaler{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				})
+			}()
+
+			foreign := foreignISVCDeployment(name, generatedDeploymentSelector(name))
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			_, err := reconcileDeploymentOwnershipFixture(ctx, r, name)
+			Expect(err).NotTo(HaveOccurred())
+			expectDeploymentNameTaken(ctx, name)
+			cond := meta.FindStatusCondition(getDeploymentOwnershipISVC(ctx, name).Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).To(BeNil(), "scale-to-zero must not report a false HPA refusal")
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &autoscalingv2.HorizontalPodAutoscaler{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "an owned HPA must be removed for scale-to-zero")
+		})
+
+		It("reports a foreign HPA as HPANameTaken for scale-to-zero refusal", func() {
+			name := "dep-scale-to-zero-foreign-hpa"
+			scheme := k8sClient.Scheme()
+			model := &inferencev1alpha1.Model{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-model", Namespace: "default"},
+				Spec: inferencev1alpha1.ModelSpec{
+					Source:   "https://example.com/model.gguf",
+					Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "cpu"},
+				},
+				Status: inferencev1alpha1.ModelStatus{Phase: PhaseReady},
+			}
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-sz-foreign-hpa"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    model.Name,
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCDeployment(name, generatedDeploymentSelector(name))
+			foreignHPAObj := foreignHPA(name)
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(model, isvc, foreign, foreignHPAObj).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}, &inferencev1alpha1.Model{}).
+				Build()
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, _, _, result, err := r.reconcileDeployment(context.Background(), isvc, resolveEffectiveModelCache(isvc, model), model, nil, nil, 1, true, false, r.runtimeCachePlan(isvc, model, resolveEffectiveModelCache(isvc, model), resolveBackend(isvc)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(2 * time.Minute))
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			Expect(got.Status.SchedulingStatus).To(Equal(inferencev1alpha1.ReasonDeploymentNameTaken))
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonHPANameTaken))
+
+			survivor := &autoscalingv2.HorizontalPodAutoscaler{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, survivor)).To(Succeed())
+			Expect(survivor.OwnerReferences).To(BeEmpty())
+		})
+
+		It("reports HPAStateUnknown for a scale-to-zero refusal when the HPA read fails", func() {
+			name := "dep-scale-to-zero-hpa-get-fails"
+			scheme := k8sClient.Scheme()
+			model := &inferencev1alpha1.Model{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-model", Namespace: "default"},
+				Spec: inferencev1alpha1.ModelSpec{
+					Source:   "https://example.com/model.gguf",
+					Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "cpu"},
+				},
+				Status: inferencev1alpha1.ModelStatus{Phase: PhaseReady},
+			}
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-sz-hpa-get"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    model.Name,
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCDeployment(name, generatedDeploymentSelector(name))
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(model, isvc, foreign).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}, &inferencev1alpha1.Model{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ictx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+							return fmt.Errorf("injected HPA get failure")
+						}
+						return cl.Get(ictx, key, obj, opts...)
+					},
+				}).
+				Build()
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, _, _, result, err := r.reconcileDeployment(context.Background(), isvc, resolveEffectiveModelCache(isvc, model), model, nil, nil, 1, true, false, r.runtimeCachePlan(isvc, model, resolveEffectiveModelCache(isvc, model), resolveBackend(isvc)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(2 * time.Minute))
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+			Expect(cond.Reason).To(Equal(ReasonHPAStateUnknown))
+		})
+
+		It("retains AutoscalingReady for a scale-to-zero refusal when the owned HPA delete fails", func() {
+			name := "dep-scale-to-zero-hpa-delete-fails"
+			scheme := k8sClient.Scheme()
+			model := &inferencev1alpha1.Model{
+				ObjectMeta: metav1.ObjectMeta{Name: name + "-model", Namespace: "default"},
+				Spec: inferencev1alpha1.ModelSpec{
+					Source:   "https://example.com/model.gguf",
+					Hardware: &inferencev1alpha1.HardwareSpec{Accelerator: "cpu"},
+				},
+				Status: inferencev1alpha1.ModelStatus{Phase: PhaseReady},
+			}
+			replicas := int32(1)
+			isvc := &inferencev1alpha1.InferenceService{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: "uid-sz-hpa-delete"},
+				Spec: inferencev1alpha1.InferenceServiceSpec{
+					ModelRef:    model.Name,
+					Replicas:    &replicas,
+					Image:       "ghcr.io/ggml-org/llama.cpp:server",
+					Autoscaling: &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1},
+				},
+				Status: inferencev1alpha1.InferenceServiceStatus{
+					Conditions: []metav1.Condition{{
+						Type:               ConditionAutoscalingReady,
+						Status:             metav1.ConditionTrue,
+						ObservedGeneration: 1,
+						Reason:             ReasonHPAManaged,
+						Message:            "from a previous pass",
+					}},
+				},
+			}
+			foreign := foreignISVCDeployment(name, generatedDeploymentSelector(name))
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+					ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: name},
+					MaxReplicas:    1,
+				},
+			}
+			Expect(setControllerReferenceUnblocked(isvc, hpa, scheme)).To(Succeed())
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(model, isvc, foreign, hpa).
+				WithStatusSubresource(&inferencev1alpha1.InferenceService{}, &inferencev1alpha1.Model{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ictx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if _, ok := obj.(*autoscalingv2.HorizontalPodAutoscaler); ok {
+							return fmt.Errorf("injected HPA delete failure")
+						}
+						return cl.Delete(ictx, obj, opts...)
+					},
+				}).
+				Build()
+			r := &InferenceServiceReconciler{
+				Client:             c,
+				Scheme:             scheme,
+				InitContainerImage: "docker.io/curlimages/curl:8.18.0",
+			}
+
+			_, _, _, result, err := r.reconcileDeployment(context.Background(), isvc, resolveEffectiveModelCache(isvc, model), model, nil, nil, 1, true, false, r.runtimeCachePlan(isvc, model, resolveEffectiveModelCache(isvc, model), resolveBackend(isvc)))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(2 * time.Minute))
+
+			got := &inferencev1alpha1.InferenceService{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, got)).To(Succeed())
+			Expect(got.Status.SchedulingStatus).To(Equal(inferencev1alpha1.ReasonDeploymentNameTaken))
+			cond := meta.FindStatusCondition(got.Status.Conditions, ConditionAutoscalingReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(metav1.ConditionTrue),
+				"a failed owned HPA delete leaves the condition for the retry")
+			Expect(cond.Reason).To(Equal(ReasonHPAManaged))
+
+			survivor := &autoscalingv2.HorizontalPodAutoscaler{}
+			Expect(c.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, survivor)).To(Succeed())
+		})
+
 		It("reports an unreadable HPA as HPAStateUnknown while refusing", func() {
 			name := "dep-hpa-get-fails"
 			scheme := k8sClient.Scheme()

@@ -682,6 +682,14 @@ type MultiNodeRecreateStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || (has(self.image) && size(self.image) > 0)",message="runtime radiance needs spec.image: LLMKube ships no default Radiance image"
 // +kubebuilder:validation:XValidation:rule="!has(self.runtime) || self.runtime != 'radiance' || !has(self.skipModelInit) || !self.skipModelInit",message="runtime radiance needs LLMKube to stage the .rad file; remove spec.skipModelInit"
 // +kubebuilder:validation:XValidation:rule="!has(self.radianceConfig) || !has(self.radianceConfig.additionalModels) || self.radianceConfig.additionalModels.all(m, m.name != self.modelRef)",message="spec.radianceConfig.additionalModels names must differ from spec.modelRef, the id of the primary model"
+// +kubebuilder:validation:XValidation:rule="!has(self.autoscaling) || !has(self.autoscaling.minReplicas) || self.autoscaling.minReplicas != 0 || !has(self.multiNode)",message="scale-to-zero (minReplicas 0) is not supported with multiNode"
+// +kubebuilder:validation:XValidation:rule="!has(self.autoscaling) || !has(self.autoscaling.minReplicas) || self.autoscaling.minReplicas != 0 || !has(self.replicas) || self.replicas <= 1",message="scale-to-zero (minReplicas 0) requires spec.replicas 1 or less"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || (has(self.runtime) && self.runtime in ['vllm','sglang'])",message="sleepMode is supported for runtime vllm and sglang only"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.sleepMode.level) || !(has(self.runtime) && self.runtime == 'sglang')",message="sleepMode.level is vLLM only: SGLang has no sleep levels"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.multiNode)",message="sleepMode is not supported with multiNode in this release"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.command) || self.command.size() == 0",message="sleepMode cannot be combined with spec.command: LLMKube cannot configure sleep mode for a custom command"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.autoscaling)",message="sleepMode cannot be combined with spec.autoscaling in this release"
+// +kubebuilder:validation:XValidation:rule="!has(self.sleepMode) || !has(self.replicas) || self.replicas <= 1",message="sleepMode supports at most 1 replica in this release"
 type InferenceServiceSpec struct {
 	// ModelRef references the Model CR that contains the model to serve
 	// +kubebuilder:validation:Required
@@ -765,8 +773,23 @@ type InferenceServiceSpec struct {
 	// the Replicas field serves as the initial replica count only.
 	// Not supported with multiNode: a multiNode service gets no HPA, and the
 	// AutoscalingReady condition reports UnsupportedForMultiNode.
+	// Setting minReplicas to 0 reserves scale-to-zero: the scale-to-zero
+	// controller scales the workload to zero after idleTimeout of continuous
+	// idleness and ModelRouter holds a request while it wakes. Scale-to-zero
+	// requires maxReplicas 1, creates no HPA, and is not supported with
+	// multiNode. Idle scale-down and router wake are wired by the separate
+	// scale-to-zero controller and router change.
 	// +optional
 	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
+
+	// SleepMode declares engine sleep and wake settings for a vLLM or SGLang
+	// service: idle services can release GPU memory while keeping weights in
+	// host RAM, and requests through ModelRouter wake the engine. Not supported
+	// with multiNode, spec.autoscaling, spec.command, or more than one replica
+	// in this release. The controller and router sleep/wake lifecycle is a
+	// separate change from this API definition.
+	// +optional
+	SleepMode *SleepModeSpec `json:"sleepMode,omitempty"`
 
 	// Image is the container image for the inference runtime.
 	// For llamacpp runtime, defaults to a pinned upstream llama.cpp server build
@@ -1790,9 +1813,16 @@ type GPUSharingSpec struct {
 }
 
 // AutoscalingSpec configures Horizontal Pod Autoscaler for the inference service.
+// +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || self.minReplicas != 0 || self.maxReplicas == 1",message="scale-to-zero (minReplicas 0) requires maxReplicas 1 in this release"
+// +kubebuilder:validation:XValidation:rule="!has(self.idleTimeout) || (has(self.minReplicas) && self.minReplicas == 0)",message="idleTimeout is only valid when minReplicas is 0"
+// +kubebuilder:validation:XValidation:rule="!has(self.wakeTimeout) || (has(self.minReplicas) && self.minReplicas == 0)",message="wakeTimeout is only valid when minReplicas is 0"
 type AutoscalingSpec struct {
 	// MinReplicas is the lower limit for the number of replicas.
-	// +kubebuilder:validation:Minimum=1
+	// 0 reserves scale-to-zero: LLMKube scales the workload to zero after
+	// idleTimeout of continuous idleness and ModelRouter holds a request while
+	// it wakes. Requires maxReplicas 1, creates no HPA, and is not supported
+	// with multiNode.
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=10
 	// +kubebuilder:default=1
 	// +optional
@@ -1803,10 +1833,49 @@ type AutoscalingSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	MaxReplicas int32 `json:"maxReplicas"`
 
+	// IdleTimeout is how long a scale-to-zero service must be continuously
+	// idle before LLMKube scales its workload to zero. Only valid when
+	// minReplicas is 0. Defaults to 300s when unset; consumed by the
+	// scale-to-zero controller change.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="idleTimeout must be a positive duration"
+	// +optional
+	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
+
+	// WakeTimeout is how long a request through ModelRouter may be held while
+	// a scale-to-zero service wakes. Only valid when minReplicas is 0.
+	// Defaults to 300s when unset; consumed by the scale-to-zero controller
+	// and router change.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="wakeTimeout must be a positive duration"
+	// +optional
+	WakeTimeout *metav1.Duration `json:"wakeTimeout,omitempty"`
+
 	// Metrics defines the scaling metrics and target values.
 	// If empty, defaults to llamacpp:requests_processing with target average value of 2.
+	// Ignored when minReplicas is 0, where no HPA is created.
 	// +optional
 	Metrics []MetricSpec `json:"metrics,omitempty"`
+}
+
+// SleepModeSpec configures engine sleep mode for an InferenceService.
+type SleepModeSpec struct {
+	// Enabled turns on engine sleep mode. Defaults to false.
+	// +kubebuilder:default=false
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Level is the vLLM sleep level: 1 offloads model weights to CPU RAM and
+	// discards the KV cache; 2 discards both. vLLM defaults to 1 when unset.
+	// SGLang has no sleep levels and requires this unset.
+	// +kubebuilder:validation:Enum=1;2
+	// +optional
+	Level *int32 `json:"level,omitempty"`
+
+	// IdleTimeout is how long the service must be continuously idle before it
+	// is put to sleep. Defaults to 300s when unset; consumed by the
+	// controller sleep lifecycle change.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="idleTimeout must be a positive duration"
+	// +optional
+	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
 }
 
 // MetricSpec defines a single metric for HPA scaling.
