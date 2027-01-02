@@ -240,8 +240,10 @@ func compileBudgetRules(budgets []Budget) []BudgetRule {
 	return rules
 }
 
-// Mount wires up the OpenAI-compatible endpoints plus /health and /readyz on the
-// given mux. Callers attach the mux to an http.Server.
+// Mount registers handlers on mux. It does not guard the mux: serve
+// Handler(mux) or wrap mux with Guard so runtime control paths and POST /v1
+// requests whose decoded path leaves /v1 are rejected before routing.
+// handleOtherV1 rejects encoded escaping paths that reach it for direct mux use.
 func (p *Proxy) Mount(mux *http.ServeMux) {
 	for _, path := range namedPaths {
 		mux.HandleFunc("POST "+path, p.handleCompletion(path))
@@ -399,6 +401,73 @@ var adapterAdminPaths = map[string]bool{
 	"/v1/unload_lora_adapter": true,
 }
 
+// controlPaths are runtime control endpoints an untrusted inference client must
+// not reach through the ModelRouter data plane.
+var controlPaths = map[string]bool{
+	"/sleep":                     true,
+	"/wake_up":                   true,
+	"/is_sleeping":               true,
+	"/collective_rpc":            true,
+	"/release_kv_cache_memory":   true,
+	"/release_memory_occupation": true,
+	"/resume_memory_occupation":  true,
+}
+
+const blockedControlPathMessage = "the router blocks runtime control endpoints such as /sleep and /wake_up"
+
+const blockedPathTraversalMessage = "the router blocks paths that leave /v1/"
+
+// isControlPath reports whether p is a denied runtime control endpoint after
+// decoding and cleaning, so encoded and dot-segment spellings match too.
+func isControlPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	return controlPaths[pathpkg.Clean("/"+p)]
+}
+
+// escapesV1 reports whether p, decoded and cleaned, leaves the /v1 path
+// namespace. An unnamed /v1 request that escapes can reach root runtime
+// endpoints through handleOtherV1.
+func escapesV1(p string) bool {
+	if p == "" {
+		return false
+	}
+	clean := pathpkg.Clean("/" + p)
+	return clean != "/v1" && !strings.HasPrefix(clean, "/v1/")
+}
+
+// Handler returns the data-plane handler with Guard applied before ServeMux
+// routing.
+func (p *Proxy) Handler(mux *http.ServeMux) http.Handler {
+	return p.Guard(mux)
+}
+
+// Guard rejects runtime control endpoints and escaping POST /v1 paths before
+// ServeMux routing, so encoded, literal, and cleaned spellings cannot bypass
+// the check or reach a backend.
+func (p *Proxy) Guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isControlPath(r.URL.Path) {
+			var f RequestFeatures
+			p.attributeRequest(&f, r)
+			writeError(w, http.StatusForbidden, blockedControlPathMessage)
+			p.audit(f, MatchResult{}, nil, http.StatusForbidden, "blocked_control_path", 0, budgetAudit{})
+			p.observeRequest(r.Context(), &f, &MatchResult{}, nil, "blocked_control_path", 0)
+			return
+		}
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/") && escapesV1(r.URL.Path) {
+			var f RequestFeatures
+			p.attributeRequest(&f, r)
+			writeError(w, http.StatusForbidden, blockedPathTraversalMessage)
+			p.audit(f, MatchResult{}, nil, http.StatusForbidden, "blocked_path_traversal", 0, budgetAudit{})
+			p.observeRequest(r.Context(), &f, &MatchResult{}, nil, "blocked_path_traversal", 0)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // isAdapterAdminPath reports whether p (decoded request path) is one of the
 // blocked adapter administration paths, including unclean or trailing-slash
 // spellings that a runtime would route to the same endpoint.
@@ -417,6 +486,14 @@ func (p *Proxy) handleOtherV1(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "the router blocks runtime LoRA adapter administration paths; use a LoRAAdapter resource instead")
 		p.audit(RequestFeatures{}, MatchResult{}, nil, http.StatusForbidden, "blocked_adapter_admin", 0, budgetAudit{})
 		p.observeRequest(r.Context(), &RequestFeatures{}, &MatchResult{}, nil, "blocked_adapter_admin", 0)
+		return
+	}
+	if escapesV1(r.URL.Path) {
+		var f RequestFeatures
+		p.attributeRequest(&f, r)
+		writeError(w, http.StatusForbidden, blockedPathTraversalMessage)
+		p.audit(f, MatchResult{}, nil, http.StatusForbidden, "blocked_path_traversal", 0, budgetAudit{})
+		p.observeRequest(r.Context(), &f, &MatchResult{}, nil, "blocked_path_traversal", 0)
 		return
 	}
 	p.handleCompletion(r.URL.EscapedPath())(w, r)

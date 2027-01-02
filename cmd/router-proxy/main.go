@@ -214,7 +214,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           mux,
+		Handler:           proxy.Handler(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No write timeout: streaming chat completions can be long-lived.
 		// Per-request context handles the real deadline.

@@ -198,7 +198,7 @@ func newProxyHarness(t *testing.T) *proxyHarness {
 		localBack: local,
 		cloudBack: cloud,
 		proxy:     proxy,
-		handler:   mux,
+		handler:   proxy.Handler(mux),
 	}
 }
 
