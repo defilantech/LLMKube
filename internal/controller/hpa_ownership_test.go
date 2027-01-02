@@ -365,6 +365,49 @@ var _ = Describe("InferenceService HPA ownership", func() {
 		})
 	})
 
+	Context("scale-to-zero autoscaling", func() {
+		ctx := context.Background()
+
+		It("creates no HPA when minReplicas is 0", func() {
+			name := "hpa-scale-to-zero-new"
+			r := setupHPAOwnershipFixture(ctx, name,
+				&inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1}, false)
+			defer cleanupHPAOwnershipFixture(ctx, name)
+
+			_, err := reconcileHPAOwnershipFixture(ctx, r, name)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &autoscalingv2.HorizontalPodAutoscaler{})
+			Expect(err).To(HaveOccurred())
+			Expect(meta.FindStatusCondition(getHPAOwnershipISVC(ctx, name).Status.Conditions, ConditionAutoscalingReady)).To(BeNil())
+
+			dep := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, dep)).To(Succeed())
+		})
+
+		It("deletes an owned HPA when minReplicas becomes 0", func() {
+			name := "hpa-scale-to-zero-delete"
+			r := setupHPAOwnershipFixture(ctx, name,
+				&inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(2), MaxReplicas: 8}, false)
+			defer cleanupHPAOwnershipFixture(ctx, name)
+
+			_, err := reconcileHPAOwnershipFixture(ctx, r, name)
+			Expect(err).NotTo(HaveOccurred())
+			hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, hpa)).To(Succeed())
+
+			isvc := getHPAOwnershipISVC(ctx, name)
+			isvc.Spec.Autoscaling = &inferencev1alpha1.AutoscalingSpec{MinReplicas: int32Ptr(0), MaxReplicas: 1}
+			Expect(k8sClient.Update(ctx, isvc)).To(Succeed())
+
+			_, err = reconcileHPAOwnershipFixture(ctx, r, name)
+			Expect(err).NotTo(HaveOccurred())
+			err = k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: "default"}, &autoscalingv2.HorizontalPodAutoscaler{})
+			Expect(err).To(HaveOccurred())
+			Expect(meta.FindStatusCondition(getHPAOwnershipISVC(ctx, name).Status.Conditions, ConditionAutoscalingReady)).To(BeNil())
+		})
+	})
+
 	Context("the refusal message branches", func() {
 		It("names a foreign InferenceService owner and not a foreign-group impostor", func() {
 			isvc := &inferencev1alpha1.InferenceService{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: "default", UID: "uid-1"}}

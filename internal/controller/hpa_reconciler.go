@@ -242,6 +242,12 @@ func (r *InferenceServiceReconciler) reconcileMultiNodeHPA(ctx context.Context, 
 // Metric selection falls through to the configured runtime's DefaultHPAMetric
 // when the CRD does not supply an explicit metrics list.
 
+func scaleToZeroAutoscaling(isvc *inferencev1alpha1.InferenceService) bool {
+	return isvc != nil && isvc.Spec.Autoscaling != nil &&
+		isvc.Spec.Autoscaling.MinReplicas != nil &&
+		*isvc.Spec.Autoscaling.MinReplicas == 0
+}
+
 // reconcileHPA manages the HPA named after the service. A foreign same-name
 // HPA is reported through the AutoscalingReady condition instead of an
 // error: the HPA is optional, so a refusal must not abort the rest of the
@@ -265,11 +271,12 @@ func (r *InferenceServiceReconciler) reconcileHPA(
 		Namespace: isvc.Namespace,
 	}
 
-	// If autoscaling is not configured, or the service is suspended, clean
-	// up any existing HPA. Suspension must win over autoscaling: otherwise
-	// the HPA's minReplicas (defaults to 1) would scale the Deployment back
-	// above zero on its own reconcile loop.
-	if isvc.Spec.Autoscaling == nil || isvc.Spec.Suspend {
+	// If autoscaling is not configured, the service is suspended, or it uses
+	// scale-to-zero (which creates no HPA), clean up any existing HPA.
+	// Suspension must win over autoscaling: otherwise the HPA's minReplicas
+	// (defaults to 1) would scale the Deployment back above zero on its own
+	// reconcile loop.
+	if isvc.Spec.Autoscaling == nil || isvc.Spec.Suspend || scaleToZeroAutoscaling(isvc) {
 		existingHPA := &autoscalingv2.HorizontalPodAutoscaler{}
 		err := r.Get(ctx, hpaName, existingHPA)
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -283,8 +290,11 @@ func (r *InferenceServiceReconciler) reconcileHPA(
 				return hpaNameTakenRequeueAfter, nil
 			}
 			reason := "Autoscaling removed"
-			if isvc.Spec.Suspend {
+			switch {
+			case isvc.Spec.Suspend:
 				reason = "InferenceService suspended"
+			case scaleToZeroAutoscaling(isvc):
+				reason = "Scale-to-zero creates no HPA"
 			}
 			logger.Info(reason+", deleting HPA",
 				"name", isvc.Name)
