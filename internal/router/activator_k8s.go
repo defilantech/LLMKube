@@ -21,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,35 +65,43 @@ func NewKubeMemberController(cl client.Client, pollInterval time.Duration) Membe
 }
 
 func (k *kubeMemberController) Activate(ctx context.Context, namespace, isvc string) error {
-	cur := &inferencev1alpha1.InferenceService{}
-	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
-		return fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
-	}
-	if cur.Spec.Replicas != nil && *cur.Spec.Replicas >= 1 {
-		return nil
-	}
-	patched := cur.DeepCopy()
-	patched.Spec.Replicas = ptr.To(int32(1))
-	if err := k.client.Patch(ctx, patched, client.MergeFrom(cur), routerFieldOwner); err != nil {
-		return fmt.Errorf("scale up member %s/%s: %w", namespace, isvc, err)
-	}
-	return nil
+	return k.scaleMember(ctx, namespace, isvc, 1, "scale up", func(replicas *int32) bool {
+		return replicas != nil && *replicas >= 1
+	})
 }
 
 func (k *kubeMemberController) Deactivate(ctx context.Context, namespace, isvc string) error {
-	cur := &inferencev1alpha1.InferenceService{}
-	if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
-		return fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
-	}
-	if cur.Spec.Replicas != nil && *cur.Spec.Replicas == 0 {
+	return k.scaleMember(ctx, namespace, isvc, 0, "scale down", func(replicas *int32) bool {
+		return replicas != nil && *replicas == 0
+	})
+}
+
+// scaleMember sets the member's spec.replicas to replicas unless settled says
+// its current value needs no write. This router is not the member's only
+// writer: the ModelPool controller, a user, another router fronting the pool,
+// or this router's other Pod during a rollout can write it between the read and
+// the patch. The patch carries the resourceVersion that was read, so such a
+// write conflicts, and the member is read and settled asked again instead of
+// the newer state being overwritten (#1477). The retries are few and short: a
+// deactivate runs under the activator's lock.
+func (k *kubeMemberController) scaleMember(ctx context.Context, namespace, isvc string, replicas int32,
+	verb string, settled func(*int32) bool) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cur := &inferencev1alpha1.InferenceService{}
+		if err := k.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: isvc}, cur); err != nil {
+			return fmt.Errorf("get member %s/%s: %w", namespace, isvc, err)
+		}
+		if settled(cur.Spec.Replicas) {
+			return nil
+		}
+		patched := cur.DeepCopy()
+		patched.Spec.Replicas = ptr.To(replicas)
+		patch := client.MergeFromWithOptions(cur, client.MergeFromWithOptimisticLock{})
+		if err := k.client.Patch(ctx, patched, patch, routerFieldOwner); err != nil {
+			return fmt.Errorf("%s member %s/%s: %w", verb, namespace, isvc, err)
+		}
 		return nil
-	}
-	patched := cur.DeepCopy()
-	patched.Spec.Replicas = ptr.To(int32(0))
-	if err := k.client.Patch(ctx, patched, client.MergeFrom(cur), routerFieldOwner); err != nil {
-		return fmt.Errorf("scale down member %s/%s: %w", namespace, isvc, err)
-	}
-	return nil
+	})
 }
 
 // ActiveMember reports the force only while the pool acts on it. The pool
