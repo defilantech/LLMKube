@@ -16,6 +16,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +135,113 @@ func TestKubeMemberControllerDeactivate(t *testing.T) {
 
 	if err := k.Deactivate(context.Background(), kmcNS, "ghost"); err == nil {
 		t.Error("Deactivate of missing member = nil error, want error")
+	}
+}
+
+// TestKubeMemberControllerWriteConflict: another writer changes the member
+// between the router's read and its patch (#1477). The router decides again
+// from the new state instead of overwriting it, and a write that leaves the
+// decision standing, such as a status update, does not fail the swap.
+func TestKubeMemberControllerWriteConflict(t *testing.T) {
+	scaleToTwo := func(m *inferencev1alpha1.InferenceService) { m.Spec.Replicas = ptr.To(int32(2)) }
+	unrelated := func(m *inferencev1alpha1.InferenceService) {
+		m.Annotations = map[string]string{"touched": "true"}
+	}
+	for _, tc := range []struct {
+		name        string
+		start       int32
+		write       func(MemberController) error
+		concurrent  func(*inferencev1alpha1.InferenceService)
+		want        int32
+		wantPatches int
+	}{
+		{"activate keeps a concurrent scale-up", 0, func(k MemberController) error {
+			return k.Activate(context.Background(), kmcNS, kmcMember)
+		}, scaleToTwo, 2, 1},
+		{"activate retries past an unrelated write", 0, func(k MemberController) error {
+			return k.Activate(context.Background(), kmcNS, kmcMember)
+		}, unrelated, 1, 2},
+		{"deactivate retries past an unrelated write", 1, func(k MemberController) error {
+			return k.Deactivate(context.Background(), kmcNS, kmcMember)
+		}, unrelated, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := 0
+			c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
+				WithObjects(memberISVC(kmcMember, ptr.To(tc.start), "")).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patches++
+						if patches == 1 {
+							updateMember(t, cl, tc.concurrent)
+						}
+						return cl.Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+
+			if err := tc.write(NewKubeMemberController(c, 0)); err != nil {
+				t.Fatalf("write racing another writer: %v", err)
+			}
+			if got := liveReplicas(t, c, kmcMember); got != tc.want {
+				t.Errorf("replicas = %d, want %d", got, tc.want)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("sent %d patches, want %d", patches, tc.wantPatches)
+			}
+		})
+	}
+}
+
+// TestKubeMemberControllerWriteConflictGivesUp: a member rewritten before every
+// attempt surfaces the conflict rather than retrying forever, since a
+// deactivate runs under the activator's lock.
+func TestKubeMemberControllerWriteConflictGivesUp(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start int32
+		write func(MemberController) error
+	}{
+		{"activate", 0, func(k MemberController) error {
+			return k.Activate(context.Background(), kmcNS, kmcMember)
+		}},
+		{"deactivate", 1, func(k MemberController) error {
+			return k.Deactivate(context.Background(), kmcNS, kmcMember)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := 0
+			c := fake.NewClientBuilder().WithScheme(kubeMCScheme(t)).
+				WithObjects(memberISVC(kmcMember, ptr.To(tc.start), "")).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						patches++
+						updateMember(t, cl, func(m *inferencev1alpha1.InferenceService) {
+							m.Annotations = map[string]string{"touched": strconv.Itoa(patches)}
+						})
+						return cl.Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+
+			if err := tc.write(NewKubeMemberController(c, 0)); !apierrors.IsConflict(err) {
+				t.Errorf("write that always conflicts = %v, want a conflict error", err)
+			}
+			if got := liveReplicas(t, c, kmcMember); got != tc.start {
+				t.Errorf("replicas = %d, want %d untouched", got, tc.start)
+			}
+		})
+	}
+}
+
+// updateMember writes kmcMember as another client would.
+func updateMember(t *testing.T, c client.Client, mutate func(*inferencev1alpha1.InferenceService)) {
+	t.Helper()
+	cur := &inferencev1alpha1.InferenceService{}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: kmcNS, Name: kmcMember}, cur); err != nil {
+		t.Fatalf("concurrent get: %v", err)
+	}
+	mutate(cur)
+	if err := c.Update(context.Background(), cur); err != nil {
+		t.Fatalf("concurrent update: %v", err)
 	}
 }
 
